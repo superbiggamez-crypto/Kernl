@@ -15,10 +15,10 @@ workflows:
     scripts:
       - name: Install Flutter dependencies
         script: flutter pub get
-      - name: Build release IPA
+      - name: Build unsigned IPA
         script: |
           flutter build ipa --release \
-            --export-method ad-hoc \
+            --no-codesign \
             --build-name=1.0.0 --build-number=1
     artifacts:
       - build/ios/ipa/*.ipa
