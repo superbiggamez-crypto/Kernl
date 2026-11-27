@@ -15,10 +15,6 @@ workflows:
     scripts:
       - name: Install Flutter dependencies
         script: flutter pub get
-      - name: Install CocoaPods dependencies
-        script: |
-          cd ios
-          pod install
       - name: Set up code signing
         script: xcode-project use-profiles
       - name: Build release IPA
@@ -28,7 +24,6 @@ workflows:
             --build-name=1.0.0 --build-number=1
     artifacts:
       - build/ios/ipa/*.ipa
-      - flutter_demo.log
     publishing:
       email:
         recipients:
