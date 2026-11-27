@@ -287,6 +287,7 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> clearAllTempFiles() => tempFiles.clearAllTempFiles();
 
+  @override
   Future<void> dispose() async {
     _stopAutoSkipTimer();
     _completionSubscription?.cancel();
