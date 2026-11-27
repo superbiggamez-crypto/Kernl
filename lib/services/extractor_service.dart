@@ -240,9 +240,7 @@ class ExtractorService {
       final user = item['user'] as Map? ?? {};
       final artwork = item['artwork_url'] as String?;
       // SoundCloud artwork_url is often a large image; replace size token for a usable URL.
-      final artworkUrl = artwork != null
-          ? artwork.replaceFirst('-large', '-t500x500')
-          : null;
+      final artworkUrl = artwork?.replaceFirst('-large', '-t500x500');
       return Track(
         id: id,
         source: 'soundcloud',

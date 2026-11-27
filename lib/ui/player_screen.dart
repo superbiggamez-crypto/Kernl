@@ -209,17 +209,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
         child: const Icon(Icons.music_note, size: 80, color: Colors.grey),
       );
 
-  Widget _emptyState() => Center(
+  Widget _emptyState() => const Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const Icon(Icons.music_off, size: 64, color: Colors.grey),
-            const SizedBox(height: 16),
-            const Text('No track playing',
+            Icon(Icons.music_off, size: 64, color: Colors.grey),
+            SizedBox(height: 16),
+            Text('No track playing',
                 style: TextStyle(color: Colors.white, fontSize: 20)),
-            const SizedBox(height: 8),
+            SizedBox(height: 8),
             Text('Search for a song and tap to add it to your queue.',
-                style: const TextStyle(color: Colors.grey),
+                style: TextStyle(color: Colors.grey),
                 textAlign: TextAlign.center),
           ],
         ),

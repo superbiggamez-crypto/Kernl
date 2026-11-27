@@ -19,6 +19,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final HistoryManager _history;
 
   final _clientIdController = TextEditingController();
+  // ignore: prefer_final_fields
   bool _loadingClientId = false;
 
   @override
@@ -143,11 +144,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const Divider(),
 
           _sectionTitle('About'),
-          ListTile(
-            title: const Text('Kernl 2.0', style: TextStyle(color: Colors.white)),
-            subtitle: const Text('Personal ad-free music player — YouTube Music + SoundCloud',
+          const ListTile(
+            title: Text('Kernl 2.0', style: TextStyle(color: Colors.white)),
+            subtitle: Text('Personal ad-free music player — YouTube Music + SoundCloud',
                 style: TextStyle(color: Colors.grey)),
-            trailing: const Text('v1.0', style: TextStyle(color: Colors.grey)),
+            trailing: Text('v1.0'),
           ),
         ],
       ),
