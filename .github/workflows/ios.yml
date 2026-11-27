@@ -26,6 +26,15 @@ jobs:
       - name: Analyze
         run: flutter analyze
 
+      - name: Install Apple Certificate and Provisioning Profile
+        if: env.IOS_CERTIFICATE != ''
+        uses: appleboy/ios-code-signing@v2
+        with:
+          provisioningprofile: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          certificate: ${{ secrets.IOS_CERTIFICATE }}
+          certificate-password: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          app-identifier: com.example.kernlFlutter
+
       - name: Build iOS IPA
         run: flutter build ipa --export-method ad-hoc
 
