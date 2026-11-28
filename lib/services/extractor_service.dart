@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -28,19 +29,18 @@ class ExtractorService {
   ExtractorService({this.quality = AudioQuality.auto});
 
   AudioQuality quality;
+
   /// YouTube client.
   final _yt = YoutubeExplode();
 
   /// SoundCloud client_id. Set this (e.g. from Settings) before searching SoundCloud.
-  /// Get one from the SoundCloud developer console / embedded player page.
+  /// Get one from the SoundCloud embedded player page (F12 → Network → play a song → look for client_id=).
   String soundCloudClientId = '';
 
   //--------------------------------------------------------------------------
-  // CANONICAL API (names kept stable for the rest of the app)
+  // CANONICAL API
   //--------------------------------------------------------------------------
 
-  /// Search YouTube and/or SoundCloud in parallel.
-  /// [source]: 'youtube' | 'soundcloud' | 'all' (default).
   Future<List<Track>> search(String query, {String source = 'all'}) async {
     if (query.trim().isEmpty) return [];
     final futures = <Future<List<Track>>>{};
@@ -58,12 +58,6 @@ class ExtractorService {
     return _dedupe(all);
   }
 
-  /// Resolve the REAL audio stream URL for a [track].
-  ///
-  /// YouTube: `YoutubeExplode.videos.streamsClient.getManifest` → best audio-only stream URL.
-  /// SoundCloud: `GET /tracks/{id}/stream?client_id=...` → follow redirect to media URL.
-  ///
-  /// The URL is meant to be downloaded once to a temp file and then discarded.
   Future<String> getStreamUrl(Track track) async {
     try {
       if (track.source == 'soundcloud') {
@@ -78,11 +72,6 @@ class ExtractorService {
     }
   }
 
-  /// Get real related/similar songs for a [track] (Smart DJ primary source).
-  ///
-  /// YouTube: real search results for the track's artist/title.
-  /// SoundCloud: real search results for the same artist.
-  /// Never includes the current track. Avoids disliked artists (checked by caller).
   Future<List<Track>> getRelated(Track track, {int limit = 10}) async {
     try {
       final results = await search('${track.title} ${track.artist}',
@@ -95,34 +84,18 @@ class ExtractorService {
     }
   }
 
-  //--------------------------------------------------------------------------
-  // BACKWARD-COMPATIBLE ALIASES (other files call these — not changed)
-  //--------------------------------------------------------------------------
-
-  /// Parallel YouTube + SoundCloud search, de-duplicated by id+source.
   Future<List<Track>> searchAll(String query) => search(query, source: 'all');
-
-  /// Search YouTube only.
   Future<List<Track>> searchYouTubeMusic(String query) => search(query, source: 'youtube');
-
-  /// Search SoundCloud only.
   Future<List<Track>> searchSoundCloud(String query) => search(query, source: 'soundcloud');
-
-  /// Alias for [getStreamUrl].
   Future<String> resolveStreamUrl(Track track) => getStreamUrl(track);
+  Future<List<Track>> getRelatedItems(Track track, {int limit = 10}) => getRelated(track, limit: limit);
 
-  /// Alias for [getRelated].
-  Future<List<Track>> getRelatedItems(Track track, {int limit = 10}) =>
-      getRelated(track, limit: limit);
-
-  /// Fallback: same-artist real search results (Smart DJ fallback).
   Future<List<Track>> getSameArtist(Track track, {int limit = 10}) async {
     final results = await search(track.artist, source: track.source)
       ..removeWhere((t) => t.id == track.id);
     return results.take(limit).toList();
   }
 
-  /// Download stream bytes for [streamUrl] so they can be written to a temp file.
   Future<Uint8List> downloadStreamBytes(String streamUrl) async {
     final request = http.Request('GET', Uri.parse(streamUrl));
     final response = await request.send();
@@ -133,7 +106,7 @@ class ExtractorService {
   }
 
   //--------------------------------------------------------------------------
-  // YouTube (youtube_explode_dart)
+  // YouTube
   //--------------------------------------------------------------------------
 
   Future<List<Track>> _searchYouTube(String query) async {
@@ -146,7 +119,7 @@ class ExtractorService {
           source: 'youtube',
           title: v.title,
           artist: v.author.isNotEmpty ? v.author : 'Unknown Artist',
-          artworkUrl: null, // real artwork URL extraction left to thumbnail set if available
+          artworkURL: null,
           streamUrl: 'https://www.youtube.com/watch?v=$id',
           duration: v.duration ?? Duration.zero,
         );
@@ -159,11 +132,19 @@ class ExtractorService {
 
   Future<String> _resolveYouTubeStream(Track track) async {
     final videoId = _youTubeVideoId(track);
+
+    // Get stream manifest
     final manifest = await _yt.videos.streamsClient.getManifest(videoId);
     final audioStreams = manifest.audioOnly;
+
     if (audioStreams.isEmpty) {
-      throw ExtractionException('No audio stream available for ${track.title}');
+      throw ExtractionException(
+        'No audio stream available for "${track.title}". '
+        'This video may be restricted or region-blocked.',
+      );
     }
+
+    // Select best audio stream based on quality preference
     AudioOnlyStreamInfo? best;
     switch (quality) {
       case AudioQuality.high:
@@ -177,14 +158,20 @@ class ExtractorService {
         // Best AAC (m4a) — best balance of quality/size, iOS-friendly.
         best = _bestAac(audioStreams) ?? _highestBitrate(audioStreams);
     }
+
     if (best == null) {
-      throw ExtractionException('No playable audio stream for ${track.title}');
+      throw ExtractionException(
+        'No playable audio stream for "${track.title}".',
+      );
     }
-    return best.url.toString();
+
+    final streamUrl = best.url.toString();
+    debugPrint('[ExtractorService] YouTube stream resolved: ${track.title} → ${streamUrl.substring(0, min(streamUrl.length, 80))}...');
+
+    return streamUrl;
   }
 
   VideoId _youTubeVideoId(Track track) {
-    // track.streamUrl is the watch URL; parse the id from it, fall back to track.id.
     final parsed = VideoId.parseVideoId(track.streamUrl);
     return VideoId(parsed ?? track.id);
   }
@@ -212,14 +199,20 @@ class ExtractorService {
   }
 
   //--------------------------------------------------------------------------
-  // SoundCloud (direct http)
+  // SoundCloud
   //--------------------------------------------------------------------------
 
   Future<List<Track>> _searchSoundCloud(String query) async {
     if (soundCloudClientId.isEmpty) {
       throw ExtractionException(
-        'SoundCloud client_id not set. Open Settings and add a SoundCloud client ID '
-        '(see README: "How to get SoundCloud Client ID").',
+        'SoundCloud client_id not set.\n\n'
+        'To get one:\n'
+        '1. Open soundcloud.com in your browser\n'
+        '2. Open any song page\n3. Press F12 → Network tab\n'
+        '4. Play the song\n'
+        '5. Look for a request with ?client_id= in the URL\n'
+        '6. Copy the client_id value\n'
+        '7. Paste it in Kernl Settings → SoundCloud Client ID',
       );
     }
     final uri = Uri.parse(
@@ -231,7 +224,8 @@ class ExtractorService {
     final response = await http.get(uri);
     if (response.statusCode != 200) {
       throw ExtractionException(
-        'SoundCloud search failed (HTTP ${response.statusCode})',
+        'SoundCloud search failed (HTTP ${response.statusCode}). '
+        'Your client_id may be invalid or expired.',
       );
     }
     final List<dynamic> json = jsonDecode(response.body) as List<dynamic>;
@@ -239,15 +233,14 @@ class ExtractorService {
       final id = item['id']?.toString() ?? '';
       final user = item['user'] as Map? ?? {};
       final artwork = item['artwork_url'] as String?;
-      // SoundCloud artwork_url is often a large image; replace size token for a usable URL.
       final artworkUrl = artwork?.replaceFirst('-large', '-t500x500');
       return Track(
         id: id,
         source: 'soundcloud',
         title: item['title'] ?? 'Unknown Title',
         artist: user['username'] ?? 'Unknown Artist',
-        artworkUrl: artworkUrl,
-        streamUrl: 'https://soundcloud.com/$id', // placeholder page url; stream resolved separately
+        artworkURL: artworkUrl,
+        streamUrl: 'https://soundcloud.com/$id',
         duration: Duration(milliseconds: (item['duration'] ?? 0) as int),
       );
     }).toList();
@@ -255,9 +248,12 @@ class ExtractorService {
 
   Future<String> _resolveSoundCloudStream(Track track) async {
     if (soundCloudClientId.isEmpty) {
-      throw ExtractionException('SoundCloud client_id not set.');
+      throw ExtractionException(
+        'SoundCloud client_id not set.\n\n'
+        'Get one from soundcloud.com (F12 → Network → play song → look for client_id=)\n'
+        'Then paste it in Kernl Settings → SoundCloud Client ID.',
+      );
     }
-    // Resolve the stream; SoundCloud redirects (302) to the real media URL.
     final uri = Uri.parse(
       'https://api.soundcloud.com/tracks/${track.id}/stream'
       '?client_id=$soundCloudClientId',
@@ -266,17 +262,12 @@ class ExtractorService {
     final response = await request.send();
     if (response.statusCode != 200 && response.statusCode != 302) {
       throw ExtractionException(
-        'SoundCloud stream resolve failed (HTTP ${response.statusCode})',
+        'SoundCloud stream resolve failed (HTTP ${response.statusCode}). '
+        'Your client_id may be invalid.',
       );
     }
-    // Return the API stream URL; downloadStreamBytes follows the redirect
-    // and fetches the real media bytes.
     return uri.toString();
   }
-
-  //--------------------------------------------------------------------------
-  // Helpers
-  //--------------------------------------------------------------------------
 
   List<Track> _dedupe(List<Track> tracks) {
     final seen = <String>{};
@@ -292,3 +283,5 @@ class ExtractorService {
     _yt.close();
   }
 }
+
+int min(int a, int b) => a < b ? a : b;
