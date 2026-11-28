@@ -254,7 +254,7 @@ class ExtractorService {
         'Your client_id may be invalid or expired.',
       );
     }
-    final List<dynamic> json = jsonDecode(await response.stream.toBytes()) as List<dynamic>;
+    final List<dynamic> json = jsonDecode(utf8.decode(await response.stream.toBytes())) as List<dynamic>;
     return json.map((item) {
       final id = item['id']?.toString() ?? '';
       final user = item['user'] as Map? ?? {};
