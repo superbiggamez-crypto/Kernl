@@ -8,7 +8,7 @@ import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
 
 /// Search screen: TextField (debounced 300ms) → parallel YouTube Music +
-/// SoundCloud search → real results → tap to add to queue.
+/// SoundCloud search → real results → tap to play immediately at front.
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
 
@@ -74,18 +74,18 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
-  Future<void> _addToQueue(Track track) async {
+  Future<void> _playNow(Track track) async {
     final player = context.read<AudioPlayerService>();
     try {
-      player.addToQueue([track]);
+      await player.playNow(track, context: _results);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Added "${track.title}" to queue')),
+        SnackBar(content: Text('Playing "${track.title}"')),
       );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Failed to add to queue: $e'), backgroundColor: Colors.red),
+        SnackBar(content: Text('Playback failed: $e'), backgroundColor: Colors.red),
       );
     }
   }
@@ -191,7 +191,7 @@ class _SearchScreenState extends State<SearchScreen> {
                         ),
                         trailing: Text(track.formattedDuration,
                             style: const TextStyle(color: Colors.grey)),
-                        onTap: () => _addToQueue(track),
+                        onTap: () => _playNow(track),
                       );
                     },
                   ),

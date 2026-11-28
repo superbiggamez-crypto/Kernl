@@ -116,7 +116,7 @@ class _QueueScreenState extends State<QueueScreen> {
 
   Future<void> _play(Track track) async {
     try {
-      await _player.playTrack(track);
+      await _player.playNow(track, context: _player.queue);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(

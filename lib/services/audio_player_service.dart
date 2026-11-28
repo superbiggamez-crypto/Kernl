@@ -96,6 +96,25 @@ class AudioPlayerService extends ChangeNotifier {
   // Playback
   //--------------------------------------------------------------------------
 
+  /// Play [track] now and put it at the front of the play context.
+  ///
+  /// This is the Spotify/YouTube behavior: tapping a search result starts it
+  /// immediately, with the remaining results queued after it. No duplicates.
+  Future<void> playNow(Track track, {List<Track>? context}) async {
+    final source = context ?? _queue;
+    final remaining = source
+        .where((t) => !(t.id == track.id && t.source == track.source))
+        .toList();
+
+    _queue
+      ..clear()
+      ..add(track)
+      ..addAll(remaining);
+    notifyListeners();
+
+    await playTrack(track);
+  }
+
   /// Play a specific track immediately.
   ///
   /// Resolves the REAL audio-only stream URL and lets just_audio stream it
