@@ -1,56 +1,62 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/history_entry.dart';
 
-/// Play history stored as a real JSON list in SharedPreferences.
-/// No database — simple file-based storage as the spec requires.
+/// Fast, cached play history backed by SharedPreferences.
+///
+/// The first frame never waits on this service: callers read history when they
+/// need it, and writes are serialised so two rapid skips cannot overwrite each
+/// other.
 class HistoryManager {
   HistoryManager._();
   static final HistoryManager instance = HistoryManager._();
 
-  SharedPreferences? _prefs;
+  Future<SharedPreferences>? _prefsFuture;
+  List<PlayHistoryEntry>? _cache;
+  List<String> _recentSearches = <String>[];
+  Future<void> _writeChain = Future<void>.value();
 
-  Future<SharedPreferences> get _prefsAsync async {
-    _prefs ??= await SharedPreferences.getInstance();
-    return _prefs!;
+  Future<SharedPreferences> get _prefs {
+    return _prefsFuture ??= SharedPreferences.getInstance();
   }
 
-  /// Read all history entries.
   Future<List<PlayHistoryEntry>> getHistory() async {
-    final prefs = await _prefsAsync;
-    final jsonList = prefs.getStringList(kHistoryKey) ?? [];
-    return jsonList
-        .map((s) {
-          try {
-            return PlayHistoryEntry.fromJson(jsonDecode(s) as Map<String, dynamic>);
-          } catch (_) {
-            return null;
-          }
-        })
-        .whereType<PlayHistoryEntry>()
-        .toList()
-      ..sort((a, b) => b.lastPlayed.compareTo(a.lastPlayed));
+    final cache = _cache;
+    if (cache != null) return List.unmodifiable(cache);
+
+    final prefs = await _prefs;
+    final strings = prefs.getStringList(kHistoryKey) ?? const <String>[];
+    final entries = <PlayHistoryEntry>[];
+    for (final raw in strings) {
+      try {
+        entries.add(PlayHistoryEntry.fromJson(jsonDecode(raw) as Map<String, dynamic>));
+      } catch (_) {
+        // Ignore corrupt legacy entries instead of crashing the app.
+      }
+    }
+    entries.sort((a, b) => b.lastPlayed.compareTo(a.lastPlayed));
+    _cache = entries;
+    _recentSearches = prefs.getStringList(kRecentSearchesKey) ?? const <String>[];
+    return List.unmodifiable(entries);
   }
 
-  /// Find an entry by track id.
   Future<PlayHistoryEntry?> entryFor(String trackId) async {
     final all = await getHistory();
-    return all.firstWhere((e) => e.id == trackId, orElse: () => throw StateError('not found'));
+    for (final entry in all) {
+      if (entry.id == trackId) return entry;
+    }
+    return null;
   }
 
-  /// Is this artist disliked (user frequently skips before 30%)?
   Future<bool> isDisliked(String artist) async {
     final all = await getHistory();
-    return all.any((e) => e.artist == artist && e.disliked);
+    return all.any((e) =>
+        e.artist.toLowerCase() == artist.toLowerCase() && e.disliked);
   }
 
-  /// Record a play event for a track.
-  ///
-  /// - playCount incremented when listenPercent >= 80%
-  /// - completedPlay = true when the song finished naturally
-  /// - disliked = true when skipped before 30%
   Future<void> recordPlay({
     required String trackId,
     required String title,
@@ -61,54 +67,90 @@ class HistoryManager {
     String? artworkUrl,
     int durationSeconds = 0,
   }) async {
-    final prefs = await _prefsAsync;
-    final all = await getHistory();
-    final skippedEarly = listenPercent <= kDislikeThresholdPercent;
-    final incremented = listenPercent >= kListenThresholdPercent;
+    final all = List<PlayHistoryEntry>.from(await getHistory());
+    final key = '$source|$trackId';
+    final percent = listenPercent.clamp(0.0, 100.0);
+    final skippedEarly = percent <= kDislikeThresholdPercent;
+    final completedListen = percent >= kListenThresholdPercent;
 
-    PlayHistoryEntry? existing;
-    for (final e in all) {
-      if (e.id == trackId) {
-        existing = e;
-        break;
-      }
-    }
-
-    if (existing != null) {
-      existing.playCount = incremented ? existing.playCount + 1 : existing.playCount;
-      existing.lastPlayed = DateTime.now();
-      existing.completedPlay = completedPlay;
-      existing.listenPercent = listenPercent;
-      if (artworkUrl != null) existing.artworkUrl = artworkUrl;
-      if (durationSeconds > 0) existing.durationSeconds = durationSeconds;
-      if (skippedEarly) existing.disliked = true;
+    final index = all.indexWhere((e) => e.key == key);
+    if (index >= 0) {
+      final old = all[index];
+      all[index] = PlayHistoryEntry(
+        id: old.id,
+        source: old.source,
+        title: title.trim().isEmpty ? old.title : title,
+        artist: artist.trim().isEmpty ? old.artist : artist,
+        artworkUrl: artworkUrl ?? old.artworkUrl,
+        durationSeconds: durationSeconds > 0 ? durationSeconds : old.durationSeconds,
+        playCount: old.playCount + (completedListen ? 1 : 0),
+        lastPlayed: DateTime.now(),
+        completedPlay: completedPlay,
+        disliked: skippedEarly ? true : old.disliked,
+        listenPercent: percent,
+      );
     } else {
       all.add(PlayHistoryEntry(
         id: trackId,
+        source: source,
         title: title,
         artist: artist,
-        source: source,
         artworkUrl: artworkUrl,
         durationSeconds: durationSeconds,
-        playCount: incremented ? 1 : 0,
+        playCount: completedListen ? 1 : 0,
         lastPlayed: DateTime.now(),
         completedPlay: completedPlay,
         disliked: skippedEarly,
-        listenPercent: listenPercent,
+        listenPercent: percent,
       ));
     }
 
-    await _save(all, prefs);
+    all.sort((a, b) => b.lastPlayed.compareTo(a.lastPlayed));
+    _cache = List.unmodifiable(all);
+    await _enqueueWrite(() async {
+      final prefs = await _prefs;
+      await prefs.setStringList(
+        kHistoryKey,
+        all.map((e) => jsonEncode(e.toJson())).toList(),
+      );
+    });
   }
 
-  /// Clear all history.
+  List<String> get recentSearches => List.unmodifiable(_recentSearches);
+
+  Future<void> addRecentSearch(String query) async {
+    final term = query.trim();
+    if (term.isEmpty) return;
+    _recentSearches = [
+      term,
+      ..._recentSearches.where((s) => s.toLowerCase() != term.toLowerCase()),
+    ].take(12).toList();
+    await _enqueueWrite(() async {
+      final prefs = await _prefs;
+      await prefs.setStringList(kRecentSearchesKey, _recentSearches);
+    });
+  }
+
+  Future<void> removeRecentSearch(String query) async {
+    _recentSearches =
+        _recentSearches.where((s) => s.toLowerCase() != query.toLowerCase()).toList();
+    await _enqueueWrite(() async {
+      final prefs = await _prefs;
+      await prefs.setStringList(kRecentSearchesKey, _recentSearches);
+    });
+  }
+
   Future<void> clearHistory() async {
-    final prefs = await _prefsAsync;
-    await prefs.remove(kHistoryKey);
+    _cache = const <PlayHistoryEntry>[];
+    await _enqueueWrite(() async {
+      final prefs = await _prefs;
+      await prefs.remove(kHistoryKey);
+    });
   }
 
-  Future<void> _save(List<PlayHistoryEntry> entries, SharedPreferences prefs) async {
-    final jsonList = entries.map((e) => jsonEncode(e.toJson())).toList();
-    await prefs.setStringList(kHistoryKey, jsonList);
+  Future<void> _enqueueWrite(Future<void> Function() write) async {
+    final next = _writeChain.then((_) => write()).catchError((_) {});
+    _writeChain = next;
+    await next;
   }
 }

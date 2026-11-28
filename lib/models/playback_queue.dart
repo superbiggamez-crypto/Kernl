@@ -1,10 +1,13 @@
 import 'track.dart';
 
+/// Repeat behaviour exposed by the player controls.
+enum RepeatMode { off, all, one }
+
 /// Pure queue rules used by [AudioPlayerService].
 ///
 /// The currently playing track is deliberately NOT stored here. This list is
-/// strictly the songs that will play after the current one, matching how
-/// Spotify/Apple Music show an "Up Next" queue.
+/// strictly the songs that will play after the current one, matching the
+/// "Up Next" model used by modern music players.
 class PlaybackQueue {
   final List<Track> _tracks = <Track>[];
 
@@ -40,9 +43,6 @@ class PlaybackQueue {
       addAllUnique([track], excluding: excluding);
 
   /// Play [index] and keep only the songs after it.
-  ///
-  /// This is the normal "play from here" behavior: earlier queued songs are
-  /// dropped instead of mysteriously reappearing after the selected song.
   Track? playFromHere(int index) {
     if (index < 0 || index >= _tracks.length) return null;
     final selected = _tracks[index];
@@ -55,11 +55,19 @@ class PlaybackQueue {
 
   Track? takeNext() => isEmpty ? null : _tracks.removeAt(0);
 
+  List<Track> takeFirst(int count) {
+    if (count <= 0 || isEmpty) return const <Track>[];
+    final taken = _tracks.take(count).toList(growable: false);
+    _tracks.removeRange(0, taken.length);
+    return taken;
+  }
+
   void remove(Track track) =>
       _tracks.removeWhere((item) => _same(item, track));
 
   void clear() => _tracks.clear();
 
+  /// Reorder with safe boundaries. [newIndex] is the final requested position.
   void move(int oldIndex, int newIndex) {
     if (oldIndex < 0 || oldIndex >= _tracks.length) return;
     var target = newIndex;
@@ -68,5 +76,19 @@ class PlaybackQueue {
     if (target == oldIndex) return;
     final track = _tracks.removeAt(oldIndex);
     _tracks.insert(target, track);
+  }
+
+  /// Shuffle only the upcoming songs. The current song lives outside this
+  /// class, so it keeps playing uninterrupted.
+  void shuffleUpcoming() {
+    if (_tracks.length < 2) return;
+    _tracks.shuffle();
+  }
+
+  /// Replace the upcoming songs, keeping [current] out of the list.
+  void replaceWith(List<Track> tracks, {Track? current}) {
+    _tracks
+      ..clear()
+      ..addAll(tracks.where((track) => current == null || !_same(track, current)));
   }
 }

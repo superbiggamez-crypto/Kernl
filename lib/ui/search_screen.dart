@@ -1,22 +1,28 @@
+// ignore_for_file: deprecated_member_use
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
+import '../services/history_manager.dart';
 import 'app_theme.dart';
-import 'video_player_screen.dart';
+import 'widgets/shimmer.dart';
+import 'widgets/track_tile.dart';
 
-/// Search screen with two sides:
-///   LEFT  → VIDEOS you can watch
-///   RIGHT → SONGS only (audio, no music videos) you can listen to
 class SearchScreen extends StatefulWidget {
-  /// When Home sends a quick-search term, this screen seeds and runs it.
   final String seed;
+  final ValueChanged<Track> onOpenVideo;
 
-  const SearchScreen({super.key, this.seed = ''});
+  const SearchScreen({
+    super.key,
+    this.seed = '',
+    required this.onOpenVideo,
+  });
 
   @override
   State<SearchScreen> createState() => _SearchScreenState();
@@ -26,33 +32,47 @@ class _SearchScreenState extends State<SearchScreen> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
   Timer? _debounce;
-  int _searchGeneration = 0;
 
-  /// 0 = VIDEOS (left), 1 = SONGS (right).
-  int _tab = 1;
+  final _history = HistoryManager.instance;
+  List<String> _recent = <String>[];
 
-  List<Track> _videos = [];
-  List<Track> _songs = [];
-  bool _isSearching = false;
-  String? _error;
+  List<Track> _songs = <Track>[];
+  List<Track> _videos = <Track>[];
+  bool _searching = false;
+  bool _hasSearched = false;
+  String _lastQuery = '';
+  int _generation = 0;
+
+  /// 0 = all, 1 = songs, 2 = videos.
+  int _filter = 0;
+
+  static const _categories = <(String, IconData, Color, String)>[
+    ('Official audio', Icons.audiotrack, Color(0xFF1DB954), 'official audio'),
+    ('Lo-fi beats', Icons.bedtime_outlined, Color(0xFF27856A), 'lofi hip hop'),
+    ('Remixes', Icons.graphic_eq, Color(0xFFBA5D07), 'remix'),
+    ('Rick Astley', Icons.music_note, Color(0xFFE8115B), 'Rick Astley'),
+    ('Live sessions', Icons.mic_none, Color(0xFF8D67AB), 'live session'),
+    ('SoundCloud', Icons.cloud_outlined, Color(0xFFFF7700), 'soundcloud'),
+  ];
 
   @override
   void initState() {
     super.initState();
-    if (widget.seed.isNotEmpty) {
-      _controller.text = widget.seed;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _search(widget.seed));
+    unawaited(_loadRecent());
+    if (widget.seed.trim().isNotEmpty) {
+      _controller.text = widget.seed.trim();
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _runSearch(widget.seed.trim()),
+      );
     }
   }
 
   @override
   void didUpdateWidget(covariant SearchScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.seed != oldWidget.seed && widget.seed.isNotEmpty) {
-      _debounce?.cancel();
-      _controller.text = widget.seed;
-      setState(() => _tab = 1);
-      _search(widget.seed);
+    if (widget.seed.trim().isNotEmpty && widget.seed != oldWidget.seed) {
+      _controller.text = widget.seed.trim();
+      _runSearch(widget.seed.trim());
     }
   }
 
@@ -64,480 +84,390 @@ class _SearchScreenState extends State<SearchScreen> {
     super.dispose();
   }
 
-  void _onSearchChanged(String query) {
+  Future<void> _loadRecent() async {
+    await _history.getHistory(); // ensures local cache is ready
+    if (!mounted) return;
+    setState(() => _recent = _history.recentSearches);
+  }
+
+  void _onChanged(String value) {
     _debounce?.cancel();
-    setState(() {
-      _error = null;
-      if (query.trim().isEmpty) {
-        _videos = [];
-        _songs = [];
-        _isSearching = false;
+    final term = value.trim();
+    if (term.isEmpty) {
+      _generation++;
+      if (mounted) {
+        setState(() {
+          _songs = <Track>[];
+          _videos = <Track>[];
+          _searching = false;
+          _hasSearched = false;
+          _lastQuery = '';
+        });
       }
-    });
-    _debounce = Timer(const Duration(milliseconds: 300), () {
-      if (query.trim().isNotEmpty) _search(query);
-    });
-  }
-
-  Future<void> _search(String query) async {
-    final generation = ++_searchGeneration;
-    setState(() {
-      _isSearching = true;
-      _error = null;
-    });
-
-    final extractor = context.read<ExtractorService>();
-    try {
-      final results = await extractor.searchAll(query);
-      if (!mounted || generation != _searchGeneration) return;
-      setState(() {
-        _videos =
-            results.where((track) => track.source == 'youtube').toList();
-        _songs = results.where(extractor.isSongTrack).toList();
-        _isSearching = false;
-        if (_videos.isEmpty && _songs.isEmpty) {
-          _error = 'No results found. Try another search.';
-        }
-      });
-    } catch (e) {
-      if (!mounted || generation != _searchGeneration) return;
-      setState(() {
-        _isSearching = false;
-        _error = e.toString();
-      });
-    }
-  }
-
-  Future<void> _playNow(Track track) async {
-    final player = context.read<AudioPlayerService>();
-    try {
-      await player.playNow(track, context: _songs);
-      if (!mounted) return;
-      _toast('Playing ${track.title}', green: true);
-    } catch (e) {
-      if (!mounted) return;
-      _toast('Playback failed: $e');
-    }
-  }
-
-  /// Normal tap: play when idle, add to Up Next while music is running.
-  Future<void> _playOrEnqueue(Track track) async {
-    final player = context.read<AudioPlayerService>();
-    if (player.isCurrent(track)) return;
-
-    if (player.isPlaying) {
-      player.enqueue(track, excluding: player.currentTrack);
-      _toast('Added to queue: ${track.title}', green: true);
       return;
     }
-    await _playNow(track);
+    _debounce = Timer(const Duration(milliseconds: 320), () {
+      if (term.toLowerCase() == _lastQuery.toLowerCase() && _hasSearched) return;
+      _runSearch(term);
+    });
   }
 
-  Future<void> _playAll() async {
-    if (_songs.isEmpty) return;
-    await _playNow(_songs.first);
-  }
-
-  void _queueAll() {
-    final player = context.read<AudioPlayerService>();
-    player.queueAll(_songs, excluding: player.currentTrack);
-    _toast('${_songs.length} songs added to queue', green: true);
-  }
-
-  void _watch(Track track) {
+  Future<void> _runSearch(String query) async {
     final extractor = context.read<ExtractorService>();
-    final player = context.read<AudioPlayerService>();
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => VideoPlayerScreen(
-          track: track,
-          extractor: extractor,
-          mainPlayer: player,
-        ),
-      ),
-    );
+    final generation = ++_generation;
+    final term = query.trim();
+    if (term.isEmpty) return;
+
+    _lastQuery = term;
+    if (mounted) {
+      setState(() {
+        _searching = true;
+        _hasSearched = true;
+        _songs = <Track>[];
+        _videos = <Track>[];
+      });
+    }
+    unawaited(_history.addRecentSearch(term));
+
+    // Progressive: each source paints its results as soon as it answers.
+    unawaited(_collect(
+      extractor.searchYouTubeMusic(term),
+      generation,
+      songs: true,
+    ));
+    unawaited(_collect(
+      extractor.searchSoundCloud(term),
+      generation,
+      songs: true,
+    ));
+    unawaited(_collect(
+      extractor.searchYouTubeMusic('$term official video'),
+      generation,
+      songs: false,
+    ));
   }
 
-  void _toast(String message, {bool green = false}) {
+  Future<void> _collect(
+    Future<List<Track>> source,
+    int generation, {
+    required bool songs,
+  }) async {
+    try {
+      final tracks = await source;
+      if (!mounted || generation != _generation) return;
+      final filtered = songs
+          ? tracks.where(context.read<ExtractorService>().isSongTrack).toList()
+          : tracks
+              .where((t) => !context.read<ExtractorService>().isSongTrack(t))
+              .toList();
+      setState(() {
+        if (songs) {
+          _songs = _dedupe(<Track>[..._songs, ...filtered]);
+        } else {
+          _videos = _dedupe(<Track>[..._videos, ...filtered]);
+        }
+        _searching = false;
+      });
+    } catch (_) {
+      if (mounted && generation == _generation) {
+        setState(() => _searching = false);
+      }
+    }
+  }
+
+  List<Track> _dedupe(List<Track> tracks) {
+    final seen = <String>{};
+    return tracks
+        .where((track) => seen.add('${track.source}|${track.id}'))
+        .toList();
+  }
+
+  List<Track> get _results {
+    switch (_filter) {
+      case 1:
+        return _songs;
+      case 2:
+        return _videos;
+      default:
+        return <Track>[..._songs, ..._videos];
+    }
+  }
+
+  void _toast(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: green ? AppColors.greenDark : AppColors.danger,
+        backgroundColor: AppColors.danger,
         behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
     );
   }
 
-  Widget _segment({
-    required int index,
-    required IconData icon,
-    required String label,
-    required int count,
-  }) {
-    final active = _tab == index;
-    return Expanded(
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.pill),
-        onTap: () => setState(() => _tab = index),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 11),
-          decoration: BoxDecoration(
-            color: active ? AppColors.green : AppColors.surfaceLight,
-            borderRadius: BorderRadius.circular(AppRadius.pill),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon,
-                  size: 15,
-                  color: active ? Colors.black : AppColors.muted),
-              const SizedBox(width: 7),
-              Text(
-                label,
-                style: TextStyle(
-                  color: active ? Colors.black : AppColors.muted,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w900,
-                  letterSpacing: 1,
-                ),
-              ),
-              const SizedBox(width: 6),
-              Text(
-                '$count',
-                style: TextStyle(
-                  color: active ? Colors.black54 : AppColors.faint,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+  void _play(Track track) {
+    HapticFeedback.lightImpact();
+    final player = context.read<AudioPlayerService>();
+    final queue = _songs.isEmpty ? <Track>[track] : _songs;
+    unawaited(player.playNow(track, context: queue));
+  }
+
+  void _playNext(Track track) {
+    HapticFeedback.lightImpact();
+    context.read<AudioPlayerService>().enqueue(track);
+    _toast('Added next');
+  }
+
+  void _addToQueue(Track track) {
+    HapticFeedback.lightImpact();
+    context.read<AudioPlayerService>().enqueue(track);
+    _toast('Added to queue');
   }
 
   @override
   Widget build(BuildContext context) {
-    final player = context.watch<AudioPlayerService>();
-    final isVideos = _tab == 0;
-    final list = isVideos ? _videos : _songs;
-
     return Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(18, 18, 18, 0),
-              child: Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Search',
-                      style: TextStyle(
-                        color: AppColors.text,
-                        fontSize: 28,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: -0.8,
-                      ),
-                    ),
-                  ),
-                  if (_controller.text.isNotEmpty)
-                    IconButton(
-                      icon: const Icon(Icons.close, color: AppColors.muted),
-                      onPressed: () {
-                        _debounce?.cancel();
-                        _searchGeneration++;
-                        _controller.clear();
-                        _focus.unfocus();
-                        _onSearchChanged('');
-                      },
-                    ),
-                ],
-              ),
-            ),
-
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 12, 18, 12),
-              child: TextField(
-                controller: _controller,
-                focusNode: _focus,
-                style: const TextStyle(color: AppColors.text, fontSize: 15),
-                decoration: InputDecoration(
-                  hintText: 'Search songs, artists or videos…',
-                  hintStyle: const TextStyle(color: AppColors.faint),
-                  prefixIcon: const Icon(Icons.search, color: AppColors.green),
-                  filled: true,
-                  fillColor: AppColors.surfaceLight,
-                  contentPadding: const EdgeInsets.symmetric(vertical: 15),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadius.pill),
-                    borderSide: const BorderSide(color: AppColors.divider),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(AppRadius.pill),
-                    borderSide:
-                        const BorderSide(color: AppColors.green, width: 2),
-                  ),
+              padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+              child: Container(
+                height: 42,
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(AppRadius.pill),
                 ),
-                onChanged: _onSearchChanged,
-                onSubmitted: (value) {
-                  _debounce?.cancel();
-                  if (value.trim().isNotEmpty) _search(value);
-                },
-              ),
-            ),
-
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18),
-              child: Row(
-                children: [
-                  _segment(
-                    index: 0,
-                    icon: Icons.play_circle_fill,
-                    label: 'VIDEOS',
-                    count: _videos.length,
-                  ),
-                  const SizedBox(width: 8),
-                  _segment(
-                    index: 1,
-                    icon: Icons.audiotrack,
-                    label: 'SONGS',
-                    count: _songs.length,
-                  ),
-                ],
-              ),
-            ),
-
-            if (!isVideos && _songs.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 12, 18, 4),
                 child: Row(
                   children: [
-                    Expanded(
-                      child: PillButton(
-                        label: 'PLAY ALL',
-                        icon: Icons.play_arrow,
-                        filled: true,
-                        onPressed: _playAll,
-                      ),
+                    const Padding(
+                      padding: EdgeInsets.only(left: 14),
+                      child: Icon(Icons.search, color: Colors.black, size: 20),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: PillButton(
-                        label: 'QUEUE ALL',
-                        icon: Icons.queue_music,
-                        onPressed: _queueAll,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-            if (_isSearching)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 10),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        valueColor: AlwaysStoppedAnimation(AppColors.green),
-                      ),
-                    ),
-                    SizedBox(width: 10),
-                    Text('Finding music…',
-                        style:
-                            TextStyle(color: AppColors.muted, fontSize: 12)),
-                  ],
-                ),
-              ),
-
-            if (_error != null && !_isSearching)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
-                child: Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: AppColors.danger.withValues(alpha: 0.14),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(
-                    _error!,
-                    style: const TextStyle(
-                        color: AppColors.danger, fontSize: 12),
-                  ),
-                ),
-              ),
-
-            Expanded(
-              child: list.isEmpty && !_isSearching
-                  ? _emptyState(isVideos)
-                  : ListView.separated(
-                      padding: const EdgeInsets.fromLTRB(10, 8, 10, 100),
-                      itemCount: list.length,
-                      separatorBuilder: (_, __) => const SizedBox(height: 2),
-                      itemBuilder: (context, index) {
-                        final track = list[index];
-                        final current = !isVideos && player.isCurrent(track);
-                        final queued = !isVideos && player.isQueued(track);
-                        final badge = current
-                            ? 'PLAYING'
-                            : queued
-                                ? 'QUEUED'
-                                : null;
-
-                        return InkWell(
-                          borderRadius: BorderRadius.circular(12),
-                          onTap: () => isVideos
-                              ? _watch(track)
-                              : _playOrEnqueue(track),
-                          onLongPress:
-                              isVideos ? null : () => _playNow(track),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 9),
-                            decoration: BoxDecoration(
-                              color: current ? const Color(0x331ED760) : null,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Row(
-                              children: [
-                                TrackArtwork(
-                                  url: track.artworkUrl,
-                                  size: 52,
-                                  radius: 9,
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        track.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: AppColors.text,
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Row(
-                                        children: [
-                                          Expanded(
-                                            child: Text(
-                                              track.artist,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                color: AppColors.muted,
-                                                fontSize: 11,
-                                              ),
-                                            ),
-                                          ),
-                                          if (badge != null) ...[
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              badge,
-                                              style: const TextStyle(
-                                                color: AppColors.green,
-                                                fontSize: 9,
-                                                fontWeight: FontWeight.w900,
-                                                letterSpacing: 0.6,
-                                              ),
-                                            ),
-                                          ],
-                                          const SizedBox(width: 6),
-                                          SourceChip(source: track.source),
-                                          const SizedBox(width: 6),
-                                          Text(
-                                            track.formattedDuration,
-                                            style: const TextStyle(
-                                              color: AppColors.faint,
-                                              fontSize: 10,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                if (isVideos)
-                                  const Icon(Icons.play_circle_outline,
-                                      color: AppColors.green, size: 28)
-                                else
-                                  IconButton(
-                                    icon: Icon(
-                                      current
-                                          ? Icons.equalizer
-                                          : Icons.play_arrow,
-                                      color: AppColors.green,
-                                    ),
-                                    tooltip: 'Play now',
-                                    onPressed: () => _playNow(track),
-                                  ),
-                              ],
-                            ),
+                      child: TextField(
+                        controller: _controller,
+                        focusNode: _focus,
+                        onChanged: _onChanged,
+                        onSubmitted: (value) {
+                          _debounce?.cancel();
+                          _runSearch(value);
+                        },
+                        style: const TextStyle(
+                          fontFamily: AppFont.family,
+                          color: Colors.black,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                        cursorColor: Colors.black,
+                        decoration: const InputDecoration(
+                          hintText: 'What do you want to play?',
+                          hintStyle: TextStyle(
+                            fontFamily: AppFont.family,
+                            color: Color(0xFF6A6A6A),
+                            fontSize: 13,
                           ),
-                        );
-                      },
+                          border: InputBorder.none,
+                        ),
+                      ),
                     ),
+                    if (_controller.text.isNotEmpty)
+                      IconButton(
+                        icon: const Icon(Icons.close, color: Colors.black, size: 18),
+                        onPressed: () {
+                          _controller.clear();
+                          _onChanged('');
+                          _focus.unfocus();
+                        },
+                      )
+                    else
+                      const SizedBox(width: 8),
+                  ],
+                ),
+              ),
             ),
+            if (_controller.text.trim().isEmpty)
+              Expanded(child: _browseView())
+            else
+              Column(
+                children: [
+                  _filterChips(),
+                  Expanded(child: _resultsView()),
+                ],
+              ),
           ],
         ),
       ),
     );
   }
 
-  Widget _emptyState(bool isVideos) => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 92,
-                height: 92,
-                decoration: const BoxDecoration(
-                  color: AppColors.surfaceLight,
-                  shape: BoxShape.circle,
+  Widget _filterChips() {
+    const labels = ['All', 'Songs', 'Videos'];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+      child: Row(
+        children: [
+          for (var i = 0; i < labels.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ChoiceChip(
+                label: Text(labels[i]),
+                selected: _filter == i,
+                showCheckmark: false,
+                selectedColor: AppColors.text,
+                backgroundColor: AppColors.highlight,
+                side: BorderSide.none,
+                labelStyle: TextStyle(
+                  fontFamily: AppFont.family,
+                  color: _filter == i ? Colors.black : AppColors.secondaryText,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
                 ),
-                child: Icon(
-                  isVideos ? Icons.movie_outlined : Icons.music_note,
-                  size: 44,
-                  color: AppColors.faint,
-                ),
+                onSelected: (_) {
+                  HapticFeedback.selectionClick();
+                  setState(() => _filter = i);
+                },
               ),
-              const SizedBox(height: 18),
-              Text(
-                isVideos ? 'Watch on the left' : 'Listen on the right',
-                style: const TextStyle(
-                  color: AppColors.text,
-                  fontSize: 17,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                isVideos
-                    ? 'Search YouTube videos, then tap one to watch.'
-                    : 'SoundCloud + song-only YouTube results. Tap to play or queue.',
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: AppColors.faint, fontSize: 12),
-              ),
-            ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _browseView() {
+    return ListView(
+      key: const PageStorageKey<String>('search_browse'),
+      padding: const EdgeInsets.only(bottom: 110),
+      children: [
+        if (_recent.isNotEmpty) ...[
+          const SectionTitle(title: 'Recent searches'),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _recent.map((term) {
+                return InputChip(
+                  label: Text(
+                    term,
+                    style: const TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 11,
+                      color: AppColors.text,
+                    ),
+                  ),
+                  backgroundColor: AppColors.highlight,
+                  side: BorderSide.none,
+                  deleteIcon: const Icon(
+                    Icons.close,
+                    size: 14,
+                    color: AppColors.secondaryText,
+                  ),
+                  onDeleted: () async {
+                    HapticFeedback.selectionClick();
+                    await _history.removeRecentSearch(term);
+                    if (!mounted) return;
+                    setState(() => _recent = _history.recentSearches);
+                  },
+                  onPressed: () {
+                    _controller.text = term;
+                    unawaited(_runSearch(term));
+                  },
+                );
+              }).toList(),
+            ),
           ),
+        ],
+        const SectionTitle(title: 'Browse all'),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          itemCount: _categories.length,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            mainAxisSpacing: 10,
+            crossAxisSpacing: 10,
+            childAspectRatio: 1.7,
+          ),
+          itemBuilder: (context, index) {
+            final item = _categories[index];
+            return PressableCard(
+              color: item.$3.withValues(alpha: 0.9),
+              onTap: () {
+                _controller.text = item.$4;
+                unawaited(_runSearch(item.$4));
+              },
+              child: Stack(
+                children: [
+                  Positioned(
+                    right: -12,
+                    bottom: -14,
+                    child: Icon(
+                      item.$2,
+                      size: 78,
+                      color: Colors.black.withValues(alpha: 0.26),
+                    ),
+                  ),
+                  Text(
+                    item.$1,
+                    style: const TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
         ),
+      ],
+    );
+  }
+
+  Widget _resultsView() {
+    if (_searching && _results.isEmpty) {
+      return ListView.builder(
+        padding: const EdgeInsets.only(bottom: 110),
+        itemCount: 8,
+        itemBuilder: (_, __) => const TrackRowSkeleton(),
       );
+    }
+    if (!_searching && _results.isEmpty) {
+      return const EmptyState(
+        icon: Icons.search_off,
+        title: 'No results',
+        message: 'Try a different spelling or a shorter search.',
+      );
+    }
+
+    return Consumer<AudioPlayerService>(
+      builder: (context, player, _) {
+        return ListView.builder(
+          key: const PageStorageKey<String>('search_results'),
+          padding: const EdgeInsets.only(bottom: 110),
+          itemCount: _results.length + (_searching ? 2 : 0),
+          itemBuilder: (context, index) {
+            if (index >= _results.length) return const TrackRowSkeleton();
+            final track = _results[index];
+            return TrackTile(
+              track: track,
+              isCurrent: player.isCurrent(track),
+              isQueued: player.isQueued(track),
+              onTap: () => _play(track),
+              onPlayNow: () => _play(track),
+              onPlayNext: () => _playNext(track),
+              onAddToQueue: () => _addToQueue(track),
+              onWatch: track.source == 'youtube'
+                  ? () => widget.onOpenVideo(track)
+                  : null,
+            );
+          },
+        );
+      },
+    );
+  }
 }

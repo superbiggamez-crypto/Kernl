@@ -1,18 +1,16 @@
-/// A single play-history record, persisted to SharedPreferences as JSON.
-///
-/// Used by Smart DJ to learn listening habits and avoid disliked artists.
+/// A single play-history record, persisted as JSON.
 class PlayHistoryEntry {
-  final String id;            // track id
+  final String id;
   final String title;
   final String artist;
-  final String source;        // 'youtube' or 'soundcloud'
-  String? artworkUrl;         // cached artwork for "Jump back in"
-  int durationSeconds;        // cached duration for replaying from history
-  int playCount;              // incremented when user listens to >= 80%
-  DateTime lastPlayed;        // mutable — updated on each play
-  bool completedPlay;         // true when song finished naturally
-  bool disliked;              // true when user skipped before 30%
-  double listenPercent;       // 0..100 of the last listen
+  final String source;
+  String? artworkUrl;
+  int durationSeconds;
+  int playCount;
+  DateTime lastPlayed;
+  bool completedPlay;
+  bool disliked;
+  double listenPercent;
 
   PlayHistoryEntry({
     required this.id,
@@ -28,6 +26,8 @@ class PlayHistoryEntry {
     this.listenPercent = 0.0,
   });
 
+  String get key => '$source|$id';
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'title': title,
@@ -42,24 +42,27 @@ class PlayHistoryEntry {
         'listenPercent': listenPercent,
       };
 
-  factory PlayHistoryEntry.fromJson(Map<String, dynamic> json) => PlayHistoryEntry(
-        id: json['id'] as String,
-        title: json['title'] as String,
-        artist: json['artist'] as String,
-        source: json['source'] as String,
-        artworkUrl: json['artworkUrl'] as String?,
-        durationSeconds: (json['durationSeconds'] as num?)?.toInt() ?? 0,
-        playCount: (json['playCount'] as num).toInt(),
-        lastPlayed: DateTime.parse(json['lastPlayed'] as String),
-        completedPlay: json['completedPlay'] as bool? ?? false,
-        disliked: json['disliked'] as bool? ?? false,
-        listenPercent: (json['listenPercent'] as num).toDouble(),
-      );
+  factory PlayHistoryEntry.fromJson(Map<String, dynamic> json) {
+    final rawDate = json['lastPlayed'] as String?;
+    return PlayHistoryEntry(
+      id: (json['id'] as String?) ?? '',
+      title: (json['title'] as String?) ?? 'Untitled',
+      artist: (json['artist'] as String?) ?? 'Unknown artist',
+      source: (json['source'] as String?) ?? 'youtube',
+      artworkUrl: json['artworkUrl'] as String?,
+      durationSeconds: (json['durationSeconds'] as num?)?.toInt() ?? 0,
+      playCount: (json['playCount'] as num?)?.toInt() ?? 0,
+      lastPlayed: rawDate == null
+          ? DateTime.fromMillisecondsSinceEpoch(0)
+          : DateTime.tryParse(rawDate) ?? DateTime.fromMillisecondsSinceEpoch(0),
+      completedPlay: json['completedPlay'] as bool? ?? false,
+      disliked: json['disliked'] as bool? ?? false,
+      listenPercent: (json['listenPercent'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
 }
 
-/// Key used in SharedPreferences.
 const kHistoryKey = 'kernl_play_history';
-
-/// Thresholds shared with Smart DJ / playback.
-const kListenThresholdPercent = 80.0;   // >= 80% counts as a full listen
-const kDislikeThresholdPercent = 30.0;  // <= 30% skip counts as disliked
+const kRecentSearchesKey = 'kernl_recent_searches';
+const kListenThresholdPercent = 80.0;
+const kDislikeThresholdPercent = 30.0;

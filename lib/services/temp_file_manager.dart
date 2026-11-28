@@ -1,107 +1,93 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
+
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
 
-/// Manages temporary playback files — real filesystem operations only.
+/// Cleans up legacy audio files left by older builds.
 ///
-/// RULES (enforced here):
-/// - Save incoming audio to the app's temporary cache directory ONLY.
-/// - Filename: [trackId].[extension] (e.g., dQw4w9WgXcQ.m4a)
-/// - Only ONE temp file exists at a time.
-/// - DELETE: new song starts, user skips, song finishes, app closes.
+/// Kernl now streams directly from just_audio and never downloads a whole
+/// track. This service keeps storage bounded and runs cleanup off the startup
+/// path.
 class TempFileManager {
   TempFileManager._();
   static final TempFileManager instance = TempFileManager._();
 
-  Directory? _tempDir;
+  static const int _maxBytes = 48 * 1024 * 1024;
+  static const Duration _cleanupInterval = Duration(hours: 1);
 
-  Future<Directory> get _dir async {
-    _tempDir ??= await getTemporaryDirectory();
-    return _tempDir!;
+  Future<Directory>? _dirFuture;
+  Timer? _cleanupTimer;
+  bool _started = false;
+
+  Future<Directory> get _dir => _dirFuture ??= getTemporaryDirectory();
+
+  /// Start scheduled cleanup. Safe to call more than once; never awaited by
+  /// the UI startup path.
+  void startCleanup() {
+    if (_started) return;
+    _started = true;
+    _cleanupTimer = Timer.periodic(_cleanupInterval, (_) {
+      unawaited(cleanup());
+    });
+    unawaited(cleanup());
   }
 
-  /// Path for a given track's temp file.
-  File _fileFor(String trackId, String extension) {
-    final dir = _tempDir;
-    final folder = dir?.path ?? '';
-    return File(path.join(folder, 'kernl_$trackId.$extension'));
-  }
-
-  /// Resolve the extension of an existing temp file for [trackId], if any.
-  Future<String?> _existingExtension(String trackId) async {
-    await _dir; // ensure temp dir is initialized
-    const candidates = ['m4a', 'opus', 'mp4', 'mp3', 'webm'];
-    for (final ext in candidates) {
-      final file = _fileFor(trackId, ext);
-      if (await file.exists()) return ext;
-    }
-    return null;
-  }
-
-  /// Returns the currently cached temp file, if any.
-  Future<File?> currentTempFile() async {
-    final trackId = _currentTrackId;
-    if (trackId == null) return null;
-    final ext = await _existingExtension(trackId);
-    if (ext == null) return null;
-    return _fileFor(trackId, ext);
-  }
-
-  String? _currentTrackId;
-
-  /// Save audio bytes to a temp file named [trackId].[extension].
-  /// Deletes any previously existing temp file first (only ONE at a time).
-  Future<File> saveAudio(
-      {required Uint8List data, required String trackId, required String extension}) async {
-    // Enforce only one temp file at a time: remove previous.
-    await deleteCurrentTempFile();
-
-    // Ensure _tempDir is initialized before _fileFor is used.
-    await _dir;
-
-    _currentTrackId = trackId;
-    final file = _fileFor(trackId, extension);
-    await file.writeAsBytes(data, flush: true);
-    return file;
-  }
-
-  /// Delete the current temp file (if any).
-  Future<void> deleteCurrentTempFile() async {
-    final trackId = _currentTrackId;
-    if (trackId != null) {
-      await deleteTempFile(trackId);
-    }
-    _currentTrackId = null;
-  }
-
-  /// Delete a specific track's temp file.
-  Future<void> deleteTempFile(String trackId) async {
-    final ext = await _existingExtension(trackId);
-    if (ext == null) return;
-    final file = _fileFor(trackId, ext);
-    if (await file.exists()) {
-      await file.delete();
-    }
-    if (_currentTrackId == trackId) _currentTrackId = null;
-  }
-
-  /// Clear only Kernl's own cached audio files. Never touch other app files.
-  Future<void> clearAllTempFiles() async {
+  Future<List<File>> _kernlFiles() async {
     final dir = await _dir;
-    const extensions = ['m4a', 'opus', 'mp4', 'mp3', 'webm'];
+    if (!dir.existsSync()) return const <File>[];
+    const extensions = {'.m4a', '.opus', '.mp4', '.mp3', '.webm'};
+    return dir
+        .listSync(recursive: false)
+        .whereType<File>()
+        .where((file) {
+          final name = path.basename(file.path);
+          return name.startsWith('kernl_') &&
+              extensions.any(name.endsWith);
+        })
+        .toList();
+  }
 
-    for (final entity in dir.listSync(recursive: false)) {
-      if (entity is! File) continue;
-      final name = path.basename(entity.path);
-      final isKernlAudio = name.startsWith('kernl_') &&
-          extensions.any((ext) => name.endsWith('.$ext'));
-      if (!isKernlAudio) continue;
+  Future<void> cleanup() async {
+    try {
+      final files = await _kernlFiles();
+      var total = files.fold<int>(0, (sum, file) {
+        return sum + (file.existsSync() ? file.lengthSync() : 0);
+      });
 
+      // Oldest first until the directory is back under the cap.
+      files.sort((a, b) {
+        final aTime = a.existsSync() ? a.lastModifiedSync() : DateTime.fromMillisecondsSinceEpoch(0);
+        final bTime = b.existsSync() ? b.lastModifiedSync() : DateTime.fromMillisecondsSinceEpoch(0);
+        return aTime.compareTo(bTime);
+      });
+
+      for (final file in files) {
+        if (total <= _maxBytes) break;
+        try {
+          final size = file.existsSync() ? file.lengthSync() : 0;
+          file.deleteSync();
+          total -= size;
+        } catch (_) {
+          // A file can disappear between listing and deletion.
+        }
+      }
+    } catch (_) {
+      // Cleanup is best-effort and must never break playback.
+    }
+  }
+
+  Future<void> clearAllTempFiles() async {
+    for (final file in await _kernlFiles()) {
       try {
-        await entity.delete();
+        await file.delete();
       } catch (_) {}
     }
-    _currentTrackId = null;
+  }
+
+  void dispose() {
+    _cleanupTimer?.cancel();
+    _cleanupTimer = null;
+    _started = false;
   }
 }

@@ -1,6 +1,9 @@
+// ignore_for_file: deprecated_member_use
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:video_player/video_player.dart';
 
@@ -9,11 +12,8 @@ import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
 import 'app_theme.dart';
 
-/// Full-screen WATCH side player.
-///
-/// Invidious instances that expose a progressive MP4 play it directly.
-/// Otherwise the video-only MP4 and the AAC audio stream are played together
-/// and kept in sync.
+/// Full-screen video view. Progressive MP4 plays directly; otherwise the
+/// video-only MP4 and the AAC stream are kept in sync.
 class VideoPlayerScreen extends StatefulWidget {
   final Track track;
   final ExtractorService extractor;
@@ -43,7 +43,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   @override
   void initState() {
     super.initState();
-    _prepare();
+    unawaited(_prepare());
   }
 
   Future<void> _prepare() async {
@@ -51,12 +51,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     AudioPlayer? audio;
 
     try {
-      // Never let the LISTEN side play over the video, but resume it when the
-      // watch screen is closed if it was playing before.
       _resumeMainOnExit = widget.mainPlayer.isPlaying;
-      if (_resumeMainOnExit) {
-        await widget.mainPlayer.pause();
-      }
+      if (_resumeMainOnExit) await widget.mainPlayer.pause();
 
       final stream = await widget.extractor.resolveVideoStreamUrl(widget.track);
       video = VideoPlayerController.networkUrl(
@@ -64,7 +60,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         httpHeaders: widget.extractor.streamHeaders('youtube'),
       );
       await video.initialize();
-
       if (!mounted) {
         await video.dispose();
         return;
@@ -81,12 +76,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         _audioPositionSub = audio.positionStream.listen((position) {
           _audioPosition = position;
         });
-        if (!mounted) {
-          await _audioPositionSub?.cancel();
-          await video.dispose();
-          await audio.dispose();
-          return;
-        }
       }
 
       if (!mounted) {
@@ -103,10 +92,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       });
 
       _syncTimer = Timer.periodic(
-        const Duration(milliseconds: 700),
+        const Duration(milliseconds: 500),
         (_) => _syncAudio(),
       );
-
       await video.play();
       if (audio != null) await audio.play();
     } catch (e) {
@@ -125,18 +113,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final video = _video;
     final audio = _audio;
     if (video == null || audio == null || !video.value.isPlaying) return;
-
     final target = video.value.position;
-    final drift = (target - _audioPosition).abs().inMilliseconds;
-    if (drift > 350) {
-      audio.seek(target).catchError((_) => null);
+    if ((target - _audioPosition).abs().inMilliseconds > 350) {
+      unawaited(audio.seek(target).catchError((_) => Duration.zero));
     }
   }
 
   Future<void> _toggle() async {
     final video = _video;
     if (video == null) return;
-
+    HapticFeedback.lightImpact();
     if (video.value.isPlaying) {
       await video.pause();
       await _audio?.pause();
@@ -150,12 +136,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   Future<void> _seek(Duration requested) async {
     final video = _video;
     if (video == null) return;
-
+    HapticFeedback.selectionClick();
     var position = requested;
     final duration = video.value.duration;
     if (position < Duration.zero) position = Duration.zero;
     if (duration > Duration.zero && position > duration) position = duration;
-
     await video.seekTo(position);
     await _audio?.seek(position);
     _audioPosition = position;
@@ -163,20 +148,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   }
 
   String _clock(Duration value) {
+    final hours = value.inHours;
     final minutes = value.inMinutes.remainder(60).toString().padLeft(2, '0');
     final seconds = value.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$minutes:$seconds';
+    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
   }
 
   @override
   void dispose() {
     _syncTimer?.cancel();
-    _audioPositionSub?.cancel();
+    unawaited(_audioPositionSub?.cancel());
     _video?.dispose();
     _audio?.dispose();
-    if (_resumeMainOnExit && !widget.mainPlayer.isPlaying) {
-      unawaited(widget.mainPlayer.togglePlayPause());
-    }
+    if (_resumeMainOnExit) unawaited(widget.mainPlayer.resumeFromVideo());
     super.dispose();
   }
 
@@ -199,33 +183,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
               Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.arrow_back, color: AppColors.text),
+                    icon: const Icon(Icons.keyboard_arrow_down),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
-                  const Text(
-                    'WATCH',
-                    style: TextStyle(
-                      color: AppColors.text,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 1.8,
-                    ),
-                  ),
+                  const Text('WATCH', style: AppFont.eyebrow),
                   const Spacer(),
                   Container(
                     padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 6),
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
                     decoration: BoxDecoration(
-                      color: AppColors.surfaceLight,
+                      color: AppColors.highlight,
                       borderRadius: BorderRadius.circular(AppRadius.pill),
                     ),
                     child: const Text(
                       'AD-FREE',
                       style: TextStyle(
+                        fontFamily: AppFont.family,
                         color: AppColors.green,
                         fontSize: 9,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 1,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
@@ -249,19 +227,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                         'Video failed to load: $_error',
                         textAlign: TextAlign.center,
                         style: const TextStyle(
-                            color: AppColors.danger, fontSize: 12),
+                          fontFamily: AppFont.family,
+                          color: AppColors.danger,
+                          fontSize: 12,
+                        ),
                       ),
                     ),
                   ),
                 )
               else
                 AspectRatio(
-                  aspectRatio:
-                      video!.value.aspectRatio > 0 ? video.value.aspectRatio : 16 / 9,
+                  aspectRatio: video!.value.aspectRatio > 0
+                      ? video.value.aspectRatio
+                      : 16 / 9,
                   child: GestureDetector(
                     onTap: _toggle,
                     child: ClipRRect(
-                      borderRadius: BorderRadius.circular(AppRadius.medium),
+                      borderRadius: BorderRadius.circular(AppRadius.card),
                       child: Container(
                         color: Colors.black,
                         child: VideoPlayer(video),
@@ -269,37 +251,32 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     ),
                   ),
                 ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 18),
               Text(
-                widget.track.title,
+                widget.track.displayTitle,
                 style: const TextStyle(
-                  color: AppColors.text,
-                  fontSize: 18,
+                  fontFamily: AppFont.family,
+                  fontSize: 20,
                   fontWeight: FontWeight.w800,
+                  color: AppColors.text,
                 ),
               ),
               const SizedBox(height: 4),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      widget.track.artist,
-                      style: const TextStyle(
-                          color: AppColors.muted, fontSize: 13),
-                    ),
-                  ),
-                  const SourceChip(source: 'youtube'),
-                ],
-              ),
+              Text(widget.track.displayArtist, style: AppFont.subtitle),
               const SizedBox(height: 18),
               if (video != null && _error == null) ...[
-                Slider(
-                  value: (position.inMilliseconds.clamp(0, maxMs) / maxMs)
-                      .toDouble(),
-                  activeColor: AppColors.green,
-                  inactiveColor: AppColors.surfaceLight,
-                  onChanged: (value) => _seek(
-                    Duration(milliseconds: (value * maxMs).round()),
+                SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    activeTrackColor: AppColors.text,
+                    inactiveTrackColor: const Color(0xFF4D4D4D),
+                    thumbColor: AppColors.text,
+                  ),
+                  child: Slider(
+                    value: (position.inMilliseconds.clamp(0, maxMs) / maxMs)
+                        .toDouble(),
+                    onChanged: (value) => unawaited(
+                      _seek(Duration(milliseconds: (value * maxMs).round())),
+                    ),
                   ),
                 ),
                 Padding(
@@ -307,46 +284,44 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(_clock(position),
-                          style: const TextStyle(
-                              color: AppColors.faint, fontSize: 11)),
-                      Text(_clock(duration),
-                          style: const TextStyle(
-                              color: AppColors.faint, fontSize: 11)),
+                      Text(_clock(position), style: AppFont.caption),
+                      Text(_clock(duration), style: AppFont.caption),
                     ],
                   ),
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 14),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     _VideoControl(
                       icon: Icons.replay_10,
-                      onPressed: () =>
-                          _seek(position - const Duration(seconds: 10)),
+                      onPressed: () => unawaited(
+                            _seek(position - const Duration(seconds: 10)),
+                          ),
                     ),
-                    const SizedBox(width: 18),
+                    const SizedBox(width: 20),
                     GestureDetector(
                       onTap: _toggle,
                       child: Container(
-                        width: 68,
-                        height: 68,
+                        width: 64,
+                        height: 64,
                         decoration: const BoxDecoration(
                           shape: BoxShape.circle,
-                          color: AppColors.green,
+                          color: Colors.white,
                         ),
                         child: Icon(
                           playing ? Icons.pause : Icons.play_arrow,
                           color: Colors.black,
-                          size: 34,
+                          size: 30,
                         ),
                       ),
                     ),
-                    const SizedBox(width: 18),
+                    const SizedBox(width: 20),
                     _VideoControl(
                       icon: Icons.forward_10,
-                      onPressed: () =>
-                          _seek(position + const Duration(seconds: 10)),
+                      onPressed: () => unawaited(
+                            _seek(position + const Duration(seconds: 10)),
+                          ),
                     ),
                   ],
                 ),
@@ -367,18 +342,9 @@ class _VideoControl extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onPressed,
-      borderRadius: BorderRadius.circular(999),
-      child: Container(
-        width: 48,
-        height: 48,
-        decoration: const BoxDecoration(
-          shape: BoxShape.circle,
-          color: Color(0x33FFFFFF),
-        ),
-        child: Icon(icon, color: AppColors.text, size: 24),
-      ),
+    return IconButton(
+      icon: Icon(icon, color: AppColors.text, size: 24),
+      onPressed: onPressed,
     );
   }
 }

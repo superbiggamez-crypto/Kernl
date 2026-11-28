@@ -1,118 +1,308 @@
+// ignore_for_file: deprecated_member_use
+
 import 'package:flutter/material.dart';
 
-/// Design tokens inspired by Spotify, YouTube Music and Deezer:
-/// near-black immersive surfaces, one functional accent, bold compact type,
-/// pill/circle geometry and artwork as the main source of color.
+/// Dark design tokens. Layout and motion are inspired by modern music apps;
+/// branding, fonts and assets are original to Kernl.
 abstract final class AppColors {
-  static const Color background = Color(0xFF090909);
-  static const Color surface = Color(0xFF141414);
-  static const Color surfaceLight = Color(0xFF1F1F1F);
-  static const Color surfaceRaised = Color(0xFF252525);
-  static const Color green = Color(0xFF1ED760);
-  static const Color greenDark = Color(0xFF1DB954);
-  static const Color text = Colors.white;
-  static const Color muted = Color(0xFFB3B3B3);
-  static const Color faint = Color(0xFF747474);
-  static const Color divider = Color(0xFF2A2A2A);
-  static const Color danger = Color(0xFFF3727F);
-  static const Color warning = Color(0xFFFFA42B);
-  static const Color info = Color(0xFF539DF5);
+  static const Color background = Color(0xFF121212);
+  static const Color surface = Color(0xFF181818);
+  static const Color surfaceHover = Color(0xFF2A2A2A);
+  static const Color highlight = Color(0xFF282828);
+  static const Color green = Color(0xFF1DB954);
+  static const Color greenPressed = Color(0xFF1ED760);
+  static const Color text = Color(0xFFFFFFFF);
+  static const Color secondaryText = Color(0xFFB3B3B3);
+  static const Color tertiaryText = Color(0xFF727272);
+  static const Color divider = Color(0xFF282828);
+  static const Color danger = Color(0xFFE22134);
+
+  // Backwards-compatible aliases used by older widgets.
+  static const Color muted = secondaryText;
+  static const Color faint = tertiaryText;
+  static const Color surfaceLight = highlight;
+  static const Color surfaceRaised = highlight;
+  static const Color greenDark = green;
 }
 
 abstract final class AppRadius {
-  static const double small = 8;
-  static const double medium = 14;
-  static const double large = 20;
+  static const double small = 4;
+  static const double medium = 8;
+  static const double card = 8;
   static const double pill = 999;
 }
 
-class KernlCard extends StatelessWidget {
-  final Widget child;
-  final EdgeInsetsGeometry padding;
-  final Color? color;
-  final BoxBorder? border;
-  final VoidCallback? onTap;
+abstract final class AppMotion {
+  static const Duration fast = Duration(milliseconds: 200);
+  static const Duration normal = Duration(milliseconds: 280);
+  static const Curve ease = Cubic(0.215, 0.61, 0.355, 1); // easeOutCubic
+}
 
-  const KernlCard({
+abstract final class AppFont {
+  static const String family = 'Montserrat';
+
+  static const TextStyle display = TextStyle(
+    fontFamily: family,
+    fontSize: 30,
+    height: 1.1,
+    fontWeight: FontWeight.w800,
+    letterSpacing: -1.2,
+    color: AppColors.text,
+  );
+  static const TextStyle heading = TextStyle(
+    fontFamily: family,
+    fontSize: 24,
+    height: 1.15,
+    fontWeight: FontWeight.w800,
+    letterSpacing: -0.8,
+    color: AppColors.text,
+  );
+  static const TextStyle title = TextStyle(
+    fontFamily: family,
+    fontSize: 16,
+    fontWeight: FontWeight.w500,
+    color: AppColors.text,
+  );
+  static const TextStyle rowTitle = TextStyle(
+    fontFamily: family,
+    fontSize: 14,
+    fontWeight: FontWeight.w600,
+    color: AppColors.text,
+  );
+  static const TextStyle subtitle = TextStyle(
+    fontFamily: family,
+    fontSize: 13,
+    fontWeight: FontWeight.w400,
+    color: AppColors.secondaryText,
+  );
+  static const TextStyle caption = TextStyle(
+    fontFamily: family,
+    fontSize: 11,
+    fontWeight: FontWeight.w500,
+    color: AppColors.tertiaryText,
+  );
+  static const TextStyle eyebrow = TextStyle(
+    fontFamily: family,
+    fontSize: 10,
+    fontWeight: FontWeight.w700,
+    letterSpacing: 1.4,
+    color: AppColors.secondaryText,
+  );
+}
+
+ThemeData buildAppTheme() {
+  const scheme = ColorScheme.dark(
+    primary: AppColors.green,
+    onPrimary: Colors.black,
+    secondary: AppColors.green,
+    onSecondary: Colors.black,
+    surface: AppColors.surface,
+    onSurface: AppColors.text,
+    error: AppColors.danger,
+    onError: Colors.white,
+    outline: AppColors.divider,
+  );
+
+  return ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    colorScheme: scheme,
+    primaryColor: AppColors.green,
+    scaffoldBackgroundColor: AppColors.background,
+    canvasColor: AppColors.background,
+    fontFamily: AppFont.family,
+    textTheme: const TextTheme(
+      displayLarge: AppFont.display,
+      displayMedium: AppFont.heading,
+      titleLarge: AppFont.heading,
+      titleMedium: AppFont.title,
+      bodyLarge: AppFont.subtitle,
+      bodyMedium: AppFont.subtitle,
+      bodySmall: AppFont.caption,
+      labelLarge: AppFont.rowTitle,
+      labelMedium: AppFont.caption,
+      labelSmall: AppFont.eyebrow,
+    ),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      centerTitle: false,
+      titleTextStyle: AppFont.heading,
+      iconTheme: IconThemeData(color: AppColors.text),
+    ),
+    iconTheme: const IconThemeData(color: AppColors.text),
+    dividerColor: AppColors.divider,
+    sliderTheme: const SliderThemeData(
+      activeTrackColor: AppColors.text,
+      inactiveTrackColor: Color(0xFF4D4D4D),
+      thumbColor: AppColors.text,
+      overlayColor: Color(0x33FFFFFF),
+    ),
+    switchTheme: SwitchThemeData(
+      thumbColor: WidgetStateProperty.resolveWith<Color?>(
+        (states) => states.contains(WidgetState.selected)
+            ? Colors.black
+            : AppColors.secondaryText,
+      ),
+      trackColor: WidgetStateProperty.resolveWith<Color?>(
+        (states) => states.contains(WidgetState.selected)
+            ? AppColors.green
+            : AppColors.highlight,
+      ),
+    ),
+    splashFactory: InkRipple.splashFactory,
+  );
+}
+
+/// Card with Spotify-style flat surfaces and a subtle pressed scale.
+class PressableCard extends StatefulWidget {
+  final Widget child;
+  final Color color;
+  final EdgeInsetsGeometry padding;
+  final VoidCallback? onTap;
+  final double radius;
+
+  const PressableCard({
     super.key,
     required this.child,
-    this.padding = const EdgeInsets.all(14),
-    this.color,
-    this.border,
+    this.color = AppColors.surface,
+    this.padding = const EdgeInsets.all(12),
     this.onTap,
+    this.radius = AppRadius.card,
   });
 
   @override
-  Widget build(BuildContext context) {
-    final card = Container(
-      padding: padding,
-      decoration: BoxDecoration(
-        color: color ?? AppColors.surface,
-        borderRadius: BorderRadius.circular(AppRadius.medium),
-        border: border,
-        boxShadow: const [
-          BoxShadow(
-            color: Color(0x33000000),
-            blurRadius: 16,
-            offset: Offset(0, 8),
-          ),
-        ],
-      ),
-      child: child,
-    );
+  State<PressableCard> createState() => _PressableCardState();
+}
 
-    if (onTap == null) return card;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(AppRadius.medium),
-      child: card,
+class _PressableCardState extends State<PressableCard> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: widget.onTap == null ? null : (_) => setState(() => _pressed = true),
+      onTapUp: widget.onTap == null ? null : (_) => setState(() => _pressed = false),
+      onTapCancel: widget.onTap == null ? null : () => setState(() => _pressed = false),
+      onTap: widget.onTap,
+      child: AnimatedScale(
+        scale: _pressed ? 0.97 : 1.0,
+        duration: AppMotion.fast,
+        curve: AppMotion.ease,
+        child: AnimatedContainer(
+          duration: AppMotion.fast,
+          padding: widget.padding,
+          decoration: BoxDecoration(
+            color: _pressed ? AppColors.surfaceHover : widget.color,
+            borderRadius: BorderRadius.circular(widget.radius),
+          ),
+          child: widget.child,
+        ),
+      ),
     );
   }
 }
 
-class SectionHeader extends StatelessWidget {
+class SectionTitle extends StatelessWidget {
   final String title;
-  final Widget? action;
+  final Widget? trailing;
+  final EdgeInsetsGeometry padding;
 
-  const SectionHeader({super.key, required this.title, this.action});
+  const SectionTitle({
+    super.key,
+    required this.title,
+    this.trailing,
+    this.padding = const EdgeInsets.fromLTRB(16, 20, 16, 10),
+  });
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 20, 18, 10),
+      padding: padding,
       child: Row(
         children: [
           Expanded(
             child: Text(
               title,
               style: const TextStyle(
-                color: AppColors.text,
+                fontFamily: AppFont.family,
                 fontSize: 18,
                 fontWeight: FontWeight.w800,
-                letterSpacing: -0.3,
+                letterSpacing: -0.4,
+                color: AppColors.text,
               ),
             ),
           ),
-          if (action != null) action!,
+          if (trailing != null) trailing!,
         ],
       ),
     );
   }
 }
 
-class PillButton extends StatelessWidget {
-  final String label;
+class EmptyState extends StatelessWidget {
   final IconData icon;
+  final String title;
+  final String message;
+  final Widget? action;
+
+  const EmptyState({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.message,
+    this.action,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 88,
+              height: 88,
+              decoration: const BoxDecoration(
+                color: AppColors.highlight,
+                shape: BoxShape.circle,
+              ),
+              child: Icon(icon, size: 40, color: AppColors.tertiaryText),
+            ),
+            const SizedBox(height: 18),
+            Text(title, style: AppFont.rowTitle, textAlign: TextAlign.center),
+            const SizedBox(height: 8),
+            Text(
+              message,
+              style: AppFont.caption,
+              textAlign: TextAlign.center,
+            ),
+            if (action != null) ...[
+              const SizedBox(height: 18),
+              action!,
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class GreenButton extends StatelessWidget {
+  final String label;
+  final IconData? icon;
   final VoidCallback? onPressed;
-  final bool filled;
   final bool compact;
 
-  const PillButton({
+  const GreenButton({
     super.key,
     required this.label,
-    required this.icon,
+    this.icon,
     this.onPressed,
-    this.filled = false,
     this.compact = false,
   });
 
@@ -120,119 +310,24 @@ class PillButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return FilledButton.icon(
       style: FilledButton.styleFrom(
-        backgroundColor: filled ? AppColors.green : AppColors.surfaceLight,
-        foregroundColor: filled ? Colors.black : AppColors.text,
-        disabledBackgroundColor: AppColors.surfaceLight,
-        disabledForegroundColor: AppColors.faint,
+        backgroundColor: AppColors.green,
+        foregroundColor: Colors.black,
+        disabledBackgroundColor: AppColors.highlight,
+        disabledForegroundColor: AppColors.tertiaryText,
         shape: const StadiumBorder(),
         padding: EdgeInsets.symmetric(
-          horizontal: compact ? 12 : 16,
-          vertical: compact ? 8 : 11,
+          horizontal: compact ? 14 : 20,
+          vertical: compact ? 8 : 12,
+        ),
+        textStyle: const TextStyle(
+          fontFamily: AppFont.family,
+          fontWeight: FontWeight.w700,
+          fontSize: 12,
         ),
       ),
       onPressed: onPressed,
-      icon: Icon(icon, size: compact ? 15 : 17),
-      label: Text(
-        label,
-        style: TextStyle(
-          fontSize: compact ? 11 : 12,
-          fontWeight: FontWeight.w800,
-          letterSpacing: 1,
-        ),
-      ),
-    );
-  }
-}
-
-class BrandMark extends StatelessWidget {
-  final double size;
-
-  const BrandMark({super.key, this.size = 34});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: size,
-      height: size,
-      decoration: const BoxDecoration(
-        shape: BoxShape.circle,
-        gradient: LinearGradient(
-          colors: [AppColors.green, Color(0xFF0E8B49)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-      ),
-      child: Icon(
-        Icons.graphic_eq,
-        size: size * 0.55,
-        color: Colors.black,
-      ),
-    );
-  }
-}
-
-/// Circular/rounded artwork with a safe placeholder.
-class TrackArtwork extends StatelessWidget {
-  final String? url;
-  final double size;
-  final double radius;
-
-  const TrackArtwork({
-    super.key,
-    required this.url,
-    this.size = 48,
-    this.radius = 8,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: (url == null || url!.isEmpty)
-          ? _placeholder(size)
-          : Image.network(
-              url!,
-              width: size,
-              height: size,
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => _placeholder(size),
-            ),
-    );
-  }
-
-  Widget _placeholder(double size) => Container(
-        width: size,
-        height: size,
-        color: AppColors.surfaceLight,
-        child: Icon(Icons.music_note, size: size * 0.45,
-            color: AppColors.muted),
-      );
-}
-
-/// Small SOURCE pill shown on result/queue rows.
-class SourceChip extends StatelessWidget {
-  final String source;
-
-  const SourceChip({super.key, required this.source});
-
-  @override
-  Widget build(BuildContext context) {
-    final isYouTube = source == 'youtube';
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: isYouTube ? const Color(0x33FF0000) : const Color(0x33FF5500),
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(
-        isYouTube ? 'YT MUSIC' : 'SOUNDCLOUD',
-        style: TextStyle(
-          color: isYouTube ? const Color(0xFFFF8A80) : const Color(0xFFFFAB91),
-          fontSize: 9,
-          fontWeight: FontWeight.w800,
-          letterSpacing: 0.6,
-        ),
-      ),
+      icon: Icon(icon ?? Icons.play_arrow, size: compact ? 15 : 17),
+      label: Text(label),
     );
   }
 }

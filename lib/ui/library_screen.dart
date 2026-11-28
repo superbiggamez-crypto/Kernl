@@ -1,0 +1,168 @@
+// ignore_for_file: deprecated_member_use
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+
+import '../models/history_entry.dart';
+import '../models/track.dart';
+import '../services/audio_player_service.dart';
+import '../services/history_manager.dart';
+import 'app_theme.dart';
+import 'widgets/track_tile.dart';
+
+class LibraryScreen extends StatefulWidget {
+  const LibraryScreen({super.key});
+
+  @override
+  State<LibraryScreen> createState() => _LibraryScreenState();
+}
+
+class _LibraryScreenState extends State<LibraryScreen> {
+  final _history = HistoryManager.instance;
+  List<PlayHistoryEntry> _entries = <PlayHistoryEntry>[];
+  bool _loaded = false;
+  bool _recentOnly = true;
+
+  static Track _track(PlayHistoryEntry entry) => Track(
+        id: entry.id,
+        source: entry.source,
+        title: entry.title,
+        artist: entry.artist,
+        artworkUrl: entry.artworkUrl,
+        duration: Duration(seconds: entry.durationSeconds),
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  Future<void> _load() async {
+    final entries = await _history.getHistory();
+    if (!mounted) return;
+    setState(() {
+      _entries = entries;
+      _loaded = true;
+    });
+  }
+
+  void _play(Track track) {
+    HapticFeedback.lightImpact();
+    final player = context.read<AudioPlayerService>();
+    unawaited(
+      player.playNow(
+        track,
+        context: _entries.map(_track).toList(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final shown = _recentOnly
+        ? _entries.take(40).toList()
+        : _entries.where((e) => e.playCount > 0).toList();
+
+    return Scaffold(
+      backgroundColor: AppColors.background,
+      body: SafeArea(
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text('Your Library', style: AppFont.heading),
+                  ),
+                  if (_entries.isNotEmpty)
+                    IconButton(
+                      tooltip: 'Clear history',
+                      icon: const Icon(Icons.delete_outline),
+                      onPressed: () async {
+                        await _history.clearHistory();
+                        if (!mounted) return;
+                        setState(() => _entries = <PlayHistoryEntry>[]);
+                      },
+                    ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  ChoiceChip(
+                    label: const Text('Recently played'),
+                    selected: _recentOnly,
+                    showCheckmark: false,
+                    selectedColor: AppColors.text,
+                    backgroundColor: AppColors.highlight,
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 11,
+                      color: _recentOnly ? Colors.black : AppColors.secondaryText,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onSelected: (_) => setState(() => _recentOnly = true),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: const Text('History'),
+                    selected: !_recentOnly,
+                    showCheckmark: false,
+                    selectedColor: AppColors.text,
+                    backgroundColor: AppColors.highlight,
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 11,
+                      color: !_recentOnly ? Colors.black : AppColors.secondaryText,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onSelected: (_) => setState(() => _recentOnly = false),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: !_loaded || shown.isEmpty
+                  ? const EmptyState(
+                      icon: Icons.library_music_outlined,
+                      title: 'Nothing here yet',
+                      message: 'Songs you play will collect in Your Library.',
+                    )
+                  : Consumer<AudioPlayerService>(
+                      builder: (context, player, _) {
+                        return ListView.builder(
+                          key: const PageStorageKey<String>('library_list'),
+                          padding: const EdgeInsets.only(bottom: 110),
+                          itemCount: shown.length,
+                          itemBuilder: (context, index) {
+                            final track = _track(shown[index]);
+                            return TrackTile(
+                              track: track,
+                              isCurrent: player.isCurrent(track),
+                              isQueued: player.isQueued(track),
+                              onTap: () => _play(track),
+                              onPlayNow: () => _play(track),
+                              onPlayNext: () => player.enqueue(track),
+                              onAddToQueue: () => player.enqueue(track),
+                            );
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

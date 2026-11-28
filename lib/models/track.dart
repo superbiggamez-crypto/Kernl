@@ -1,45 +1,43 @@
-/// A playable track with REAL metadata and a REAL stream URL.
+/// A playable track with real metadata from YouTube or SoundCloud.
 ///
-/// Every field is populated from live extractor/network calls — there is no
-/// hardcoded or mock data anywhere in this class.
+/// [streamUrl] is only a hint: it is never persisted and is re-resolved at
+/// playback time because signed CDN URLs expire.
 class Track {
-  /// Unique id of the track (YouTube videoId / SoundCloud track id).
   final String id;
-
-  /// Source: 'youtube' (YouTube Music) or 'soundcloud'.
   final String source;
-
   final String title;
   final String artist;
 
-  /// REAL artwork URL (network image). May be null if the source didn't provide one.
+  /// Network artwork URL. May be null when the source provides no artwork.
   final String? artworkUrl;
 
-  /// REAL working stream link. Used ONCE: downloaded to a temp file, then discarded.
+  /// Last resolved stream URL. Kept in memory only; may be empty.
   final String streamUrl;
 
   final Duration duration;
 
-  /// Smart DJ label: when true, shows "✨ Suggested" in the queue.
+  /// True when injected by Smart DJ (shown as a suggested song in the queue).
   final bool isSuggested;
 
-  Track({
+  const Track({
     required this.id,
     required this.source,
     required this.title,
     required this.artist,
     this.artworkUrl,
-    required this.streamUrl,
+    this.streamUrl = '',
     required this.duration,
     this.isSuggested = false,
   });
 
+  String get displayTitle => title.trim().isEmpty ? 'Untitled' : title;
+  String get displayArtist => artist.trim().isEmpty ? 'Unknown artist' : artist;
+  bool get hasArtwork => artworkUrl != null && artworkUrl!.isNotEmpty;
+
   /// Duration as "M:SS".
   String get formattedDuration {
-    final total = duration.inSeconds;
-    final minutes = total ~/ 60;
-    final seconds = total % 60;
-    return '$minutes:${seconds.toString().padLeft(2, '0')}';
+    final total = duration.inSeconds < 0 ? 0 : duration.inSeconds;
+    return '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
   }
 
   Map<String, dynamic> toJson() => {
@@ -48,31 +46,37 @@ class Track {
         'title': title,
         'artist': artist,
         'artworkUrl': artworkUrl,
-        'streamUrl': streamUrl,
         'duration': duration.inSeconds,
         'isSuggested': isSuggested,
       };
 
-  factory Track.fromJson(Map<String, dynamic> json) => Track(
-        id: json['id'] as String,
-        source: json['source'] as String,
-        title: json['title'] as String,
-        artist: json['artist'] as String,
-        artworkUrl: json['artworkUrl'] as String?,
-        streamUrl: json['streamUrl'] as String,
-        duration: Duration(seconds: (json['duration'] as num).toInt()),
-        isSuggested: json['isSuggested'] as bool? ?? false,
-      );
+  factory Track.fromJson(Map<String, dynamic> json) {
+    final source = (json['source'] as String?) ?? 'youtube';
+    return Track(
+      id: (json['id'] as String?) ?? '',
+      source: source,
+      title: (json['title'] as String?) ?? 'Untitled',
+      artist: (json['artist'] as String?) ?? 'Unknown artist',
+      artworkUrl: json['artworkUrl'] as String?,
+      streamUrl: '',
+      duration: Duration(seconds: (json['duration'] as num?)?.toInt() ?? 0),
+      isSuggested: json['isSuggested'] as bool? ?? false,
+    );
+  }
 
   @override
-  String toString() => 'Track(id: $id, source: $source, title: $title, artist: $artist)';
+  String toString() =>
+      'Track(id: $id, source: $source, title: $displayTitle, artist: $displayArtist)';
 
   /// Two tracks are the same if id + source match.
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is Track && runtimeType == other.runtimeType && id == other.id && source == other.source;
+      other is Track &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          source == other.source;
 
   @override
-  int get hashCode => id.hashCode ^ source.hashCode;
+  int get hashCode => Object.hash(id, source);
 }
