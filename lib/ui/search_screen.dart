@@ -176,6 +176,9 @@ class _SearchScreenState extends State<SearchScreen> {
       setState(() {
         if (songs) {
           _songs = _dedupe(<Track>[..._songs, ...filtered]);
+          // Pre-resolve stream URLs for the top 3 songs so they're ready
+          // before the user taps. Low priority, cancelled on new search.
+          unawaited(_prefetchSongUrls(_songs.take(3).toList(), generation));
         } else {
           _videos = _dedupe(<Track>[..._videos, ...filtered]);
         }
@@ -190,6 +193,21 @@ class _SearchScreenState extends State<SearchScreen> {
           _pendingSearches = (_pendingSearches - 1).clamp(0, 3);
           _searching = _pendingSearches > 0;
         });
+      }
+    }
+  }
+
+  /// Pre-resolves stream URLs for a small list of songs in the background.
+  /// Cancelled implicitly by the generation check — a new search bumps
+  /// `_generation`, so stale prefetches stop resolving.
+  Future<void> _prefetchSongUrls(List<Track> tracks, int gen) async {
+    final extractor = context.read<ExtractorService>();
+    for (final track in tracks) {
+      if (gen != _generation) return;
+      try {
+        await extractor.getStreamUrl(track);
+      } catch (_) {
+        // Prefetch is best-effort; failures don't block the UI.
       }
     }
   }

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/track.dart';
 
@@ -79,6 +80,31 @@ class ExtractorService {
 
   final Map<String, _CachedUrl> _streamCache = <String, _CachedUrl>{};
   final Map<String, Future<String>> _inFlight = <String, Future<String>>{};
+
+  /// Single reusable youtube_explode client for direct YouTube stream resolution.
+  final _yt = YoutubeExplode();
+
+  /// Tracks Invidious instance health (latency + failures) in memory.
+  final Map<String, _InstanceHealth> _instanceHealth = <String, _InstanceHealth>{};
+
+  /// Per-stage timing log for debugging playback start latency (visible in
+  /// release builds via debugPrint).
+  final List<_TimingEntry> _timings = <_TimingEntry>[];
+  static const int _maxTimings = 200;
+
+  void _recordTiming(String stage, Duration elapsed, {String? resolver}) {
+    _timings.add(_TimingEntry(stage, elapsed, resolver: resolver));
+    if (_timings.length > _maxTimings) _timings.removeAt(0);
+    if (kDebugMode) {
+      debugPrint(
+        'KERNL_TIMING $stage ${elapsed.inMilliseconds}ms'
+        '${resolver != null ? ' [$resolver]' : ''}',
+      );
+    }
+  }
+
+  /// Call at the start of a timed stage; returns a stopwatch.
+  Stopwatch _startTimer() => Stopwatch()..start();
 
   /// Starts an isolated, cancellable search session. Cancel it when the user
   /// changes the query so stale HTTP requests are closed immediately.
@@ -489,6 +515,23 @@ class ExtractorService {
   }
 
   Future<String> _resolveYouTubeStream(Track track) async {
+    final stopwatch = _startTimer();
+
+    // --- PRIMARY: youtube_explode_dart (direct from Google CDN) ---
+    try {
+      final url = await _resolveYouTubeExplode(track).timeout(
+        const Duration(seconds: 4),
+      );
+      _recordTiming('ytexplode_resolve', stopwatch.elapsed,
+          resolver: 'youtube_explode');
+      return url;
+    } catch (e, st) {
+      _recordTiming('ytexplode_fail', stopwatch.elapsed,
+          resolver: 'youtube_explode');
+      if (kDebugMode) debugPrint('KERNL_YT_EXPLODE_FAILED: $e\n$st');
+    }
+
+    // --- FALLBACK: Invidious instances ---
     final instances = <String>[
       if (_lastWorkingInstance != null) _lastWorkingInstance!,
       ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
@@ -497,19 +540,33 @@ class ExtractorService {
       throw const ExtractionException('No working YouTube instance is available.');
     }
 
-    // local=true makes Invidious return URLs proxied through the instance.
-    // Without it, googlevideo URLs are IP-locked to the Invidious server and
-    // stall or 403 when AVPlayer fetches them from the phone.
-    //
     // Race the first two instances in parallel and return the first success.
-    // Each request has its own 6s timeout; the overall 12s cap is applied by
-    // [resolveStreamUrl].
     final completer = Completer<String>();
     var remaining = instances.length;
     for (final base in instances) {
-      _resolveFromInstance(base, track).then((url) {
+      final health = _instanceHealth[base] ?? _InstanceHealth();
+      _instanceHealth[base] = health;
+      if (health.failureUntil != null &&
+          DateTime.now().isBefore(health.failureUntil!)) {
+        remaining--;
+        if (remaining <= 0 && !completer.isCompleted) {
+          completer.completeError(const ExtractionException(
+            'All Invidious instances are cooling down after failures.',
+          ));
+        }
+        continue;
+      }
+      _resolveFromInstance(base, track, stopwatch).then((url) {
+        health.successes++;
+        health.lastLatency = stopwatch.elapsed;
+        health.failureUntil = null;
+        _lastWorkingInstance = base;
         if (!completer.isCompleted) completer.complete(url);
       }).catchError((e) {
+        health.failures++;
+        if (health.failures >= 2) {
+          health.failureUntil = DateTime.now().add(const Duration(minutes: 10));
+        }
         remaining--;
         if (remaining <= 0 && !completer.isCompleted) {
           completer.completeError(e);
@@ -519,7 +576,36 @@ class ExtractorService {
     return completer.future;
   }
 
-  Future<String> _resolveFromInstance(String base, Track track) async {
+  /// Resolves a YouTube stream URL using youtube_explode_dart directly.
+  /// Picks AAC/MP4 (prefer itag 140), never WebM/Opus.
+  Future<String> _resolveYouTubeExplode(Track track) async {
+    final manifest = await _yt.videos.streams.getManifest(track.id);
+    final audioOnly = manifest.audioOnly;
+
+    // Prefer itag 140 (AAC in MP4), then any AAC/MP4 stream.
+    AudioOnlyStreamInfo? picked;
+    for (final stream in audioOnly) {
+      final is140 = stream.tag == 140;
+      final isAacMp4 = stream.container == StreamContainer.mp4 &&
+          (stream.audioCodec.contains('mp4a') ||
+              stream.audioCodec.contains('aac') ||
+              stream.codec.parameters['codecs']?.contains('mp4a') == true);
+      if (is140 || isAacMp4) {
+        picked = stream;
+        if (is140) break;
+      }
+    }
+    if (picked == null) {
+      throw const ExtractionException(
+        'youtube_explode: no AAC/MP4 audio stream available.',
+      );
+    }
+
+    return picked.url.toString();
+  }
+
+  Future<String> _resolveFromInstance(String base, Track track,
+      Stopwatch stopwatch) async {
     final response = await _client
         .get(
           Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
@@ -535,7 +621,9 @@ class ExtractorService {
     final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
     final picked = pickIosAudioUrl(formats, quality: quality);
     final url = absoluteStreamUrl(base, picked);
-    await verifyStreamUrl(url, 'youtube');
+    // Probe in the background — do not block playback start on it.
+    unawaited(verifyStreamUrl(url, 'youtube'));
+    _recordTiming('inv_resolve', stopwatch.elapsed, resolver: base);
     return url;
   }
 
@@ -767,6 +855,7 @@ class ExtractorService {
       source == 'soundcloud' ? _soundCloudHeaders() : _youtubeHeaders();
 
   void dispose() {
+    _yt.close();
     _client.close();
     _streamCache.clear();
     _inFlight.clear();
@@ -1010,4 +1099,21 @@ int _asInt(dynamic value) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value) ?? 0;
   return 0;
+}
+
+/// Tracks Invidious instance health (latency + failures) in memory.
+class _InstanceHealth {
+  int failures = 0;
+  int successes = 0;
+  Duration? lastLatency;
+  DateTime? failureUntil; // Skip this instance until this time.
+}
+
+/// A single timed stage in the playback start pipeline.
+class _TimingEntry {
+  final String stage;
+  final Duration elapsed;
+  final String? resolver;
+
+  _TimingEntry(this.stage, this.elapsed, {this.resolver});
 }

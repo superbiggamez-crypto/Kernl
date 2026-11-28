@@ -66,7 +66,14 @@ abstract class AudioPlayerLike {
 /// [AudioPlayer]. [AudioPlayer] itself is not changed, so this class is the
 /// only place that touches just_audio's platform-dependent API.
 class _RealAudioPlayer implements AudioPlayerLike {
-  final AudioPlayer _delegate = AudioPlayer();
+  final AudioPlayer _delegate = AudioPlayer(
+    audioLoadConfiguration: const AudioLoadConfiguration(
+      darwinLoadControl: DarwinLoadControl(
+        automaticallyWaitsToMinimizeStalling: false,
+        preferredForwardBufferDuration: Duration(seconds: 8),
+      ),
+    ),
+  );
 
   @override
   Stream<PlayerState> get playerStateStream => _delegate.playerStateStream;
@@ -519,7 +526,9 @@ class AudioPlayerService extends ChangeNotifier {
       );
       _transitioning = false;
       _supposedToBePlaying = true;
-      _setPreparing(false);
+      // Keep _preparing = true until _onPlayerState observes
+      // ProcessingState.ready, so the loading symbol shows while buffering
+      // and clears only when audio is actually ready.
       notifyListeners();
       if (shouldPlay) unawaited(_prefetchMore());
     } catch (e, st) {
