@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 
 import '../services/import/import_models.dart';
 import '../services/import/import_service.dart';
+import '../services/import/playlist_fetcher.dart';
 import '../services/import/track_matcher.dart';
 import 'app_theme.dart';
 import 'widgets/artwork.dart';
@@ -31,8 +32,10 @@ class _ImportScreenState extends State<ImportScreen> {
   bool _loading = false;
   bool _disposed = false;
   bool _showHelp = false;
+  bool _useTextPaste = false;
 
   final _urlController = TextEditingController();
+  final _textController = TextEditingController();
   final _nameController = TextEditingController();
 
   @override
@@ -62,6 +65,7 @@ class _ImportScreenState extends State<ImportScreen> {
   void dispose() {
     _disposed = true;
     _urlController.dispose();
+    _textController.dispose();
     _nameController.dispose();
     super.dispose();
   }
@@ -77,6 +81,25 @@ class _ImportScreenState extends State<ImportScreen> {
     });
 
     try {
+      if (_useTextPaste) {
+        final text = _textController.text.trim();
+        if (text.isEmpty) {
+          throw const ImportException(
+            'Please paste at least one song line.',
+          );
+        }
+        final imported = _parseTextList(text);
+        if (!_disposed && mounted) {
+          setState(() {
+            _imported = imported;
+            _nameController.text = imported.name;
+            _loading = false;
+            _step = 1;
+          });
+        }
+        return;
+      }
+
       final raw = _urlController.text.trim();
       if (raw.isEmpty) {
         final clipboard = await Clipboard.getData('text/plain');
@@ -105,6 +128,44 @@ class _ImportScreenState extends State<ImportScreen> {
         });
       }
     }
+  }
+
+  ImportedPlaylist _parseTextList(String text) {
+    final lines = text.split(RegExp(r'\r?\n'));
+    final tracks = <ImportedTrack>[];
+    for (final line in lines) {
+      final trimmed = line.trim();
+      if (trimmed.isEmpty) continue;
+      // Parse "Artist - Title" or "Title by Artist"
+      final artistSeparator = RegExp(r'\s*[-–—]\s*');
+      final bySeparator = RegExp(r'\s+by\s+', caseSensitive: false);
+      String title;
+      List<String> artists;
+      if (artistSeparator.hasMatch(trimmed)) {
+        final parts = trimmed.split(artistSeparator).take(2).toList();
+        artists = [parts[0].trim()];
+        title = parts[1].trim();
+      } else if (bySeparator.hasMatch(trimmed)) {
+        final parts = trimmed.split(bySeparator).take(2).toList();
+        title = parts[0].trim();
+        artists = [parts[1].trim()];
+      } else {
+        title = trimmed;
+        artists = ['Unknown artist'];
+      }
+      tracks.add(ImportedTrack(
+        title: title,
+        artists: artists,
+      ));
+    }
+    return ImportedPlaylist(
+      source: 'manual',
+      sourceId: 'manual',
+      sourceUrl: 'manual://list',
+      name: 'Imported Playlist',
+      trackCount: tracks.length,
+      tracks: tracks,
+    );
   }
 
   //--------------------------------------------------------------------------
@@ -298,24 +359,92 @@ class _ImportScreenState extends State<ImportScreen> {
         const SizedBox(height: 24),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: TextField(
-            controller: _urlController,
-            decoration: const InputDecoration(
-              hintText: 'Paste a playlist link',
-              hintStyle: AppFont.caption,
-              border: UnderlineInputBorder(),
-              filled: true,
-              fillColor: AppColors.surface,
-            ),
-            style: const TextStyle(
-              fontFamily: AppFont.family,
-              color: AppColors.text,
-              fontSize: 14,
-            ),
-            onSubmitted: (_) => _onPaste(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Paste a playlist link or song list',
+                style: AppFont.subtitle,
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  ChoiceChip(
+                    label: const Text('Link'),
+                    selected: !_useTextPaste,
+                    showCheckmark: false,
+                    selectedColor: AppColors.text,
+                    backgroundColor: AppColors.highlight,
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 11,
+                      color: !_useTextPaste ? Colors.black : AppColors.secondaryText,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onSelected: (_) => setState(() => _useTextPaste = false),
+                  ),
+                  const SizedBox(width: 8),
+                  ChoiceChip(
+                    label: const Text('Song list'),
+                    selected: _useTextPaste,
+                    showCheckmark: false,
+                    selectedColor: AppColors.text,
+                    backgroundColor: AppColors.highlight,
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 11,
+                      color: _useTextPaste ? Colors.black : AppColors.secondaryText,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    onSelected: (_) => setState(() => _useTextPaste = true),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_useTextPaste) ...[
+                TextField(
+                  controller: _textController,
+                  decoration: const InputDecoration(
+                    hintText: 'Paste one song per line\n(e.g. "Artist - Title")',
+                    hintStyle: AppFont.caption,
+                    border: UnderlineInputBorder(),
+                    filled: true,
+                    fillColor: AppColors.surface,
+                  ),
+                  style: const TextStyle(
+                    fontFamily: AppFont.family,
+                    color: AppColors.text,
+                    fontSize: 14,
+                  ),
+                  maxLines: 6,
+                  keyboardType: TextInputType.multiline,
+                  onSubmitted: (_) => _onPaste(),
+                ),
+                const SizedBox(height: 12),
+              ] else ...[
+                TextField(
+                  controller: _urlController,
+                  decoration: const InputDecoration(
+                    hintText: 'Paste a playlist link',
+                    hintStyle: AppFont.caption,
+                    border: UnderlineInputBorder(),
+                    filled: true,
+                    fillColor: AppColors.surface,
+                  ),
+                  style: const TextStyle(
+                    fontFamily: AppFont.family,
+                    color: AppColors.text,
+                    fontSize: 14,
+                  ),
+                  onSubmitted: (_) => _onPaste(),
+                ),
+                const SizedBox(height: 12),
+              ],
+            ],
           ),
         ),
-        const SizedBox(height: 12),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: GreenButton(

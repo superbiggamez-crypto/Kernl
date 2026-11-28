@@ -7,6 +7,7 @@ class Playlist {
   final String? coverUrl;
   final String? sourceUrl; // original public playlist URL (for re-sync)
   final String source; // 'spotify', 'youtube', 'soundcloud', 'manual', 'local'
+  final String? owner; // playlist owner/curator name
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -16,6 +17,7 @@ class Playlist {
     this.coverUrl,
     this.sourceUrl,
     this.source = 'local',
+    this.owner,
     required this.createdAt,
     required this.updatedAt,
   });
@@ -26,6 +28,7 @@ class Playlist {
         'coverUrl': coverUrl,
         'sourceUrl': sourceUrl,
         'source': source,
+        'owner': owner,
         'createdAt': createdAt.toIso8601String(),
         'updatedAt': updatedAt.toIso8601String(),
       };
@@ -36,6 +39,7 @@ class Playlist {
         coverUrl: json['coverUrl'] as String?,
         sourceUrl: json['sourceUrl'] as String?,
         source: json['source'] as String? ?? 'local',
+        owner: json['owner'] as String?,
         createdAt: DateTime.parse(json['createdAt'] as String),
         updatedAt: DateTime.parse(json['updatedAt'] as String),
       );

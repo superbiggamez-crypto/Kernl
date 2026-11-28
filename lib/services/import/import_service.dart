@@ -9,6 +9,9 @@ import 'playlist_fetcher.dart';
 import 'soundcloud_fetcher.dart';
 import 'track_matcher.dart';
 import 'youtube_fetcher.dart';
+import 'deezer_fetcher.dart';
+import 'spotify_fetcher.dart';
+import 'apple_music_fetcher.dart';
 
 /// Import status values.
 enum ImportStatus { idle, fetching, matching, reviewing, done, error }
@@ -41,6 +44,9 @@ class ImportService {
   })  : _fetchers = fetchers ?? <PlaylistFetcher>[
           YouTubeFetcher(extractor: extractor),
           SoundCloudFetcher(extractor: extractor),
+          DeezerFetcher(),
+          SpotifyFetcher(),
+          AppleMusicFetcher(),
         ],
         _normalizer = LinkNormalizer(),
         _matcher = TrackMatcher(extractor);

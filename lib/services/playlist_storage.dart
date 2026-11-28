@@ -168,7 +168,7 @@ class PlaylistStorage {
   }
 }
 
-extension _PlaylistTrackCopy on PlaylistTrack {
+extension PlaylistTrackCopy on PlaylistTrack {
   PlaylistTrack copyWith({
     String? playlistId,
     int? position,
