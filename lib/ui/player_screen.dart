@@ -205,7 +205,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                                 ),
                               ),
                               Text(
-                                discord.isEnabled ? 'DISCORD ON' : 'DISCORD OFF',
+                                discord.isEnabled
+                                    ? 'DISCORD BRIDGE ON'
+                                    : 'DISCORD BRIDGE OFF',
                                 style: TextStyle(
                                   color: discord.isEnabled
                                       ? AppColors.green

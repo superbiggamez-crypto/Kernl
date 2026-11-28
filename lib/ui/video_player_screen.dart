@@ -36,6 +36,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   StreamSubscription<Duration>? _audioPositionSub;
   Duration _audioPosition = Duration.zero;
   Timer? _syncTimer;
+  bool _resumeMainOnExit = false;
   bool _loading = true;
   String? _error;
 
@@ -50,8 +51,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     AudioPlayer? audio;
 
     try {
-      // Never let the LISTEN side play over the video.
-      if (widget.mainPlayer.isPlaying) {
+      // Never let the LISTEN side play over the video, but resume it when the
+      // watch screen is closed if it was playing before.
+      _resumeMainOnExit = widget.mainPlayer.isPlaying;
+      if (_resumeMainOnExit) {
         await widget.mainPlayer.pause();
       }
 
@@ -171,6 +174,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     _audioPositionSub?.cancel();
     _video?.dispose();
     _audio?.dispose();
+    if (_resumeMainOnExit && !widget.mainPlayer.isPlaying) {
+      unawaited(widget.mainPlayer.togglePlayPause());
+    }
     super.dispose();
   }
 

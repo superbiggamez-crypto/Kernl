@@ -233,9 +233,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Kernl 2.0 posts the song artwork, title and live progress, '
-                    'plus a "made by vor" button. Add a channel webhook; leave '
-                    'blank to turn it off.',
+                    'Discord has no public RPC API for iPhone apps. This bridge '
+                    'posts Kernl 2.0 song updates to a channel webhook with '
+                    'artwork, progress and a "made by vor" button. Blank = off.',
                     style: TextStyle(color: AppColors.muted, fontSize: 11),
                   ),
                   const SizedBox(height: 10),

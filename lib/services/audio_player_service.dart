@@ -33,6 +33,7 @@ class AudioPlayerService extends ChangeNotifier {
     required this.discord,
   }) {
     discord.bind(_snapshot);
+    _startWatchdog();
   }
 
   final ExtractorService extractor;
@@ -49,6 +50,12 @@ class AudioPlayerService extends ChangeNotifier {
 
   /// Invalidates in-flight play requests when the user taps another song.
   int _playGeneration = 0;
+
+  /// Tracks whether audio is meant to be running, so a dropped HTTP stream
+  /// can be recovered instead of silently stopping.
+  bool _supposedToBePlaying = false;
+  int _errorRecoveryAttempts = 0;
+  Timer? _watchdogTimer;
 
   //--------------------------------------------------------------------------
   // Read-only state
@@ -90,6 +97,16 @@ class AudioPlayerService extends ChangeNotifier {
 
   void addToQueue(List<Track> tracks) {
     _queue.addAll(tracks);
+    notifyListeners();
+  }
+
+  /// Add a single song to UP NEXT while the current song keeps playing.
+  void enqueue(Track track) {
+    final duplicate = _queue.any(
+      (queued) => queued.id == track.id && queued.source == track.source,
+    );
+    if (duplicate) return;
+    _queue.add(track);
     notifyListeners();
   }
 
@@ -159,6 +176,8 @@ class AudioPlayerService extends ChangeNotifier {
 
     _stopAutoSkipTimer();
     _userIntervened = false;
+    _supposedToBePlaying = false;
+    _errorRecoveryAttempts = 0;
 
     // Cancel BEFORE stop(): stop() can emit a completed state which would
     // otherwise trigger the old track's auto-skip countdown on the new track.
@@ -186,22 +205,12 @@ class AudioPlayerService extends ChangeNotifier {
 
     try {
       await _player.setAudioSource(
-        AudioSource.uri(
-          Uri.parse(streamUrl),
-          headers: extractor.streamHeaders(track.source),
-          tag: MediaItem(
-            id: track.id,
-            title: track.title,
-            artist: track.artist,
-            album: 'Kernl 2.0',
-            artUri: Uri.tryParse(track.artworkUrl ?? ''),
-            duration: track.duration.inMilliseconds > 0 ? track.duration : null,
-          ),
-        ),
+        _audioSource(track, streamUrl),
         preload: false,
       );
       if (generation != _playGeneration) return;
       await _player.play();
+      _supposedToBePlaying = true;
     } catch (e, st) {
       if (generation != _playGeneration) return;
       debugPrint('[AudioPlayerService] setAudioSource/play failed: $e\n$st');
@@ -222,12 +231,35 @@ class AudioPlayerService extends ChangeNotifier {
     _userIntervened = false;
 
     if (_queue.isEmpty) {
-      _playGeneration++;
+      final generation = _playGeneration;
+
       // Nothing left to play. Record natural completion unless the caller
       // already recorded this play (skip/natural-end paths).
       if (recordCurrent) {
         await _recordCurrentPlay(completedPlay: true);
       }
+
+      // Keep the music going: find related songs and continue automatically.
+      final current = _currentTrack;
+      if (current != null) {
+        try {
+          final related = await extractor.getRelated(current, limit: 10);
+          if (_playGeneration == generation && related.isNotEmpty) {
+            _queue.addAll(related.where(extractor.isSongTrack));
+            if (_queue.isNotEmpty) {
+              final next = _queue.removeAt(0);
+              await playTrack(next);
+              return;
+            }
+          }
+        } catch (e) {
+          debugPrint('[AudioPlayerService] autoplay failed: $e');
+        }
+      }
+
+      if (_playGeneration != generation) return;
+      _playGeneration++;
+      _supposedToBePlaying = false;
       _currentTrack = null;
       await _player.stop();
       unawaited(discord.push());
@@ -251,6 +283,7 @@ class AudioPlayerService extends ChangeNotifier {
     if (_player.playing) {
       await pause();
     } else {
+      _supposedToBePlaying = true;
       await _player.play();
       unawaited(discord.push());
       notifyListeners();
@@ -258,6 +291,7 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> pause() async {
+    _supposedToBePlaying = false;
     await _player.pause();
     unawaited(discord.push());
     notifyListeners();
@@ -287,6 +321,71 @@ class AudioPlayerService extends ChangeNotifier {
   // Auto-skip (3-second countdown on natural end)
   //--------------------------------------------------------------------------
 
+  /// A dropped HTTP range stream must not silently kill playback.
+  void _startWatchdog() {
+    _watchdogTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!_supposedToBePlaying || _autoSkipTimer != null) return;
+      if (_player.processingState == ProcessingState.buffering ||
+          _player.processingState == ProcessingState.loading) {
+        return;
+      }
+      final played = position;
+      final total = duration;
+      final stoppedEarly = !_player.playing &&
+          played > Duration.zero &&
+          total > played + const Duration(seconds: 2);
+      if (stoppedEarly) unawaited(_recoverFromStreamError());
+    });
+  }
+
+  Future<void> _recoverFromStreamError() async {
+    final track = _currentTrack;
+    if (!_supposedToBePlaying || track == null) return;
+    if (_errorRecoveryAttempts >= 2) {
+      await playNext(recordCurrent: false);
+      return;
+    }
+
+    _errorRecoveryAttempts++;
+    final generation = _playGeneration;
+    final resumeAt = position;
+
+    try {
+      final url = await extractor.resolveStreamUrl(track);
+      if (generation != _playGeneration || !_supposedToBePlaying) return;
+
+      _supposedToBePlaying = false;
+      await _player.stop();
+      await _player.setAudioSource(
+        _audioSource(track, url),
+        initialPosition: resumeAt,
+        preload: false,
+      );
+      if (generation != _playGeneration) return;
+      await _player.play();
+      _supposedToBePlaying = true;
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[AudioPlayerService] stream recovery failed: $e');
+      if (generation == _playGeneration && _supposedToBePlaying) {
+        await playNext(recordCurrent: false);
+      }
+    }
+  }
+
+  AudioSource _audioSource(Track track, String streamUrl) => AudioSource.uri(
+        Uri.parse(streamUrl),
+        headers: extractor.streamHeaders(track.source),
+        tag: MediaItem(
+          id: track.id,
+          title: track.title,
+          artist: track.artist,
+          album: 'Kernl 2.0',
+          artUri: Uri.tryParse(track.artworkUrl ?? ''),
+          duration: track.duration.inMilliseconds > 0 ? track.duration : null,
+        ),
+      );
+
   void _attachCompletionListener() {
     _completionSubscription = _player.playerStateStream.listen((state) {
       if (state.processingState == ProcessingState.completed) {
@@ -296,6 +395,8 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   void _handleNaturalEnd() {
+    _supposedToBePlaying = false;
+
     // Mark completed play in history.
     _recordCurrentPlay(completedPlay: true);
 
@@ -356,6 +457,8 @@ class AudioPlayerService extends ChangeNotifier {
   @override
   Future<void> dispose() async {
     _playGeneration++;
+    _supposedToBePlaying = false;
+    _watchdogTimer?.cancel();
     _stopAutoSkipTimer();
     _completionSubscription?.cancel();
     await _player.dispose();

@@ -95,6 +95,17 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
+  /// Normal tap: start playback only when idle; otherwise add to UP NEXT.
+  Future<void> _playOrEnqueue(Track track) async {
+    final player = context.read<AudioPlayerService>();
+    if (player.currentTrack == null) {
+      await _playNow(track);
+      return;
+    }
+    player.enqueue(track);
+    _toast('Queued ${track.title}', green: true);
+  }
+
   void _watch(Track track) {
     final extractor = context.read<ExtractorService>();
     final player = context.read<AudioPlayerService>();
@@ -313,8 +324,10 @@ class _SearchScreenState extends State<SearchScreen> {
                         ),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(12),
-                          onTap: () =>
-                              isVideos ? _watch(track) : _playNow(track),
+                          onTap: () => isVideos
+                              ? _watch(track)
+                              : _playOrEnqueue(track),
+                          onLongPress: isVideos ? null : () => _playNow(track),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 10, vertical: 8),
