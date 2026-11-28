@@ -102,7 +102,7 @@ class ExtractorService {
   YoutubeExplode? _yt;
 
   /// Tracks Invidious instance health (latency + failures) in memory.
-  final Map<String, _InstanceHealth> _instanceHealth = <String, _InstanceHealth>{};
+  final Map<String, InstanceHealth> _instanceHealth = <String, InstanceHealth>{};
 
   /// Per-stage timing log for debugging playback start latency (visible in
   /// release builds via debugPrint).
@@ -262,6 +262,117 @@ class ExtractorService {
     }
     throw lastError ??
         const ExtractionException('No working YouTube instance is available.');
+  }
+
+  //--------------------------------------------------------------------------
+  // Public instance-health accessors (used by the import service)
+  //--------------------------------------------------------------------------
+
+  List<String> get instances => List.unmodifiable(_instances);
+
+  String? get lastWorkingInstance => _lastWorkingInstance;
+
+  Map<String, InstanceHealth> get instanceHealth =>
+      Map.unmodifiable(_instanceHealth);
+
+  /// Public wrapper around [_instancesNow] so the import service can discover
+  /// healthy Invidious instances without duplicating logic.
+  Future<List<String>> instancesNow() async => _instancesNow();
+
+  /// Resolves a YouTube playlist via Invidious, racing healthy instances.
+  /// Returns raw track maps (videoId, title, artist, durationSeconds).
+  Future<List<Map<String, dynamic>>> resolveYouTubePlaylist(
+      String playlistId) async {
+    final stopwatch = _startTimer();
+    final ordered = <String>[
+      if (_lastWorkingInstance != null) _lastWorkingInstance!,
+      ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
+    ].take(4).toList();
+
+    if (ordered.isEmpty) {
+      throw const ExtractionException(
+        'No working YouTube instance is available.',
+      );
+    }
+
+    // Wave 1: race 2 healthiest instances in parallel.
+    final wave1 = ordered.take(2).toList();
+    final wave1Results = await _raceInvidiousPlaylistItems(
+      wave1, playlistId, stopwatch,
+    );
+    if (wave1Results.isNotEmpty) return wave1Results;
+
+    // Wave 2: race next 2 instances if wave 1 had no successes.
+    final wave2 = ordered.skip(2).take(2).toList();
+    if (wave2.isNotEmpty) {
+      final wave2Results = await _raceInvidiousPlaylistItems(
+        wave2, playlistId, stopwatch,
+      );
+      if (wave2Results.isNotEmpty) return wave2Results;
+    }
+
+    throw const ExtractionException(
+      'No working Invidious instance could resolve this playlist.',
+    );
+  }
+
+  /// Fires all [instances] concurrently against Invidious /api/v1/playlists.
+  Future<List<Map<String, dynamic>>> _raceInvidiousPlaylistItems(
+    List<String> instances,
+    String playlistId,
+    Stopwatch stopwatch,
+  ) async {
+    final results = <List<Map<String, dynamic>>?>[];
+    await Future.wait(instances.map((base) async {
+      final health = _instanceHealth[base] ?? InstanceHealth();
+      _instanceHealth[base] = health;
+      if (health.failureUntil != null &&
+          DateTime.now().isBefore(health.failureUntil!)) {
+        results.add(null);
+        return;
+      }
+      try {
+        final response = await _client
+            .get(
+              Uri.parse(
+                '$base/api/v1/playlists/$playlistId?page=1',
+              ),
+              headers: _youtubeHeaders(),
+            )
+            .timeout(const Duration(seconds: 5));
+        if (response.statusCode != 200) {
+          throw ExtractionException(
+            'Invidious playlist failed (HTTP ${response.statusCode})',
+          );
+        }
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final videos = (data['videos'] ?? <dynamic>[]) as List<dynamic>;
+        final items = <Map<String, dynamic>>[];
+        for (final v in videos) {
+          if (v is! Map) continue;
+          items.add({
+            'videoId': v['videoId'] ?? '',
+            'title': v['title'] ?? '',
+            'author': v['author'] ?? 'Unknown artist',
+            'durationSeconds': _asInt(v['lengthSeconds']),
+          });
+        }
+        health.successes++;
+        health.lastLatency = stopwatch.elapsed;
+        health.failureUntil = null;
+        _lastWorkingInstance = base;
+        unawaited(_persistBestInstance());
+        results.add(items);
+      } catch (e) {
+        health.failures++;
+        if (health.failures >= 2) {
+          health.failureUntil =
+              DateTime.now().add(const Duration(minutes: 10));
+        }
+        results.add(null);
+      }
+    }));
+    return results.whereType<List<Map<String, dynamic>>>().first;
   }
 
   Future<String> _clientIdNow({http.Client? client, SearchSession? session}) async {
@@ -681,7 +792,7 @@ class ExtractorService {
   ) async {
     final results = <StreamCandidate?>[];
     await Future.wait(instances.map((base) async {
-      final health = _instanceHealth[base] ?? _InstanceHealth();
+      final health = _instanceHealth[base] ?? InstanceHealth();
       _instanceHealth[base] = health;
       if (health.failureUntil != null &&
           DateTime.now().isBefore(health.failureUntil!)) {
@@ -1242,7 +1353,7 @@ int _asInt(dynamic value) {
 }
 
 /// Tracks Invidious instance health (latency + failures) in memory.
-class _InstanceHealth {
+class InstanceHealth {
   int failures = 0;
   int successes = 0;
   Duration? lastLatency;
@@ -1257,3 +1368,4 @@ class _TimingEntry {
 
   _TimingEntry(this.stage, this.elapsed, {this.resolver});
 }
+
