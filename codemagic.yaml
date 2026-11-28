@@ -15,13 +15,19 @@ workflows:
     scripts:
       - name: Install Flutter dependencies
         script: flutter pub get
-      - name: Build unsigned IPA
+      - name: Build unsigned iOS archive
         script: |
           flutter build ipa --release \
             --no-codesign \
             --build-name=1.0.0 --build-number=1
+      - name: Extract app and create unsigned IPA
+        script: |
+          mkdir -p build/ios/ipa/Payload
+          cp -r build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app build/ios/ipa/Payload/
+          cd build/ios/ipa
+          zip -r ../Kernl.ipa Payload/
     artifacts:
-      - build/ios/ipa/*.ipa
+      - build/ios/ipa/Kernl.ipa
     publishing:
       email:
         recipients:
