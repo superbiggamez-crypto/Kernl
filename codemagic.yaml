@@ -15,14 +15,17 @@ workflows:
     scripts:
       - name: Install Flutter dependencies
         script: flutter pub get
-      - name: Build iOS app bundle (unsigned)
-        script: flutter build ios --release
-      - name: Package unsigned IPA
+      - name: Build unsigned iOS archive
         script: |
-          APP_PATH=$(find build/ios/iphoneos -name "Runner.app" -type d | head -1)
+          flutter build ipa --release \
+            --no-codesign \
+            --build-name=1.0.0 --build-number=1
+      - name: Extract .app and create unsigned IPA
+        script: |
+          APP_PATH=$(find build/ios/archive -name "Runner.app" -type d | head -1)
           echo "Found app at: $APP_PATH"
           if [ -z "$APP_PATH" ]; then
-            echo "ERROR: Could not find Runner.app in build output"
+            echo "ERROR: Could not find Runner.app in archive"
             exit 1
           fi
           mkdir -p Payload
