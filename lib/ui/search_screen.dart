@@ -43,7 +43,6 @@ class _SearchScreenState extends State<SearchScreen> {
   String _lastQuery = '';
   int _generation = 0;
   int _pendingSearches = 0;
-  SearchSession? _searchSession;
   final List<String> _searchErrors = <String>[];
 
   /// 0 = all, 1 = songs, 2 = videos.
@@ -82,7 +81,6 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void dispose() {
     _debounce?.cancel();
-    _searchSession?.cancel();
     _controller.dispose();
     _focus.dispose();
     super.dispose();
@@ -99,8 +97,6 @@ class _SearchScreenState extends State<SearchScreen> {
     final term = value.trim();
     if (term.isEmpty) {
       _generation++;
-      _searchSession?.cancel();
-      _searchSession = null;
       if (mounted) {
         setState(() {
           _songs = <Track>[];
@@ -128,12 +124,6 @@ class _SearchScreenState extends State<SearchScreen> {
     final term = query.trim();
     if (term.isEmpty) return;
 
-    // Closing the previous session aborts its HTTP requests instead of leaving
-    // old debounced queries competing with the newest one.
-    _searchSession?.cancel();
-    final session = extractor.beginSearch();
-    _searchSession = session;
-
     _lastQuery = term;
     if (mounted) {
       setState(() {
@@ -149,32 +139,25 @@ class _SearchScreenState extends State<SearchScreen> {
     unawaited(_history.addRecentSearch(term));
 
     // Progressive: each source paints its results as soon as it answers.
-    final requests = <Future<void>>[
-      _collect(
-        extractor.searchYouTubeMusic(term, session: session),
-        generation,
-        songs: true,
-        sourceName: 'YouTube',
-      ),
-      _collect(
-        extractor.searchSoundCloud(term, session: session),
-        generation,
-        songs: true,
-        sourceName: 'SoundCloud',
-      ),
-      _collect(
-        extractor.searchYouTubeMusic('$term official video', session: session),
-        generation,
-        songs: false,
-        sourceName: 'YouTube videos',
-      ),
-    ];
-    unawaited(Future.wait(requests).whenComplete(() {
-      if (identical(_searchSession, session)) {
-        session.close();
-        _searchSession = null;
-      }
-    }));
+    // A new search bumps _generation, so stale results are ignored.
+    unawaited(_collect(
+      extractor.searchYouTubeMusic(term),
+      generation,
+      songs: true,
+      sourceName: 'YouTube',
+    ));
+    unawaited(_collect(
+      extractor.searchSoundCloud(term),
+      generation,
+      songs: true,
+      sourceName: 'SoundCloud',
+    ));
+    unawaited(_collect(
+      extractor.searchYouTubeMusic('$term official video'),
+      generation,
+      songs: false,
+      sourceName: 'YouTube videos',
+    ));
   }
 
   Future<void> _collect(
