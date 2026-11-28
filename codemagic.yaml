@@ -15,31 +15,21 @@ workflows:
     scripts:
       - name: Install Flutter dependencies
         script: flutter pub get
-      - name: Build unsigned IPA
+      - name: Build iOS app bundle (unsigned)
+        script: flutter build ios --release
+      - name: Package unsigned IPA
         script: |
-          #!/usr/bin/env bash
-          set -e
-          flutter build ipa --release \
-            --no-codesign \
-            --build-name=1.0.0 --build-number=1
-
-          # Find the .app bundle inside the xcarchive
-          APP_PATH=$(find build/ios/archive -name "Runner.app" -type d | head -1)
+          APP_PATH=$(find build/ios/iphoneos -name "Runner.app" -type d | head -1)
           echo "Found app at: $APP_PATH"
-
           if [ -z "$APP_PATH" ]; then
-            echo "ERROR: Could not find Runner.app in archive"
+            echo "ERROR: Could not find Runner.app in build output"
             exit 1
           fi
-
-          # Package as unsigned IPA
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
           cd Payload
           zip -r ../Kernl.ipa Payload/
           cd ..
-
-          # Move IPA to artifacts location
           mkdir -p build/ios/ipa
           cp Kernl.ipa build/ios/ipa/Kernl.ipa
           echo "IPA created at: build/ios/ipa/Kernl.ipa"
