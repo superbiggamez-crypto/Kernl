@@ -163,7 +163,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 },
               ),
             ),
-            if (kDebugMode)
+            _switchRow(
+              title: 'Direct YouTube fallback',
+              subtitle: 'If proxies fail, stream directly from YouTube. '
+                  'YouTube can see your IP when this happens.',
+              value: extractor.directYouTubeFallback,
+              onChanged: (value) {
+                HapticFeedback.selectionClick();
+                setState(() => extractor.directYouTubeFallback = value);
+                unawaited(extractor.saveSettings());
+              },
+            ),            if (kDebugMode)
               _plainRow(
                 icon: Icons.bug_report_outlined,
                 title: 'Play test stream',

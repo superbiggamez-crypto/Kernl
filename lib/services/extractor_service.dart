@@ -26,6 +26,16 @@ class SearchCancelled implements Exception {
   String toString() => 'SearchCancelled';
 }
 
+/// One resolved stream candidate, in priority order.
+/// [resolver] identifies the source (e.g. "invidious:https://inv.example.com"
+/// or "youtube_explode/androidVr").
+class StreamCandidate {
+  final String url;
+  final String resolver;
+
+  const StreamCandidate(this.url, this.resolver);
+}
+
 /// One debounced search owns its own HTTP client so replacing the query can
 /// close in-flight requests instead of leaving old connections running.
 class SearchSession {
@@ -63,6 +73,8 @@ class ExtractorService {
   static const Duration _streamTtl = Duration(minutes: 8);
   static const _soundCloudClientIdKey = 'kernl_soundcloud_client_id';
   static const _qualityKey = 'kernl_audio_quality';
+  static const _directYouTubeFallbackKey = 'kernl_direct_youtube_fallback';
+  static const _bestInstanceKey = 'kernl_best_instance';
 
   static const List<String> _fallbackInstances = [
     'https://yt.chocolatemoo53.com',
@@ -78,11 +90,16 @@ class ExtractorService {
   String? _clientId;
   DateTime? _clientIdFetchedAt;
 
+  /// Whether youtube_explode_dart may be used as a direct YouTube fallback.
+  /// Default ON — user can disable in Settings to never expose their IP.
+  bool directYouTubeFallback = true;
+
   final Map<String, _CachedUrl> _streamCache = <String, _CachedUrl>{};
   final Map<String, Future<String>> _inFlight = <String, Future<String>>{};
 
   /// Single reusable youtube_explode client for direct YouTube stream resolution.
-  final _yt = YoutubeExplode();
+  /// Only created lazily and only used after all Invidious candidates fail.
+  YoutubeExplode? _yt;
 
   /// Tracks Invidious instance health (latency + failures) in memory.
   final Map<String, _InstanceHealth> _instanceHealth = <String, _InstanceHealth>{};
@@ -122,12 +139,30 @@ class ExtractorService {
       (value) => value.name == qualityName,
       orElse: () => AudioQuality.auto,
     );
+    directYouTubeFallback = prefs.getBool(_directYouTubeFallbackKey) ?? true;
+    _lastWorkingInstance = prefs.getString(_bestInstanceKey);
   }
 
   Future<void> saveSettings() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_soundCloudClientIdKey, soundCloudClientId.trim());
     await prefs.setString(_qualityKey, quality.name);
+    await prefs.setBool(_directYouTubeFallbackKey, directYouTubeFallback);
+    if (_lastWorkingInstance != null) {
+      await prefs.setString(_bestInstanceKey, _lastWorkingInstance!);
+    }
+  }
+
+  /// Persists the fastest working Invidious instance so it's tried first
+  /// on the next launch.
+  Future<void> _persistBestInstance() async {
+    if (_lastWorkingInstance == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_bestInstanceKey, _lastWorkingInstance!);
+    } catch (_) {
+      // SharedPreferences not available in test environment.
+    }
   }
 
   void setQuality(AudioQuality value) {
@@ -218,6 +253,7 @@ class ExtractorService {
         final result = await action(base);
         if (session?.isCancelled ?? false) throw const SearchCancelled();
         _lastWorkingInstance = base;
+        unawaited(_persistBestInstance());
         return result;
       } catch (e) {
         if (e is SearchCancelled) rethrow;
@@ -375,7 +411,9 @@ class ExtractorService {
       _searchSoundCloud(query, session: session);
 
   /// Resolves (and caches) the current audio URL. Expired URLs are refreshed
-  /// once by the caller via [forceRefresh].
+  /// once by the caller via [forceRefresh]. Returns the first candidate URL
+  /// for backward compatibility; use [resolveStreamUrlCandidates] for the
+  /// full prioritized list with per-candidate failure detection.
   Future<String> resolveStreamUrl(Track track, {bool forceRefresh = false}) {
     final key = '${track.source}|${track.id}';
     if (!forceRefresh) {
@@ -390,10 +428,15 @@ class ExtractorService {
     }
 
     final future = (track.source == 'soundcloud'
-            ? _resolveSoundCloudStream(track)
+            ? _resolveSoundCloudStream(track).then((url) =>
+                <StreamCandidate>[StreamCandidate(url, 'soundcloud')])
             : _resolveYouTubeStream(track))
         .timeout(const Duration(seconds: 12))
-        .then((url) {
+        .then((candidates) {
+      if (candidates.isEmpty) {
+        throw const ExtractionException('No stream candidates available.');
+      }
+      final url = candidates.first.url;
       _streamCache[key] = _CachedUrl(
         url,
         DateTime.now().add(_streamTtl),
@@ -403,6 +446,48 @@ class ExtractorService {
 
     _inFlight[key] = future;
     return future;
+  }
+
+  /// Returns all stream candidates in priority order. The player tries them
+  /// sequentially with a 6s ready timeout per candidate. SoundCloud returns a
+  /// single candidate; YouTube returns Invidious candidates first, then the
+  /// direct youtube_explode backup (only if [directYouTubeFallback] is ON).
+  Future<List<StreamCandidate>> resolveStreamUrlCandidates(
+    Track track, {
+    bool forceRefresh = false,
+  }) async {
+    final key = '${track.source}|${track.id}';
+    if (!forceRefresh) {
+      final cached = _streamCache[key];
+      if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
+        return <StreamCandidate>[
+          StreamCandidate(cached.url, track.source == 'soundcloud'
+              ? 'soundcloud'
+              : 'invidious:cached'),
+        ];
+      }
+      final pending = _inFlight[key];
+      if (pending != null) {
+        final result = await pending;
+        return <StreamCandidate>[StreamCandidate(result, track.source)];
+      }
+    } else {
+      _streamCache.remove(key);
+    }
+
+    final candidates = track.source == 'soundcloud'
+        ? <StreamCandidate>[
+            StreamCandidate(
+                await _resolveSoundCloudStream(track), 'soundcloud')]
+        : await _resolveYouTubeStream(track);
+
+    if (candidates.isNotEmpty) {
+      _streamCache[key] = _CachedUrl(
+        candidates.first.url,
+        DateTime.now().add(_streamTtl),
+      );
+    }
+    return candidates;
   }
 
   Future<String> getStreamUrl(Track track) => resolveStreamUrl(track);
@@ -514,72 +599,127 @@ class ExtractorService {
     }, session: session, maxInstances: 2);
   }
 
-  Future<String> _resolveYouTubeStream(Track track) async {
+  /// Returns stream candidates in priority order:
+  ///   1. Invidious wave 1 — race 2 healthiest instances in parallel (local=true)
+  ///   2. Invidious wave 2 — race next 2 healthiest instances, if wave 1 failed
+  ///   3. youtube_explode_dart backup — only if [directYouTubeFallback] is ON
+  ///
+  /// Candidates are returned fastest-first within each wave. The player tries
+  /// them sequentially with a 6s ready timeout per candidate.
+  Future<List<StreamCandidate>> _resolveYouTubeStream(Track track) async {
     final stopwatch = _startTimer();
+    final candidates = <StreamCandidate>[];
 
-    // --- PRIMARY: youtube_explode_dart (direct from Google CDN) ---
-    try {
-      final url = await _resolveYouTubeExplode(track).timeout(
-        const Duration(seconds: 4),
-      );
-      _recordTiming('ytexplode_resolve', stopwatch.elapsed,
-          resolver: 'youtube_explode');
-      return url;
-    } catch (e, st) {
-      _recordTiming('ytexplode_fail', stopwatch.elapsed,
-          resolver: 'youtube_explode');
-      if (kDebugMode) debugPrint('KERNL_YT_EXPLODE_FAILED: $e\n$st');
-    }
-
-    // --- FALLBACK: Invidious instances ---
-    final instances = <String>[
+    // Build ordered instance list: best instance first, then healthy others.
+    final ordered = <String>[
       if (_lastWorkingInstance != null) _lastWorkingInstance!,
       ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
-    ].take(2).toList();
-    if (instances.isEmpty) {
-      throw const ExtractionException('No working YouTube instance is available.');
+    ].take(4).toList();
+
+    if (ordered.isNotEmpty) {
+      // --- Wave 1: race 2 healthiest instances in parallel ---
+      final wave1 = ordered.take(2).toList();
+      final wave1Results = await _raceInvidiousInstances(
+        wave1, track, stopwatch,
+      );
+      candidates.addAll(wave1Results);
+
+      // --- Wave 2: race next 2 instances only if wave 1 had no successes ---
+      if (candidates.isEmpty) {
+        final wave2 = ordered.skip(2).take(2).toList();
+        if (wave2.isNotEmpty) {
+          final wave2Results = await _raceInvidiousInstances(
+            wave2, track, stopwatch,
+          );
+          candidates.addAll(wave2Results);
+        }
+      }
     }
 
-    // Race the first two instances in parallel and return the first success.
-    final completer = Completer<String>();
-    var remaining = instances.length;
-    for (final base in instances) {
+    // --- Wave 3: youtube_explode_dart backup (never hedged with Invidious) ---
+    if (candidates.isEmpty && directYouTubeFallback) {
+      try {
+        final url = await _resolveYouTubeExplode(
+          track,
+          ytClients: const [
+            YoutubeApiClient.androidVr,
+            YoutubeApiClient.safari,
+          ],
+        ).timeout(const Duration(seconds: 4));
+        _recordTiming('ytexplode_resolve', stopwatch.elapsed,
+            resolver: 'youtube_explode/androidVr,safari');
+        candidates.add(StreamCandidate(
+          url,
+          'youtube_explode/androidVr,safari',
+        ));
+      } catch (e, st) {
+        _recordTiming('ytexplode_fail', stopwatch.elapsed,
+            resolver: 'youtube_explode');
+        if (kDebugMode) {
+          debugPrint('KERNL_YT_EXPLODE_FAILED: $e\n$st');
+        }
+        rethrow;
+      }
+    }
+
+    if (candidates.isEmpty) {
+      throw const ExtractionException(
+        'No working YouTube resolver available. '
+        'Invidious instances failed and direct fallback is disabled.',
+      );
+    }
+
+    return candidates;
+  }
+
+  /// Fires all [instances] concurrently, each with a 5s timeout.
+  /// Returns successes in input order (which is health-sorted).
+  Future<List<StreamCandidate>> _raceInvidiousInstances(
+    List<String> instances,
+    Track track,
+    Stopwatch stopwatch,
+  ) async {
+    final results = <StreamCandidate?>[];
+    await Future.wait(instances.map((base) async {
       final health = _instanceHealth[base] ?? _InstanceHealth();
       _instanceHealth[base] = health;
       if (health.failureUntil != null &&
           DateTime.now().isBefore(health.failureUntil!)) {
-        remaining--;
-        if (remaining <= 0 && !completer.isCompleted) {
-          completer.completeError(const ExtractionException(
-            'All Invidious instances are cooling down after failures.',
-          ));
-        }
-        continue;
+        results.add(null);
+        return;
       }
-      _resolveFromInstance(base, track, stopwatch).then((url) {
+      try {
+        final url = await _resolveFromInstance(base, track, stopwatch)
+            .timeout(const Duration(seconds: 5));
         health.successes++;
         health.lastLatency = stopwatch.elapsed;
         health.failureUntil = null;
         _lastWorkingInstance = base;
-        if (!completer.isCompleted) completer.complete(url);
-      }).catchError((e) {
+        unawaited(_persistBestInstance());
+        results.add(StreamCandidate(url, 'invidious:$base'));
+      } catch (e) {
         health.failures++;
         if (health.failures >= 2) {
-          health.failureUntil = DateTime.now().add(const Duration(minutes: 10));
+          health.failureUntil =
+              DateTime.now().add(const Duration(minutes: 10));
         }
-        remaining--;
-        if (remaining <= 0 && !completer.isCompleted) {
-          completer.completeError(e);
-        }
-      });
-    }
-    return completer.future;
+        results.add(null);
+      }
+    }));
+    return results.whereType<StreamCandidate>().toList();
   }
 
   /// Resolves a YouTube stream URL using youtube_explode_dart directly.
   /// Picks AAC/MP4 (prefer itag 140), never WebM/Opus.
-  Future<String> _resolveYouTubeExplode(Track track) async {
-    final manifest = await _yt.videos.streams.getManifest(track.id);
+  Future<String> _resolveYouTubeExplode(
+    Track track, {
+    List<YoutubeApiClient>? ytClients,
+  }) async {
+    _yt ??= YoutubeExplode();
+    final manifest = await _yt!.videos.streams.getManifest(
+      track.id,
+      ytClients: ytClients,
+    );
     final audioOnly = manifest.audioOnly;
 
     // Prefer itag 140 (AAC in MP4), then any AAC/MP4 stream.
@@ -855,7 +995,7 @@ class ExtractorService {
       source == 'soundcloud' ? _soundCloudHeaders() : _youtubeHeaders();
 
   void dispose() {
-    _yt.close();
+    _yt?.close();
     _client.close();
     _streamCache.clear();
     _inFlight.clear();

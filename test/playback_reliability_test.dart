@@ -3,26 +3,36 @@ import 'dart:async';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:just_audio/just_audio.dart';
 
 import 'package:kernl/models/playback_queue.dart';
 import 'package:kernl/models/track.dart';
-import 'package:kernl/services/audio_player_service.dart';
-import 'package:kernl/services/extractor_service.dart';
+import 'package:kernl/services/audio_player_service.dart'
+    show AudioPlayerLike, AudioPlayerService;
+import 'package:kernl/services/extractor_service.dart'
+    show ExtractorService, StreamCandidate, ExtractionException;
 import 'package:kernl/services/history_manager.dart';
 
 class FakeExtractor extends ExtractorService {
   FakeExtractor() : super(client: http.Client());
 
   @override
-  Future<String> resolveStreamUrl(Track track,
-      {bool forceRefresh = false}) async {
-    return 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
+  Future<List<StreamCandidate>> resolveStreamUrlCandidates(
+    Track track, {
+    bool forceRefresh = false,
+  }) async {
+    return <StreamCandidate>[
+      StreamCandidate(
+        'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3',
+        'fake',
+      ),
+    ];
   }
 }
 
 /// Mock just_audio player: streams are controllable, methods are no-ops.
-/// Implements [_AudioPlayerLike] without touching platform channels.
+/// Implements [AudioPlayerLike] without touching platform channels.
 class MockAudioPlayer implements AudioPlayerLike {
   final _stateController = StreamController<PlayerState>();
   final _eventController = StreamController<PlaybackEvent>();
@@ -133,8 +143,61 @@ Track _track(String id, {String source = 'youtube'}) => Track(
     );
 
 void main() {
+  group('YouTube resolver order (public API)', () {
+    late ExtractorService extractor;
+    late MockClient mockClient;
+
+    setUp(() {
+      mockClient = MockClient((request) async {
+        // All Invidious calls fail by default.
+        return http.Response('error', 500);
+      });
+      extractor = ExtractorService(client: mockClient);
+    });
+
+    tearDown(() {
+      extractor.dispose();
+      mockClient.close();
+    });
+
+    Track ytTrack(String id) => Track(
+          id: id,
+          source: 'youtube',
+          title: 'Song $id',
+          artist: 'Artist',
+          duration: const Duration(minutes: 3),
+        );
+
+    test('directYouTubeFallback OFF → error, no explode candidate',
+        () async {
+      extractor.directYouTubeFallback = false;
+
+      await expectLater(
+        extractor.resolveStreamUrlCandidates(ytTrack('test789')),
+        throwsA(isA<ExtractionException>()),
+      );
+    });
+
+    test('directYouTubeFallback ON → tries explode as fallback',
+        () async {
+      // All Invidious calls fail (mocked 500); youtube_explode will also
+      // fail on the fake video ID. The important thing is that the resolver
+      // TRIED youtube_explode instead of giving up with "no resolver".
+      try {
+        await extractor.resolveStreamUrlCandidates(ytTrack('test456'));
+      } catch (e) {
+        // Expected: youtube_explode was attempted and failed. The error
+        // should NOT be "No working YouTube resolver available."
+        expect(e.toString(), isNot(contains('No working YouTube resolver')));
+        return;
+      }
+      // If we get here, explode succeeded (unlikely with fake ID).
+      expect(true, isTrue);
+    });
+  });
+
   late AudioPlayerService player;
-  late FakeExtractor extractor;
+  late FakeExtractor fakeExtractor;
   late MockAudioPlayer mockPlayer;
   late AudioSession session;
 
@@ -144,11 +207,11 @@ void main() {
   });
 
   setUp(() {
-    extractor = FakeExtractor();
+    fakeExtractor = FakeExtractor();
     mockPlayer = MockAudioPlayer();
     final history = HistoryManager.instance;
     player = AudioPlayerService(
-      extractor: extractor,
+      extractor: fakeExtractor,
       history: history,
       session: session,
       audioPlayer: mockPlayer,
@@ -158,7 +221,7 @@ void main() {
   tearDown(() async {
     await player.dispose();
     await mockPlayer.dispose();
-    extractor.dispose();
+    fakeExtractor.dispose();
   });
 
   test('playNow: transitioning becomes false while audio keeps playing', () async {
@@ -168,8 +231,6 @@ void main() {
 
     await player.playNow(track);
 
-    // play() is fired unauthenticated: transitioning must clear immediately,
-    // while the player moves to playing.
     expect(player.transitioningInProgress, isFalse);
     expect(player.isPlaying, isTrue);
     expect(player.currentTrack, track);
@@ -184,10 +245,8 @@ void main() {
     await player.playNow(a);
     expect(player.currentTrack, a);
 
-    // Simulate just_audio reporting completion of the current song.
     mockPlayer.emitState(PlayerState(false, ProcessingState.completed));
 
-    // Natural end handling is async; let it advance.
     await Future.delayed(Duration.zero);
     await Future.delayed(Duration.zero);
 
@@ -203,13 +262,11 @@ void main() {
     await player.playNow(a);
     expect(player.repeatMode, RepeatMode.one);
 
-    // First natural end should repeat the same track (seek + play).
     mockPlayer.emitState(PlayerState(false, ProcessingState.completed));
     await Future.delayed(Duration.zero);
     await Future.delayed(Duration.zero);
     expect(player.currentTrack, a);
 
-    // Second natural end should repeat again (still one song in queue).
     mockPlayer.emitState(PlayerState(false, ProcessingState.completed));
     await Future.delayed(Duration.zero);
     await Future.delayed(Duration.zero);

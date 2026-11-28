@@ -7,6 +7,8 @@ import 'package:http/testing.dart';
 import 'package:kernl/services/extractor_service.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test('search returns tracks from both sources', () async {
     final client = MockClient((request) async {
       final url = request.url.toString();

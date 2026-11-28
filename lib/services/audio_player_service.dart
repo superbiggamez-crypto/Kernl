@@ -198,6 +198,7 @@ class AudioPlayerService extends ChangeNotifier {
   bool _preparing = false;
   String? _playbackError;
   Timer? _readyTimer;
+  Completer<void>? _readyCompleter;
 
   static const String _testStreamUrl =
       'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
@@ -374,15 +375,16 @@ class AudioPlayerService extends ChangeNotifier {
     _playlistTracks = <Track>[track];
     notifyListeners();
 
-    String url;
+    List<StreamCandidate> candidates;
     try {
-      url = directUrl ??
-          await _resolveForPlay(
-            track,
-            generation,
-            intent,
-            forceRefresh: forceRefresh,
-          );
+      candidates = directUrl != null
+          ? <StreamCandidate>[StreamCandidate(directUrl, 'direct')]
+          : await _resolveForPlay(
+              track,
+              generation,
+              intent,
+              forceRefresh: forceRefresh,
+            );
     } catch (e, st) {
       _logError('RESOLVE', e, st);
       if (_stillValid(generation, intent)) {
@@ -416,12 +418,9 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
 
-    await _installPlaylist(
+    await _installPlaylistWithCandidates(
       track: track,
-      currentUrl: url,
-      // Do not hold the first audible frame behind resolution of future
-      // tracks. _prefetchMore adds those sources immediately afterwards.
-      upcoming: const <_ResolvedTrack>[],
+      candidates: candidates,
       generation: generation,
       intent: intent,
       initialPosition: initialPosition,
@@ -429,14 +428,14 @@ class AudioPlayerService extends ChangeNotifier {
     );
   }
 
-  Future<String> _resolveForPlay(
+  Future<List<StreamCandidate>> _resolveForPlay(
     Track track,
     int generation,
     int intent, {
     bool forceRefresh = false,
   }) async {
     try {
-      return await extractor.resolveStreamUrl(
+      return await extractor.resolveStreamUrlCandidates(
         track,
         forceRefresh: forceRefresh,
       );
@@ -444,103 +443,161 @@ class AudioPlayerService extends ChangeNotifier {
       _logError('RESOLVE_FIRST', e, st);
       if (!_stillValid(generation, intent)) rethrow;
       // Only retry on an expired/forbidden URL (403). A timeout or other error
-      // means the instance is dead; retrying the same URL just burns the 12s
-      // budget again. Surface the error immediately instead.
+      // means the instance is dead; retrying the same URL just burns the budget
+      // again. Surface the error immediately instead.
       final message = e.toString();
       final isExpiredOrForbidden = message.contains('403') ||
           message.contains('expired') ||
           message.contains('signature');
       if (!isExpiredOrForbidden) rethrow;
       extractor.invalidateStreamUrl(track);
-      return extractor.resolveStreamUrl(track, forceRefresh: true);
+      return extractor.resolveStreamUrlCandidates(
+        track,
+        forceRefresh: true,
+      );
     }
   }
 
-  Future<void> _installPlaylist({
+  /// Waits up to [_kReadyTimeout] for just_audio to reach ProcessingState.ready.
+  /// Returns true if ready was observed, false on timeout.
+  static const Duration _kReadyTimeout = Duration(seconds: 6);
+
+  Future<bool> _waitForReady(int generation, int intent) async {
+    _readyCompleter = Completer<void>();
+    final timer = Timer(_kReadyTimeout, () {
+      if (!_readyCompleter!.isCompleted) {
+        _readyCompleter!.completeError(
+          TimeoutException('ready timeout', _kReadyTimeout),
+        );
+      }
+    });
+    try {
+      await _readyCompleter!.future;
+      timer.cancel();
+      return true;
+    } catch (_) {
+      timer.cancel();
+      return false;
+    } finally {
+      _readyCompleter = null;
+    }
+  }
+
+  Future<void> _installPlaylistWithCandidates({
     required Track track,
-    required String currentUrl,
-    required List<_ResolvedTrack> upcoming,
+    required List<StreamCandidate> candidates,
     required int generation,
     required int intent,
     Duration? initialPosition,
     required bool shouldPlay,
   }) async {
-    _playlistTracks = <Track>[
-      track,
-      ...upcoming.map((item) => item.track),
-    ];
-    final children = <AudioSource>[
-      _source(track, currentUrl),
-      ...upcoming.map((item) => _source(item.track, item.url)),
-    ];
-    final playlist = ConcatenatingAudioSource(children: children);
-    _playlist = playlist;
-    _playlistIndex = 0;
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      final isLast = i == candidates.length - 1;
 
-    unawaited(_debugInspectUrl(track, currentUrl));
-
-    try {
-      await _player.stop();
-      if (!_stillValid(generation, intent)) {
-        _releaseStaleTransition(generation, intent);
+      try {
+        await _installSingleCandidate(
+          track: track,
+          candidate: candidate,
+          generation: generation,
+          intent: intent,
+          initialPosition: initialPosition,
+          shouldPlay: shouldPlay,
+        );
+        // Candidate succeeded — URL is now cached and playing.
         return;
-      }
-      await _player.setAudioSource(playlist, initialIndex: 0, preload: false);
-      if (!_stillValid(generation, intent)) {
-        _releaseStaleTransition(generation, intent);
-        return;
-      }
-      _startReadyWatchdog(generation, intent);
-
-      if (initialPosition != null && initialPosition > Duration.zero) {
-        await _player.seek(initialPosition);
-        if (!_stillValid(generation, intent)) {
-          _releaseStaleTransition(generation, intent);
-          return;
-        }
-      }
-
-      await session.setActive(true);
-      await _player.setVolume(1);
-      await _player.setSpeed(1);
-      if (!shouldPlay) {
-        _transitioning = false;
-        _supposedToBePlaying = false;
-        _setPreparing(false);
-        notifyListeners();
-        return;
-      }
-
-      // Never await AudioPlayer.play(): in just_audio 0.9.x the returned Future
-      // does not complete until the song pauses, stops or completes. Firing it
-      // as unauthenticated keeps transition bookkeeping fast and accurate.
-      unawaited(
-        _player.play().catchError((e, st) {
-          _logError('PLAY', e, st);
-          if (!_stillValid(generation, intent)) return;
+      } catch (e, st) {
+        // Mark this URL as bad so it's not reused this session.
+        extractor.invalidateStreamUrl(track);
+        _logError('CANDIDATE_FAIL ${candidate.resolver}', e, st);
+        if (isLast) {
           _transitioning = false;
           _setPreparing(false);
           _supposedToBePlaying = false;
-          _fail('Could not start "${track.displayTitle}". Tap retry.', e, st);
-        }),
-      );
+          _fail(
+            '"${track.displayTitle}" could not be loaded. Tap retry.',
+            e,
+            st,
+          );
+        }
+        // Otherwise continue to the next candidate.
+      }
+    }
+  }
+
+  /// Installs a single candidate URL and waits up to 6s for `ready`.
+  /// Throws if the candidate fails, so the caller can try the next one.
+  Future<void> _installSingleCandidate({
+    required Track track,
+    required StreamCandidate candidate,
+    required int generation,
+    required int intent,
+    Duration? initialPosition,
+    required bool shouldPlay,
+  }) async {
+    _playlistTracks = <Track>[track];
+    final playlist = ConcatenatingAudioSource(children: [
+      _source(track, candidate.url),
+    ]);
+    _playlist = playlist;
+    _playlistIndex = 0;
+
+    unawaited(_debugInspectUrl(track, candidate.url));
+
+    await _player.stop();
+    if (!_stillValid(generation, intent)) return;
+
+    await _player.setAudioSource(playlist, initialIndex: 0, preload: false);
+    if (!_stillValid(generation, intent)) return;
+
+    _startReadyWatchdog(generation, intent);
+
+    if (initialPosition != null && initialPosition > Duration.zero) {
+      await _player.seek(initialPosition);
+      if (!_stillValid(generation, intent)) return;
+    }
+
+    await session.setActive(true);
+    await _player.setVolume(1);
+    await _player.setSpeed(1);
+    if (!shouldPlay) {
       _transitioning = false;
-      _supposedToBePlaying = true;
-      // Keep _preparing = true until _onPlayerState observes
-      // ProcessingState.ready, so the loading symbol shows while buffering
-      // and clears only when audio is actually ready.
+      _supposedToBePlaying = false;
+      _setPreparing(false);
       notifyListeners();
-      if (shouldPlay) unawaited(_prefetchMore());
-    } catch (e, st) {
-      _logError('INSTALL', e, st);
-      if (_stillValid(generation, intent)) {
+      return;
+    }
+
+    // Never await AudioPlayer.play(): in just_audio 0.9.x the returned Future
+    // does not complete until the song pauses, stops or completes.
+    unawaited(
+      _player.play().catchError((e, st) {
+        _logError('PLAY', e, st);
+        if (!_stillValid(generation, intent)) return;
         _transitioning = false;
         _setPreparing(false);
         _supposedToBePlaying = false;
         _fail('Could not start "${track.displayTitle}". Tap retry.', e, st);
-      }
-      return;
+      }),
+    );
+    _transitioning = false;
+    _supposedToBePlaying = true;
+    // Keep _preparing = true until _onPlayerState observes
+    // ProcessingState.ready, so the loading symbol shows while buffering.
+    notifyListeners();
+
+    // Wait up to 6s for just_audio to reach `ready`. If it doesn't, throw so
+    // the caller can try the next candidate.
+    final ready = await _waitForReady(generation, intent);
+    if (!ready) {
+      throw TimeoutException(
+        'Candidate ${candidate.resolver} did not reach ready in 6s',
+        _kReadyTimeout,
+      );
     }
+
+    _setPreparing(false);
+    if (shouldPlay) unawaited(_prefetchMore());
   }
 
   Future<void> playNext() async {
@@ -746,6 +803,8 @@ class AudioPlayerService extends ChangeNotifier {
       _readyTimer?.cancel();
       _readyTimer = null;
       if (_preparing) _setPreparing(false);
+      _readyCompleter?.complete();
+      _readyCompleter = null;
     }
     notifyListeners();
     if (state.processingState == ProcessingState.completed) {
