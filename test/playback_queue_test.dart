@@ -71,5 +71,18 @@ void main() {
 
       expect(queue.items, [b, c, a]);
     });
+
+    test('removing the current preloaded track retains later songs', () {
+      final queue = PlaybackQueue();
+      final b = _track('b');
+      final c = _track('c');
+      final d = _track('d');
+      queue.addAllUnique([b, c, d]);
+
+      // A preloaded track becoming current should consume only itself.
+      queue.remove(c);
+
+      expect(queue.items, [b, d]);
+    });
   });
 }

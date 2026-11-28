@@ -49,7 +49,8 @@ class AudioPlayerService extends ChangeNotifier {
       onError: _onPlayerError,
     );
     _positionSubscription = _player.positionStream.listen(_onRawPosition);
-    _sequenceSubscription = _player.sequenceStateStream.listen(_onSequenceState);
+    _sequenceSubscription =
+        _player.sequenceStateStream.listen(_onSequenceState);
     _interruptionSubscription =
         session.interruptionEventStream.listen(_onInterruption);
     _noisySubscription =
@@ -78,6 +79,8 @@ class AudioPlayerService extends ChangeNotifier {
   int _intentGeneration = 0;
   bool _supposedToBePlaying = false;
   bool _transitioning = false;
+  bool _handlingNaturalEnd = false;
+  bool _extendingPlaylist = false;
   bool _currentPlayRecorded = false;
   bool _resumeAfterInterruption = false;
 
@@ -117,9 +120,8 @@ class AudioPlayerService extends ChangeNotifier {
       ProcessingState.idle => PlaybackUiState.idle,
       ProcessingState.loading => PlaybackUiState.loading,
       ProcessingState.buffering => PlaybackUiState.buffering,
-      ProcessingState.ready => _player.playing
-          ? PlaybackUiState.playing
-          : PlaybackUiState.paused,
+      ProcessingState.ready =>
+        _player.playing ? PlaybackUiState.playing : PlaybackUiState.paused,
       ProcessingState.completed => PlaybackUiState.idle,
     };
   }
@@ -267,18 +269,12 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
 
-    final upcoming = directUrl != null
-        ? const <_ResolvedTrack>[]
-        : await _resolveUpcoming(generation, intent, limit: 2);
-    if (!_stillValid(generation, intent)) {
-      _releaseStaleTransition(generation, intent);
-      return;
-    }
-
     await _installPlaylist(
       track: track,
       currentUrl: url,
-      upcoming: upcoming,
+      // Do not hold the first audible frame behind resolution of future
+      // tracks. _prefetchMore adds those sources immediately afterwards.
+      upcoming: const <_ResolvedTrack>[],
       generation: generation,
       intent: intent,
       initialPosition: initialPosition,
@@ -303,26 +299,6 @@ class AudioPlayerService extends ChangeNotifier {
       extractor.invalidateStreamUrl(track);
       return extractor.resolveStreamUrl(track, forceRefresh: true);
     }
-  }
-
-  Future<List<_ResolvedTrack>> _resolveUpcoming(
-    int generation,
-    int intent, {
-    required int limit,
-  }) async {
-    final candidates = _queue.items.take(limit).toList();
-    final resolved = await Future.wait(
-      candidates.map((track) async {
-        try {
-          return _ResolvedTrack(track, await extractor.resolveStreamUrl(track));
-        } catch (e, st) {
-          _logError('RESOLVE_UPCOMING ${track.id}', e, st);
-          return null;
-        }
-      }),
-    );
-    if (!_stillValid(generation, intent)) return const <_ResolvedTrack>[];
-    return resolved.whereType<_ResolvedTrack>().toList();
   }
 
   Future<void> _installPlaylist({
@@ -407,12 +383,10 @@ class AudioPlayerService extends ChangeNotifier {
     try {
       final url = await extractor.resolveStreamUrl(track);
       if (!_stillValid(generation, intent)) return;
-      final upcoming = await _resolveUpcoming(generation, intent, limit: 2);
-      if (!_stillValid(generation, intent)) return;
       await _installPlaylist(
         track: track,
         currentUrl: url,
-        upcoming: upcoming,
+        upcoming: const <_ResolvedTrack>[],
         generation: generation,
         intent: intent,
         initialPosition: resumeAt,
@@ -565,7 +539,8 @@ class AudioPlayerService extends ChangeNotifier {
       await seekTo(Duration.zero);
       return;
     }
-    await _recordCurrentPlay(completedPlay: false);
+    // Persist history without keeping an explicit skip behind storage I/O.
+    unawaited(_recordCurrentPlay(completedPlay: false));
     await playNext();
   }
 
@@ -582,15 +557,15 @@ class AudioPlayerService extends ChangeNotifier {
   // Stream events
   //--------------------------------------------------------------------------
 
-  void _onRawPosition(Duration position) =>
-      _publishPosition(position);
+  void _onRawPosition(Duration position) => _publishPosition(position);
 
   void _publishPosition(Duration position, {bool force = false}) {
     if (_positionController.isClosed) return;
     final now = DateTime.now();
     if (!force &&
         position != Duration.zero &&
-        now.difference(_lastPositionPublish) < const Duration(milliseconds: 200)) {
+        now.difference(_lastPositionPublish) <
+            const Duration(milliseconds: 200)) {
       return;
     }
     _lastPositionPublish = now;
@@ -628,17 +603,23 @@ class AudioPlayerService extends ChangeNotifier {
   void _notifyState() => notifyListeners();
 
   Future<void> _handleNaturalEnd() async {
-    if (_transitioning) return;
-    await _recordCurrentPlay(completedPlay: true);
-    if (_repeatMode == RepeatMode.one && _currentTrack != null) {
-      await seekTo(Duration.zero);
-      if (_supposedToBePlaying) {
-        await session.setActive(true);
-        await _player.play();
+    if (_transitioning || _handlingNaturalEnd) return;
+    _handlingNaturalEnd = true;
+    try {
+      // Writing history must not add a gap before the next song starts.
+      unawaited(_recordCurrentPlay(completedPlay: true));
+      if (_repeatMode == RepeatMode.one && _currentTrack != null) {
+        await seekTo(Duration.zero);
+        if (_supposedToBePlaying) {
+          await session.setActive(true);
+          await _player.play();
+        }
+        return;
       }
-      return;
+      await playNext();
+    } finally {
+      _handlingNaturalEnd = false;
     }
-    await playNext();
   }
 
   void _onSequenceState(SequenceState? state) {
@@ -659,12 +640,15 @@ class AudioPlayerService extends ChangeNotifier {
         percentOverride: naturalAdvance ? 100.0 : null,
       ));
     }
-    if (index > 0 && _queue.length >= index) {
-      _queue.takeFirst(index);
-    }
+    final nextTrack = _playlistTracks[index];
+    // The queue contains every upcoming track, including sources already
+    // preloaded into the native playlist. Remove only the track that just
+    // became current; removing [index] items here used to drop later songs
+    // after a natural advance.
+    _queue.remove(nextTrack);
     _pushPrevious(previous);
     _playlistIndex = index;
-    _currentTrack = _playlistTracks[index];
+    _currentTrack = nextTrack;
     _currentPlayRecorded = false;
     notifyListeners();
     unawaited(_prefetchMore());
@@ -672,7 +656,11 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> _prefetchMore() async {
     final next = _queue.items.take(3).toList();
-    await Future.wait(next.map(extractor.prefetchStreamUrl));
+    // Warm extra URLs independently. One slow provider response must not hold
+    // back the nearest next track from being added to the native playlist.
+    for (final track in next) {
+      unawaited(extractor.prefetchStreamUrl(track));
+    }
     if (_playlist != null && _playlistIndex >= _playlistTracks.length - 2) {
       await _extendPlaylist();
     }
@@ -682,26 +670,32 @@ class AudioPlayerService extends ChangeNotifier {
     final playlist = _playlist;
     final generation = _playGeneration;
     final intent = _intentGeneration;
-    if (playlist == null || !_stillValid(generation, intent)) return;
+    if (playlist == null ||
+        _extendingPlaylist ||
+        !_stillValid(generation, intent)) {
+      return;
+    }
+    _extendingPlaylist = true;
 
-    final candidates = _queue.items
-        .where((track) => !_playlistTracks.contains(track))
-        .take(2)
-        .toList();
-    final resolved = await Future.wait(
-      candidates.map((track) async {
+    try {
+      final candidates = _queue.items
+          .where((track) => !_playlistTracks.contains(track))
+          .take(2)
+          .toList();
+      for (final track in candidates) {
         try {
-          return _ResolvedTrack(track, await extractor.resolveStreamUrl(track));
+          final url = await extractor.resolveStreamUrl(track);
+          if (!_stillValid(generation, intent) || _playlist != playlist) return;
+          // Add each source as it resolves instead of waiting for every
+          // upcoming source. This keeps the immediate next transition warm.
+          await playlist.add(_source(track, url));
+          _playlistTracks.add(track);
         } catch (e, st) {
           _logError('EXTEND_QUEUE ${track.id}', e, st);
-          return null;
         }
-      }),
-    );
-    if (!_stillValid(generation, intent) || _playlist != playlist) return;
-    for (final item in resolved.whereType<_ResolvedTrack>()) {
-      playlist.add(_source(item.track, item.url));
-      _playlistTracks.add(item.track);
+      }
+    } finally {
+      _extendingPlaylist = false;
     }
   }
 
@@ -732,8 +726,7 @@ class AudioPlayerService extends ChangeNotifier {
           artist: track.displayArtist,
           album: 'Kernl',
           artUri: Uri.tryParse(track.artworkUrl ?? ''),
-          duration:
-              track.duration > Duration.zero ? track.duration : null,
+          duration: track.duration > Duration.zero ? track.duration : null,
         ),
       );
 
@@ -842,12 +835,10 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
     try {
-      final response = await http
-          .get(
-            uri,
-            headers: const <String, String>{'Range': 'bytes=0-1023'},
-          )
-          .timeout(const Duration(seconds: 6));
+      final response = await http.get(
+        uri,
+        headers: const <String, String>{'Range': 'bytes=0-1023'},
+      ).timeout(const Duration(seconds: 6));
       debugPrint(
         'KERNL_STREAM range ${response.statusCode} '
         '${response.headers['content-type'] ?? 'no-content-type'} '
