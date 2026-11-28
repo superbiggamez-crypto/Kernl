@@ -2,6 +2,7 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -171,9 +172,7 @@ class _SearchScreenState extends State<SearchScreen> {
       if (!mounted || generation != _generation) return;
       final filtered = songs
           ? tracks.where(context.read<ExtractorService>().isSongTrack).toList()
-          : tracks
-              .where((t) => !context.read<ExtractorService>().isSongTrack(t))
-              .toList();
+          : tracks.toList();
       setState(() {
         if (songs) {
           _songs = _dedupe(<Track>[..._songs, ...filtered]);
@@ -209,7 +208,13 @@ class _SearchScreenState extends State<SearchScreen> {
       case 2:
         return _videos;
       default:
-        return <Track>[..._songs, ..._videos];
+        final songIds = _songs
+            .map((t) => '${t.source}|${t.id}')
+            .toSet();
+        return <Track>[
+          ..._songs,
+          ..._videos.where((v) => !songIds.contains('${v.source}|${v.id}')),
+        ];
     }
   }
 
@@ -311,11 +316,13 @@ class _SearchScreenState extends State<SearchScreen> {
             if (_controller.text.trim().isEmpty)
               Expanded(child: _browseView())
             else
-              Column(
-                children: [
-                  _filterChips(),
-                  Expanded(child: _resultsView()),
-                ],
+              Expanded(
+                child: Column(
+                  children: [
+                    _filterChips(),
+                    Expanded(child: _resultsView()),
+                  ],
+                ),
               ),
           ],
         ),
@@ -489,12 +496,27 @@ class _SearchScreenState extends State<SearchScreen> {
         );
       }
       final unavailable = _searchErrors.isNotEmpty;
+      final debugDetail = kDebugMode && _searchErrors.isNotEmpty
+          ? '\n\n${_searchErrors.take(3).join('\n')}'
+          : '';
       return EmptyState(
         icon: unavailable ? Icons.wifi_off_outlined : Icons.search_off,
         title: unavailable ? 'Search unavailable' : 'No results',
         message: unavailable
-            ? 'A music source did not respond. Check your connection and try again.'
+            ? 'A music source did not respond. Check your connection and try again.$debugDetail'
             : 'Try a different spelling or a shorter search.',
+        action: unavailable
+            ? GreenButton(
+                label: 'Try again',
+                icon: Icons.refresh,
+                compact: true,
+                onPressed: () {
+                  if (_controller.text.trim().isNotEmpty) {
+                    unawaited(_runSearch(_controller.text.trim()));
+                  }
+                },
+              )
+            : null,
       );
     }
 

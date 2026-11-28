@@ -338,12 +338,15 @@ class ExtractorService {
 
   Future<List<Track>> searchAll(String query, {SearchSession? session}) =>
       search(query, session: session);
+
+  /// Single-source search: errors propagate so the UI can show them.
+  /// Does NOT use _emptyOnFailure — that is only for combined 'all' searches.
   Future<List<Track>> searchYouTubeMusic(String query,
           {SearchSession? session}) =>
-      search(query, source: 'youtube', session: session);
+      _searchYouTube(query, session: session);
   Future<List<Track>> searchSoundCloud(String query,
           {SearchSession? session}) =>
-      search(query, source: 'soundcloud', session: session);
+      _searchSoundCloud(query, session: session);
 
   /// Resolves (and caches) the current audio URL. Expired URLs are refreshed
   /// once by the caller via [forceRefresh].
