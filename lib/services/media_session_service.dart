@@ -1,9 +1,7 @@
-import 'dart:io';
+import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
-import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart' as ja;
-import 'package:path_provider/path_provider.dart';
 
 import '../models/track.dart';
 import 'audio_player_service.dart';
@@ -115,11 +113,36 @@ class KernlAudioHandler extends BaseAudioHandler
 
   @override
   Future<void> fastForward() =>
-      player.seekTo(player.position + const Duration(seconds: 10));
+      player.seekTo(player.position + const Duration(seconds: 15));
 
   @override
   Future<void> rewind() =>
-      player.seekTo(player.position - const Duration(seconds: 10));
+      player.seekTo(player.position - const Duration(seconds: 15));
+
+  Future<void> changePlaybackPosition(Duration position) =>
+      player.seekTo(position);
+
+  Future<void> changePlaybackRate(double speed) =>
+      player.setSpeed(speed.clamp(0.5, 2.0));
+
+  Future<void> like() => _toggleLike(true);
+
+  Future<void> dislike() => _toggleLike(false);
+
+  Future<void> _toggleLike(bool liked) async {
+    final track = player.currentTrack;
+    if (track == null) return;
+    await history.recordPlay(
+      trackId: track.id,
+      title: track.displayTitle,
+      artist: track.displayArtist,
+      source: track.source,
+      listenPercent: liked ? 100.0 : 0.0,
+      completedPlay: liked,
+      artworkUrl: track.artworkUrl,
+      durationSeconds: track.duration.inSeconds,
+    );
+  }
 
   @override
   Future<void> skipToQueueItem(int index) async {

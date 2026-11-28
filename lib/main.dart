@@ -35,7 +35,12 @@ Future<void> main() async {
   // Only the audio/media-session handshake happens before the first frame.
   // History, artwork and temp-file cleanup are started after the UI is up.
   final session = await AudioSession.instance;
-  await session.configure(const AudioSessionConfiguration.music());
+  await session.configure(
+    const AudioSessionConfiguration.music().copyWith(
+      avAudioSessionRouteSharingPolicy:
+          AVAudioSessionRouteSharingPolicy.longFormAudio,
+    ),
+  );
 
   final extractor = ExtractorService();
   await extractor.loadSettings();

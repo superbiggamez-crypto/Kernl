@@ -69,6 +69,15 @@ class MockAudioPlayer implements AudioPlayerLike {
   Duration? get duration => _duration;
 
   @override
+  double get speed => 1.0;
+
+  @override
+  double get volume => 1.0;
+
+  @override
+  Future<void> setSpeed(double speed) async {}
+
+  @override
   Future<void> play() async {
     _playing = true;
     _processingState = ProcessingState.ready;
@@ -115,9 +124,6 @@ class MockAudioPlayer implements AudioPlayerLike {
 
   @override
   Future<void> setVolume(double volume) async {}
-
-  @override
-  Future<void> setSpeed(double speed) async {}
 
   @override
   Future<void> dispose() async {

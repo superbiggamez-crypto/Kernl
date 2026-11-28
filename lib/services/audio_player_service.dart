@@ -45,6 +45,8 @@ abstract class AudioPlayerLike {
   ProcessingState get processingState;
   Duration get position;
   Duration? get duration;
+  double get volume;
+  double get speed;
   Future<void> play();
   Future<void> pause();
   Future<void> stop();
@@ -98,6 +100,12 @@ class _RealAudioPlayer implements AudioPlayerLike {
 
   @override
   Duration? get duration => _delegate.duration;
+
+  @override
+  double get volume => _delegate.volume;
+
+  @override
+  double get speed => _delegate.speed;
 
   @override
   Future<void> play() => _delegate.play();
@@ -199,6 +207,7 @@ class AudioPlayerService extends ChangeNotifier {
   String? _playbackError;
   Timer? _readyTimer;
   Completer<void>? _readyCompleter;
+  Timer? _sleepTimer;
 
   static const String _testStreamUrl =
       'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
@@ -241,6 +250,10 @@ class AudioPlayerService extends ChangeNotifier {
   String? get playbackError => _playbackError;
 
   bool get isPlaying => _player.playing;
+  double get speed => _player.speed;
+
+  Future<void> setSpeed(double speed) => _player.setSpeed(speed.clamp(0.5, 2.0));
+
   Track? get currentTrack => _currentTrack;
   List<Track> get queue => _queue.items;
   int get upcomingCount => _queue.length;
@@ -744,6 +757,33 @@ class AudioPlayerService extends ChangeNotifier {
     _resumeAfterInterruption = false;
     await _player.pause();
     notifyListeners();
+  }
+
+  /// Starts a sleep timer that fades out playback over 10 seconds and then stops.
+  /// Passing Duration.zero cancels any existing sleep timer.
+  Future<void> startSleepTimer(Duration duration) async {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    if (duration <= Duration.zero) return;
+    _sleepTimer = Timer(duration, () async {
+      _sleepTimer = null;
+      // Fade out over 10 seconds, then stop.
+      final steps = 20;
+      final stepDuration = Duration(seconds: 10) ~/ steps;
+      final startVolume = _player.volume;
+      for (int i = 1; i <= steps; i++) {
+        await Future.delayed(stepDuration);
+        await _player.setVolume(startVolume * (1.0 - i / steps));
+      }
+      await _player.setVolume(0);
+      await stop();
+    });
+  }
+
+  /// Cancels any active sleep timer.
+  Future<void> cancelSleepTimer() async {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
   }
 
   Future<void> stop() async {
