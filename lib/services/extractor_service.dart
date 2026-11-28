@@ -281,8 +281,11 @@ class ExtractorService {
 
   /// Resolves a YouTube playlist via Invidious, racing healthy instances.
   /// Returns raw track maps (videoId, title, artist, durationSeconds).
+  /// [page] is the Invidious page number (1-based) for pagination.
   Future<List<Map<String, dynamic>>> resolveYouTubePlaylist(
-      String playlistId) async {
+    String playlistId, {
+    int page = 1,
+  }) async {
     final stopwatch = _startTimer();
     final ordered = <String>[
       if (_lastWorkingInstance != null) _lastWorkingInstance!,
@@ -298,7 +301,7 @@ class ExtractorService {
     // Wave 1: race 2 healthiest instances in parallel.
     final wave1 = ordered.take(2).toList();
     final wave1Results = await _raceInvidiousPlaylistItems(
-      wave1, playlistId, stopwatch,
+      wave1, playlistId, page, stopwatch,
     );
     if (wave1Results.isNotEmpty) return wave1Results;
 
@@ -306,7 +309,7 @@ class ExtractorService {
     final wave2 = ordered.skip(2).take(2).toList();
     if (wave2.isNotEmpty) {
       final wave2Results = await _raceInvidiousPlaylistItems(
-        wave2, playlistId, stopwatch,
+        wave2, playlistId, page, stopwatch,
       );
       if (wave2Results.isNotEmpty) return wave2Results;
     }
@@ -320,6 +323,7 @@ class ExtractorService {
   Future<List<Map<String, dynamic>>> _raceInvidiousPlaylistItems(
     List<String> instances,
     String playlistId,
+    int page,
     Stopwatch stopwatch,
   ) async {
     final results = <List<Map<String, dynamic>>?>[];
@@ -335,7 +339,7 @@ class ExtractorService {
         final response = await _client
             .get(
               Uri.parse(
-                '$base/api/v1/playlists/$playlistId?page=1',
+                '$base/api/v1/playlists/$playlistId?page=$page',
               ),
               headers: _youtubeHeaders(),
             )
@@ -437,6 +441,64 @@ class ExtractorService {
       _clientId = null;
       _clientIdFetchedAt = null;
     }
+  }
+
+  /// Resolves a SoundCloud playlist via the public API (no key needed).
+  /// Returns playlist metadata + raw track maps.
+  Future<Map<String, dynamic>> resolveSoundCloudPlaylist(
+      String playlistUrl) async {
+    final id = await _clientIdNow();
+    final resolveUri = Uri.parse(
+        'https://api-v2.soundcloud.com/resolve?url=$playlistUrl&client_id=$id');
+    final resolveResponse = await _client
+        .get(resolveUri, headers: _soundCloudHeaders())
+        .timeout(const Duration(seconds: 8));
+    if (resolveResponse.statusCode != 200) {
+      throw const ExtractionException(
+        'Could not resolve SoundCloud playlist URL.',
+      );
+    }
+    final resolveData = jsonDecode(resolveResponse.body) as Map<String, dynamic>;
+    final playlistId = resolveData['id'] ?? '';
+    final playlistTitle = resolveData['title'] ?? 'SoundCloud Playlist';
+    final playlistOwner = resolveData['user']?['username'] ?? '';
+    final artworkUrl = resolveData['artwork_url'] ?? '';
+
+    // Fetch tracks with pagination (max 50 per page... actually SoundCloud uses limit+offset)
+    final tracks = <Map<String, dynamic>>[];
+    var offset = 0;
+    const limit = 100;
+    while (true) {
+      final tracksUri = Uri.parse(
+          'https://api-v2.soundcloud.com/playlists/$playlistId/tracks?limit=$limit&offset=$offset&client_id=$id');
+      final tracksResponse = await _client
+          .get(tracksUri, headers: _soundCloudHeaders())
+          .timeout(const Duration(seconds: 8));
+      if (tracksResponse.statusCode != 200) break;
+      final pageTracks = jsonDecode(tracksResponse.body) as List<dynamic>;
+      if (pageTracks.isEmpty) break;
+      for (final t in pageTracks) {
+        if (t is! Map) continue;
+        tracks.add({
+          'id': t['id']?.toString() ?? '',
+          'title': t['title'] ?? 'Untitled',
+          'artist': t['user']?['username'] ?? 'Unknown artist',
+          'durationSeconds': _asInt(t['duration']) ~/ 1000, // ms to seconds
+          'permalinkUrl': t['permalink_url'] ?? '',
+        });
+      }
+      offset += limit;
+      if (pageTracks.length < limit) break;
+      if (offset > 1000) break; // safety cap
+    }
+
+    return {
+      'id': playlistId.toString(),
+      'title': playlistTitle,
+      'owner': playlistOwner,
+      'artworkUrl': artworkUrl,
+      'tracks': tracks,
+    };
   }
 
   Future<http.Response> _soundCloudGet(
