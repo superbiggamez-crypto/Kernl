@@ -1,11 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import 'app_theme.dart';
 
-/// Queue screen with drag-to-reorder and Spotify-style active-row highlight.
+/// Queue screen with drag-to-reorder and "play from here" behavior.
 class QueueScreen extends StatelessWidget {
   const QueueScreen({super.key});
 
@@ -125,7 +124,7 @@ class QueueScreen extends StatelessWidget {
                                 size: 64, color: AppColors.faint),
                             SizedBox(height: 12),
                             Text(
-                              'Queue is empty',
+                              'Nothing up next',
                               style: TextStyle(
                                 color: AppColors.text,
                                 fontSize: 16,
@@ -134,7 +133,8 @@ class QueueScreen extends StatelessWidget {
                             ),
                             SizedBox(height: 6),
                             Text(
-                              'Tap a search result to start a queue.',
+                              'Tap a song while music is playing to add it here.',
+                              textAlign: TextAlign.center,
                               style: TextStyle(
                                   color: AppColors.faint, fontSize: 12),
                             ),
@@ -148,13 +148,11 @@ class QueueScreen extends StatelessWidget {
                             player.moveTrackTo(oldIndex, newIndex),
                         itemBuilder: (context, index) {
                           final track = queue[index];
-                          final isCurrent = current != null &&
-                              current.id == track.id &&
-                              current.source == track.source;
+                          final nextUp = index == 0;
 
                           return Card(
                             key: ValueKey('${track.source}|${track.id}'),
-                            color: isCurrent
+                            color: nextUp
                                 ? const Color(0x331DB954)
                                 : AppColors.surface,
                             margin: const EdgeInsets.symmetric(
@@ -171,7 +169,7 @@ class QueueScreen extends StatelessWidget {
                                     child: Text(
                                       '${index + 1}',
                                       style: TextStyle(
-                                        color: isCurrent
+                                        color: nextUp
                                             ? AppColors.green
                                             : AppColors.faint,
                                         fontSize: 12,
@@ -198,6 +196,15 @@ class QueueScreen extends StatelessWidget {
                               ),
                               subtitle: Row(
                                 children: [
+                                  if (nextUp)
+                                    const Text(
+                                      'NEXT  ',
+                                      style: TextStyle(
+                                        color: AppColors.green,
+                                        fontSize: 9,
+                                        fontWeight: FontWeight.w900,
+                                      ),
+                                    ),
                                   Expanded(
                                     child: Text(
                                       track.artist,
@@ -220,7 +227,7 @@ class QueueScreen extends StatelessWidget {
                                 onPressed: () =>
                                     player.removeFromQueue(track),
                               ),
-                              onTap: () => _play(context, player, track),
+                              onTap: () => _playFromHere(context, player, index),
                             ),
                           );
                         },
@@ -233,13 +240,13 @@ class QueueScreen extends StatelessWidget {
     );
   }
 
-  Future<void> _play(
+  Future<void> _playFromHere(
     BuildContext context,
     AudioPlayerService player,
-    Track track,
+    int index,
   ) async {
     try {
-      await player.playNow(track, context: player.queue);
+      await player.playQueueItemAt(index);
     } catch (e) {
       if (!context.mounted) return;
       _showError(context, e);

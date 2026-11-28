@@ -4,11 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../services/audio_player_service.dart';
-import '../services/discord_presence_service.dart';
 import 'app_theme.dart';
 
-/// Full now-playing screen: large artwork, source badge, real seek slider,
-/// and Spotify-style transport controls.
+/// Full now-playing screen: large artwork, real seek slider, transport
+/// controls, and a preview of the next queued song.
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({super.key});
 
@@ -36,7 +35,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget build(BuildContext context) {
     return Consumer<AudioPlayerService>(
       builder: (context, player, _) {
-        final discord = context.watch<DiscordPresenceService>();
         final track = player.currentTrack;
         if (track == null) {
           return Scaffold(
@@ -72,6 +70,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
         }
 
         final duration = player.duration;
+        final next = player.nextTrack;
+
         return Scaffold(
           backgroundColor: AppColors.background,
           appBar: AppBar(
@@ -135,8 +135,6 @@ class _PlayerScreenState extends State<PlayerScreen> {
                             ],
                           ),
                         ),
-                        const Icon(Icons.favorite_border,
-                            color: AppColors.muted, size: 24),
                       ],
                     ),
                     const SizedBox(height: 26),
@@ -150,9 +148,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                       children: [
                         _ControlButton(
-                          icon: Icons.skip_previous,
+                          icon: Icons.replay,
                           tooltip: 'Restart',
-                          onPressed: () => _run(player.playPrevious),
+                          onPressed: player.playPrevious,
                         ),
                         _ControlButton(
                           icon: player.isPlaying
@@ -160,12 +158,12 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               : Icons.play_arrow,
                           tooltip: player.isPlaying ? 'Pause' : 'Play',
                           isPrimary: true,
-                          onPressed: () => _run(player.togglePlayPause),
+                          onPressed: player.togglePlayPause,
                         ),
                         _ControlButton(
                           icon: Icons.skip_next,
                           tooltip: 'Next',
-                          onPressed: () => _run(player.skipCurrent),
+                          onPressed: player.skipCurrent,
                         ),
                       ],
                     ),
@@ -184,39 +182,39 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               color: AppColors.green, size: 20),
                           const SizedBox(width: 10),
                           Expanded(
-                            child: Text(
-                              '${player.queue.length} song(s) up next',
-                              style: const TextStyle(
-                                color: AppColors.muted,
-                                fontSize: 12,
-                              ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  next == null
+                                      ? 'No songs queued — autoplay will find more'
+                                      : 'Next: ${next.title}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: AppColors.muted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                if (next != null)
+                                  Text(
+                                    '+${player.queue.length - 1} more in queue',
+                                    style: const TextStyle(
+                                      color: AppColors.faint,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              const Text(
-                                'AD-FREE',
-                                style: TextStyle(
-                                  color: AppColors.greenDark,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 0.8,
-                                ),
-                              ),
-                              Text(
-                                discord.isEnabled
-                                    ? 'DISCORD BRIDGE ON'
-                                    : 'DISCORD BRIDGE OFF',
-                                style: TextStyle(
-                                  color: discord.isEnabled
-                                      ? AppColors.green
-                                      : AppColors.faint,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                            ],
+                          const Text(
+                            'AD-FREE',
+                            style: TextStyle(
+                              color: AppColors.greenDark,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.8,
+                            ),
                           ),
                         ],
                       ),

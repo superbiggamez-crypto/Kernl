@@ -1,13 +1,13 @@
+import 'dart:async';
+
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:provider/provider.dart';
 
 import 'services/audio_player_service.dart';
-import 'services/discord_presence_service.dart';
 import 'services/extractor_service.dart';
 import 'services/history_manager.dart';
-import 'services/smart_dj.dart';
 import 'services/temp_file_manager.dart';
 import 'ui/app_theme.dart';
 import 'ui/player_screen.dart';
@@ -30,50 +30,34 @@ Future<void> main() async {
   await session.configure(const AudioSessionConfiguration.music());
   await session.setActive(true);
 
-  final discord = DiscordPresenceService();
-  await discord.load();
-  discord.start();
-
-  runApp(KernlApp(discord: discord));
+  runApp(KernlApp(session: session));
 }
 
 class KernlApp extends StatelessWidget {
-  final DiscordPresenceService discord;
+  final AudioSession session;
 
-  const KernlApp({super.key, required this.discord});
+  const KernlApp({super.key, required this.session});
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
+        Provider<AudioSession>.value(value: session),
         Provider<ExtractorService>(create: (_) => ExtractorService()),
         Provider<TempFileManager>(create: (_) => TempFileManager.instance),
         Provider<HistoryManager>(create: (_) => HistoryManager.instance),
-        Provider<DiscordPresenceService>.value(value: discord),
-        ProxyProvider3<ExtractorService, HistoryManager, TempFileManager,
-            SmartDJ>(
-          create: (context) => SmartDJ(
-            extractor: context.read<ExtractorService>(),
-            history: context.read<HistoryManager>(),
-          ),
-          update: (_, extractor, history, __, previous) =>
-              previous ?? SmartDJ(extractor: extractor, history: history),
-        ),
-        ProxyProvider4<ExtractorService, HistoryManager, TempFileManager,
-            DiscordPresenceService, AudioPlayerService>(
+        ProxyProvider2<ExtractorService, HistoryManager, AudioPlayerService>(
           create: (context) => AudioPlayerService(
             extractor: context.read<ExtractorService>(),
             history: context.read<HistoryManager>(),
-            tempFiles: context.read<TempFileManager>(),
-            discord: context.read<DiscordPresenceService>(),
+            session: context.read<AudioSession>(),
           ),
-          update: (_, extractor, history, tempFiles, presence, previous) =>
+          update: (_, extractor, history, previous) =>
               previous ??
               AudioPlayerService(
                 extractor: extractor,
                 history: history,
-                tempFiles: tempFiles,
-                discord: presence,
+                session: session,
               ),
         ),
       ],
@@ -119,6 +103,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _index = 0;
+  StreamSubscription<String>? _errorSubscription;
 
   static const _pages = [
     SearchScreen(),
@@ -127,18 +112,35 @@ class _HomeScreenState extends State<HomeScreen> {
     SettingsScreen(),
   ];
 
+  @override
+  void initState() {
+    super.initState();
+    _errorSubscription =
+        context.read<AudioPlayerService>().errorStream.listen(_showError);
+  }
+
+  @override
+  void dispose() {
+    _errorSubscription?.cancel();
+    super.dispose();
+  }
+
+  void _showError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: AppColors.danger,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
   Future<void> _run(Future<void> Function() action) async {
     try {
       await action();
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Playback failed: $e'),
-          backgroundColor: AppColors.danger,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+      _showError('Playback failed: $e');
     }
   }
 
@@ -225,45 +227,71 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       child: SafeArea(
         top: false,
-        child: ListTile(
-          minVerticalPadding: 8,
-          leading: TrackArtwork(url: track.artworkUrl, size: 46, radius: 6),
-          title: Text(
-            track.title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: AppColors.text,
-              fontSize: 14,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          subtitle: Text(
-            track.artist,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(color: AppColors.muted, fontSize: 11),
-          ),
-          onTap: () => setState(() => _index = 1),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              IconButton(
-                icon: Icon(
-                  player.isPlaying ? Icons.pause : Icons.play_arrow,
-                  color: AppColors.green,
-                  size: 28,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _miniProgress(player),
+            ListTile(
+              minVerticalPadding: 8,
+              leading: TrackArtwork(url: track.artworkUrl, size: 46, radius: 6),
+              title: Text(
+                track.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AppColors.text,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
                 ),
-                onPressed: () => _run(player.togglePlayPause),
               ),
-              IconButton(
-                icon: const Icon(Icons.skip_next, color: AppColors.text),
-                onPressed: () => _run(player.skipCurrent),
+              subtitle: Text(
+                track.artist,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: AppColors.muted, fontSize: 11),
               ),
-            ],
-          ),
+              onTap: () => setState(() => _index = 1),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: Icon(
+                      player.isPlaying ? Icons.pause : Icons.play_arrow,
+                      color: AppColors.green,
+                      size: 28,
+                    ),
+                    onPressed: () => _run(player.togglePlayPause),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.skip_next, color: AppColors.text),
+                    onPressed: () => _run(player.skipCurrent),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ),
       ),
+    );
+  }
+
+  Widget _miniProgress(AudioPlayerService player) {
+    return StreamBuilder<Duration>(
+      stream: player.positionStream,
+      initialData: Duration.zero,
+      builder: (context, snapshot) {
+        final total = player.duration.inMilliseconds;
+        final played = snapshot.data?.inMilliseconds ?? 0;
+        final value = total > 0 ? (played / total).clamp(0.0, 1.0) : 0.0;
+        return SizedBox(
+          height: 2,
+          child: LinearProgressIndicator(
+            value: value,
+            backgroundColor: Colors.transparent,
+            valueColor: const AlwaysStoppedAnimation(AppColors.green),
+          ),
+        );
+      },
     );
   }
 }

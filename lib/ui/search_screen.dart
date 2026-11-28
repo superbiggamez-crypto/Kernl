@@ -23,6 +23,7 @@ class _SearchScreenState extends State<SearchScreen> {
   final _controller = TextEditingController();
   final _focus = FocusNode();
   Timer? _debounce;
+  int _searchGeneration = 0;
 
   /// 0 = VIDEOS (left), 1 = SONGS (right).
   int _tab = 1;
@@ -56,6 +57,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _search(String query) async {
+    final generation = ++_searchGeneration;
     setState(() {
       _isSearching = true;
       _error = null;
@@ -64,18 +66,18 @@ class _SearchScreenState extends State<SearchScreen> {
     final extractor = context.read<ExtractorService>();
     try {
       final results = await extractor.searchAll(query);
-      if (!mounted) return;
+      if (!mounted || generation != _searchGeneration) return;
       setState(() {
         _videos =
             results.where((track) => track.source == 'youtube').toList();
         _songs = results.where(extractor.isSongTrack).toList();
         _isSearching = false;
         if (_videos.isEmpty && _songs.isEmpty) {
-          _error = 'No results found';
+          _error = 'No results found. Try another search.';
         }
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _searchGeneration) return;
       setState(() {
         _isSearching = false;
         _error = e.toString();
@@ -95,15 +97,28 @@ class _SearchScreenState extends State<SearchScreen> {
     }
   }
 
-  /// Normal tap: start playback only when idle; otherwise add to UP NEXT.
+  /// Normal tap: play when idle, add to Up Next while music is running.
   Future<void> _playOrEnqueue(Track track) async {
     final player = context.read<AudioPlayerService>();
-    if (player.currentTrack == null) {
-      await _playNow(track);
+    if (player.isCurrent(track)) return;
+
+    if (player.isPlaying) {
+      player.enqueue(track, excluding: player.currentTrack);
+      _toast('Added to queue: ${track.title}', green: true);
       return;
     }
-    player.enqueue(track);
-    _toast('Queued ${track.title}', green: true);
+    await _playNow(track);
+  }
+
+  Future<void> _playAll() async {
+    if (_songs.isEmpty) return;
+    await _playNow(_songs.first);
+  }
+
+  void _queueAll() {
+    final player = context.read<AudioPlayerService>();
+    player.queueAll(_songs, excluding: player.currentTrack);
+    _toast('${_songs.length} songs added to queue', green: true);
   }
 
   void _watch(Track track) {
@@ -121,6 +136,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _toast(String message, {bool green = false}) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
@@ -182,8 +198,36 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
+  Widget _actionButton({
+    required IconData icon,
+    required String label,
+    required VoidCallback onPressed,
+    bool filled = false,
+  }) {
+    return Expanded(
+      child: FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor:
+              filled ? AppColors.green : const Color(0xFF232323),
+          foregroundColor: filled ? Colors.black : AppColors.text,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999),
+          ),
+          padding: const EdgeInsets.symmetric(vertical: 8),
+        ),
+        onPressed: onPressed,
+        icon: Icon(icon, size: 16),
+        label: Text(
+          label,
+          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w900),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final player = context.watch<AudioPlayerService>();
     final isVideos = _tab == 0;
     final list = isVideos ? _videos : _songs;
 
@@ -193,9 +237,11 @@ class _SearchScreenState extends State<SearchScreen> {
         title: const Text('Search'),
         actions: [
           IconButton(
-            icon: const Icon(Icons.history),
+            icon: const Icon(Icons.close),
             tooltip: 'Clear search',
             onPressed: () {
+              _debounce?.cancel();
+              _searchGeneration++;
               _controller.clear();
               _focus.unfocus();
               _onSearchChanged('');
@@ -266,6 +312,27 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
 
+          if (!isVideos && _songs.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Row(
+                children: [
+                  _actionButton(
+                    icon: Icons.play_arrow,
+                    label: 'PLAY ALL',
+                    filled: true,
+                    onPressed: _playAll,
+                  ),
+                  const SizedBox(width: 8),
+                  _actionButton(
+                    icon: Icons.queue_music,
+                    label: 'QUEUE ALL',
+                    onPressed: _queueAll,
+                  ),
+                ],
+              ),
+            ),
+
           if (_isSearching)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 10),
@@ -315,8 +382,16 @@ class _SearchScreenState extends State<SearchScreen> {
                     separatorBuilder: (_, __) => const SizedBox(height: 4),
                     itemBuilder: (context, index) {
                       final track = list[index];
+                      final current = !isVideos && player.isCurrent(track);
+                      final queued = !isVideos && player.isQueued(track);
+                      final badge = current
+                          ? 'PLAYING'
+                          : queued
+                              ? 'QUEUED'
+                              : null;
+
                       return Card(
-                        color: AppColors.surface,
+                        color: current ? const Color(0x331DB954) : AppColors.surface,
                         margin:
                             const EdgeInsets.symmetric(horizontal: 10),
                         shape: RoundedRectangleBorder(
@@ -368,6 +443,18 @@ class _SearchScreenState extends State<SearchScreen> {
                                               ),
                                             ),
                                           ),
+                                          if (badge != null) ...[
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              badge,
+                                              style: const TextStyle(
+                                                color: AppColors.green,
+                                                fontSize: 9,
+                                                fontWeight: FontWeight.w900,
+                                                letterSpacing: 0.6,
+                                              ),
+                                            ),
+                                          ],
                                           const SizedBox(width: 6),
                                           SourceChip(source: track.source),
                                           const SizedBox(width: 6),
@@ -384,13 +471,20 @@ class _SearchScreenState extends State<SearchScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 8),
-                                Icon(
-                                  isVideos
-                                      ? Icons.play_circle_outline
-                                      : Icons.play_arrow,
-                                  color: AppColors.green,
-                                  size: 28,
-                                ),
+                                if (isVideos)
+                                  const Icon(Icons.play_circle_outline,
+                                      color: AppColors.green, size: 28)
+                                else
+                                  IconButton(
+                                    icon: Icon(
+                                      current
+                                          ? Icons.equalizer
+                                          : Icons.play_arrow,
+                                      color: AppColors.green,
+                                    ),
+                                    tooltip: 'Play now',
+                                    onPressed: () => _playNow(track),
+                                  ),
                               ],
                             ),
                           ),
@@ -436,7 +530,7 @@ class _SearchScreenState extends State<SearchScreen> {
               Text(
                 isVideos
                     ? 'Search YouTube videos, then tap one to watch it.'
-                    : 'SoundCloud + song-only YouTube results. No videos here.',
+                    : 'SoundCloud + song-only YouTube results. Tap to play or queue.',
                 textAlign: TextAlign.center,
                 style: const TextStyle(color: AppColors.faint, fontSize: 12),
               ),

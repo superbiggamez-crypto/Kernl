@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../services/discord_presence_service.dart';
 import '../services/extractor_service.dart';
 import '../services/history_manager.dart';
 import '../services/temp_file_manager.dart';
@@ -19,13 +18,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final ExtractorService _extractor;
   late final TempFileManager _tempFiles;
   late final HistoryManager _history;
-  late final DiscordPresenceService _discord;
 
   final _clientIdController = TextEditingController();
-  final _webhookController = TextEditingController();
-  final _buttonUrlController = TextEditingController(
-    text: DiscordPresenceService.defaultButtonUrl,
-  );
 
   @override
   void didChangeDependencies() {
@@ -33,17 +27,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _extractor = context.read<ExtractorService>();
     _tempFiles = context.read<TempFileManager>();
     _history = context.read<HistoryManager>();
-    _discord = context.read<DiscordPresenceService>();
     _clientIdController.text = _extractor.soundCloudClientId;
-    _webhookController.text = _discord.webhookUrl;
-    _buttonUrlController.text = _discord.buttonUrl;
   }
 
   @override
   void dispose() {
     _clientIdController.dispose();
-    _webhookController.dispose();
-    _buttonUrlController.dispose();
     super.dispose();
   }
 
@@ -74,28 +63,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _toast(_extractor.soundCloudClientId.isEmpty
         ? 'Auto-detection enabled'
         : 'Client ID saved');
-  }
-
-  Future<void> _saveDiscord() async {
-    final webhook = _webhookController.text.trim();
-    if (webhook.isNotEmpty && !webhook.startsWith('https://')) {
-      _toast('Webhook must be an https:// URL', error: true);
-      return;
-    }
-
-    await _discord.configure(
-      webhookUrl: webhook,
-      buttonUrl: _buttonUrlController.text.trim(),
-    );
-    if (!mounted) return;
-    setState(() {});
-    _toast(webhook.isEmpty ? 'Discord presence off' : 'Discord presence saved');
-  }
-
-  Future<void> _testDiscord() async {
-    final error = await _discord.test();
-    _toast(error == null ? 'Test message sent to Discord' : 'Discord error: $error',
-        error: error != null);
   }
 
   @override
@@ -209,139 +176,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
 
-          _sectionTitle('DISCORD PRESENCE'),
-          _card(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Row(
-                    children: [
-                      Icon(Icons.forum_outlined,
-                          color: AppColors.green, size: 20),
-                      SizedBox(width: 10),
-                      Text(
-                        'Show what you play in Discord',
-                        style: TextStyle(
-                          color: AppColors.text,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Discord has no public RPC API for iPhone apps. This bridge '
-                    'posts Kernl 2.0 song updates to a channel webhook with '
-                    'artwork, progress and a "made by vor" button. Blank = off.',
-                    style: TextStyle(color: AppColors.muted, fontSize: 11),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Icon(
-                        _discord.isEnabled
-                            ? Icons.check_circle
-                            : Icons.info_outline,
-                        size: 15,
-                        color: _discord.isEnabled
-                            ? AppColors.green
-                            : const Color(0xFFFFB74D),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        _discord.isEnabled
-                            ? 'Presence ON'
-                            : 'Presence OFF — add a webhook below',
-                        style: TextStyle(
-                          color: _discord.isEnabled
-                              ? AppColors.green
-                              : const Color(0xFFFFB74D),
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _webhookController,
-                    style: const TextStyle(
-                        color: AppColors.text, fontSize: 12),
-                    decoration: InputDecoration(
-                      hintText: 'https://discord.com/api/webhooks/...',
-                      hintStyle: const TextStyle(color: AppColors.faint),
-                      filled: true,
-                      fillColor: AppColors.surfaceLight,
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 12),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.green),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  TextField(
-                    controller: _buttonUrlController,
-                    style: const TextStyle(
-                        color: AppColors.text, fontSize: 12),
-                    decoration: InputDecoration(
-                      hintText: '"made by vor" button URL',
-                      hintStyle: const TextStyle(color: AppColors.faint),
-                      filled: true,
-                      fillColor: AppColors.surfaceLight,
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 12),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.green),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      TextButton(
-                        onPressed: _testDiscord,
-                        child: const Text(
-                          'TEST',
-                          style: TextStyle(
-                            color: AppColors.muted,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppColors.green,
-                          foregroundColor: Colors.black,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(999),
-                          ),
-                        ),
-                        onPressed: _saveDiscord,
-                        child: const Text('SAVE PRESENCE'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-
           _sectionTitle('STORAGE'),
           _card(
             child: Column(
@@ -361,7 +195,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       color: Color(0xFFFF8A80)),
                   title: const Text('Clear play history',
                       style: TextStyle(color: AppColors.text, fontSize: 14)),
-                  subtitle: const Text('Reset Smart DJ learning data',
+                  subtitle: const Text('Reset play history and learning data',
                       style: TextStyle(color: AppColors.muted, fontSize: 11)),
                   onTap: _clearHistory,
                 ),
