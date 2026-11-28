@@ -54,7 +54,8 @@ class PlayHistoryEntry {
       playCount: (json['playCount'] as num?)?.toInt() ?? 0,
       lastPlayed: rawDate == null
           ? DateTime.fromMillisecondsSinceEpoch(0)
-          : DateTime.tryParse(rawDate) ?? DateTime.fromMillisecondsSinceEpoch(0),
+          : DateTime.tryParse(rawDate) ??
+              DateTime.fromMillisecondsSinceEpoch(0),
       completedPlay: json['completedPlay'] as bool? ?? false,
       disliked: json['disliked'] as bool? ?? false,
       listenPercent: (json['listenPercent'] as num?)?.toDouble() ?? 0.0,

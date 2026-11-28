@@ -164,7 +164,8 @@ class PlayerScreen extends StatelessWidget {
     );
   }
 
-  Widget _artwork(BuildContext context, AudioPlayerService player, Track track) {
+  Widget _artwork(
+      BuildContext context, AudioPlayerService player, Track track) {
     return LayoutBuilder(
       builder: (context, constraints) {
         final size = constraints.maxWidth.clamp(180.0, 360.0);
@@ -232,7 +233,8 @@ class PlayerScreen extends StatelessWidget {
 
   Widget _status(BuildContext context, AudioPlayerService player) {
     final state = player.uiState;
-    if (state == PlaybackUiState.loading || state == PlaybackUiState.buffering) {
+    if (state == PlaybackUiState.loading ||
+        state == PlaybackUiState.buffering) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: Row(
@@ -247,7 +249,9 @@ class PlayerScreen extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Text(
-              state == PlaybackUiState.loading ? 'Loading audio…' : 'Buffering…',
+              state == PlaybackUiState.loading
+                  ? 'Loading audio…'
+                  : 'Buffering…',
               style: AppFont.caption,
             ),
           ],
@@ -335,7 +339,8 @@ class PlayerScreen extends StatelessWidget {
 
   Widget _primaryControl(AudioPlayerService player) {
     final state = player.uiState;
-    if (state == PlaybackUiState.loading || state == PlaybackUiState.buffering) {
+    if (state == PlaybackUiState.loading ||
+        state == PlaybackUiState.buffering) {
       return const SizedBox(
         width: 64,
         height: 64,

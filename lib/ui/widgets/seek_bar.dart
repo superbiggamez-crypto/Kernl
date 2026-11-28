@@ -61,12 +61,14 @@ class _SeekBarState extends State<SeekBar> {
               onHorizontalDragUpdate: (details) {
                 if (!_dragging) return;
                 final width = context.size?.width ?? 1;
-                final next = (_dragValue ?? 0) + details.delta.dx / width * totalMs;
+                final next =
+                    (_dragValue ?? 0) + details.delta.dx / width * totalMs;
                 setState(() => _dragValue = next.clamp(0.0, totalMs));
               },
               onHorizontalDragEnd: (_) async {
                 if (!_dragging) return;
-                final target = Duration(milliseconds: (_dragValue ?? 0).round());
+                final target =
+                    Duration(milliseconds: (_dragValue ?? 0).round());
                 setState(() {
                   _dragging = false;
                   _dragValue = null;
@@ -124,7 +126,8 @@ class _SeekBarState extends State<SeekBar> {
                 children: [
                   Text(_clock(Duration(milliseconds: value.round())),
                       style: AppFont.caption),
-                  Text('-${_clock(duration - Duration(milliseconds: value.round()))}',
+                  Text(
+                      '-${_clock(duration - Duration(milliseconds: value.round()))}',
                       style: AppFont.caption),
                 ],
               ),

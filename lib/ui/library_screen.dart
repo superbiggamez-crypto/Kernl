@@ -38,7 +38,22 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
+    _history.addListener(_refreshHistory);
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _history.removeListener(_refreshHistory);
+    super.dispose();
+  }
+
+  void _refreshHistory() {
+    if (!mounted || !_history.isLoaded) return;
+    setState(() {
+      _entries = _history.entries;
+      _loaded = true;
+    });
   }
 
   Future<void> _load() async {
@@ -63,9 +78,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final shown = _recentOnly
-        ? _entries.take(40).toList()
-        : _entries.where((e) => e.playCount > 0).toList();
+    final shown = _recentOnly ? _entries.take(40).toList() : _entries;
 
     return Scaffold(
       backgroundColor: AppColors.background,
@@ -106,7 +119,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     labelStyle: TextStyle(
                       fontFamily: AppFont.family,
                       fontSize: 11,
-                      color: _recentOnly ? Colors.black : AppColors.secondaryText,
+                      color:
+                          _recentOnly ? Colors.black : AppColors.secondaryText,
                       fontWeight: FontWeight.w600,
                     ),
                     onSelected: (_) => setState(() => _recentOnly = true),
@@ -122,7 +136,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     labelStyle: TextStyle(
                       fontFamily: AppFont.family,
                       fontSize: 11,
-                      color: !_recentOnly ? Colors.black : AppColors.secondaryText,
+                      color:
+                          !_recentOnly ? Colors.black : AppColors.secondaryText,
                       fontWeight: FontWeight.w600,
                     ),
                     onSelected: (_) => setState(() => _recentOnly = false),
@@ -152,7 +167,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               isQueued: player.isQueued(track),
                               onTap: () => _play(track),
                               onPlayNow: () => _play(track),
-                              onPlayNext: () => player.enqueue(track),
+                              onPlayNext: () => player.queueNext(track),
                               onAddToQueue: () => player.enqueue(track),
                             );
                           },

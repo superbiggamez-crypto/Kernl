@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
 
 import '../models/playback_queue.dart';
@@ -80,7 +79,9 @@ class AudioPlayerService extends ChangeNotifier {
   bool _supposedToBePlaying = false;
   bool _transitioning = false;
   bool _handlingNaturalEnd = false;
-  bool _extendingPlaylist = false;
+  bool _syncingPlaylist = false;
+  bool _autoplayLoading = false;
+  int _queueRevision = 0;
   bool _currentPlayRecorded = false;
   bool _resumeAfterInterruption = false;
 
@@ -157,9 +158,17 @@ class AudioPlayerService extends ChangeNotifier {
   //--------------------------------------------------------------------------
 
   Future<void> playNow(Track track, {List<Track>? context}) async {
+    // Keep a snapshot so a failed stream resolution cannot destroy the list
+    // the user was already listening to.
+    final snapshot = _PlaybackSnapshot.capture(
+      queue: _queue.items,
+      playlistTracks: _playlistTracks,
+      playlistIndex: _playlistIndex,
+      current: _currentTrack,
+    );
     _queue.playNow(track, context ?? _queue.items);
     notifyListeners();
-    await _startPlaylist(track, replaceQueue: false);
+    await _startPlaylist(track, replaceQueue: false, rollback: snapshot);
   }
 
   void queueAll(List<Track> tracks, {Track? excluding}) {
@@ -169,6 +178,11 @@ class AudioPlayerService extends ChangeNotifier {
 
   void enqueue(Track track, {Track? excluding}) =>
       queueAll(<Track>[track], excluding: excluding);
+
+  void queueNext(Track track, {Track? excluding}) {
+    _queue.addNextUnique(track, excluding: excluding);
+    _onQueueChanged();
+  }
 
   void removeFromQueue(Track track) {
     _queue.remove(track);
@@ -208,9 +222,10 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   void _onQueueChanged() {
+    _queueRevision++;
     notifyListeners();
     if (_currentTrack != null && !_transitioning && _playlist != null) {
-      unawaited(_rebuildPlaylistPreservingPosition());
+      unawaited(_syncQueuedSources());
     }
   }
 
@@ -225,6 +240,7 @@ class AudioPlayerService extends ChangeNotifier {
     bool shouldPlay = true,
     bool forceRefresh = false,
     String? directUrl,
+    _PlaybackSnapshot? rollback,
   }) async {
     final generation = ++_playGeneration;
     final intent = ++_intentGeneration;
@@ -257,8 +273,26 @@ class AudioPlayerService extends ChangeNotifier {
     } catch (e, st) {
       _logError('RESOLVE', e, st);
       if (_stillValid(generation, intent)) {
+        final restored = rollback != null;
+        if (rollback != null) {
+          _queue.replaceWith(rollback.queue);
+          _currentTrack = rollback.current;
+          _playlistTracks = List<Track>.from(rollback.playlistTracks);
+          _playlistIndex = rollback.playlistIndex;
+          notifyListeners();
+        }
         _transitioning = false;
-        _fail('"${track.displayTitle}" could not be loaded. Tap retry.', e, st);
+        _setPreparing(false);
+        if (restored && _player.playing) {
+          // Keep the honest "playing" state for the song that never stopped.
+          _emitError(
+            '"${track.displayTitle}" could not be loaded. '
+            'Previous song kept playing.',
+          );
+          notifyListeners();
+        } else {
+          _fail('"${track.displayTitle}" could not be loaded. Tap retry.', e, st);
+        }
       } else {
         _releaseStaleTransition(generation, intent);
       }
@@ -372,34 +406,6 @@ class AudioPlayerService extends ChangeNotifier {
     if (shouldPlay) unawaited(_prefetchMore());
   }
 
-  Future<void> _rebuildPlaylistPreservingPosition() async {
-    final track = _currentTrack;
-    if (track == null) return;
-    final generation = _playGeneration;
-    final intent = _intentGeneration;
-    final resumeAt = position;
-    final wasPlaying = _player.playing;
-
-    try {
-      final url = await extractor.resolveStreamUrl(track);
-      if (!_stillValid(generation, intent)) return;
-      await _installPlaylist(
-        track: track,
-        currentUrl: url,
-        upcoming: const <_ResolvedTrack>[],
-        generation: generation,
-        intent: intent,
-        initialPosition: resumeAt,
-        shouldPlay: wasPlaying,
-      );
-    } catch (e, st) {
-      _logError('REBUILD_QUEUE', e, st);
-      if (_stillValid(generation, intent)) {
-        _emitError('Could not refresh the queue. Playback continues.');
-      }
-    }
-  }
-
   Future<void> playNext() async {
     final generation = _playGeneration;
     final intent = _intentGeneration;
@@ -423,27 +429,14 @@ class AudioPlayerService extends ChangeNotifier {
     }
 
     if (next == null && _currentTrack != null) {
-      try {
-        final related = await extractor
-            .getRelated(_currentTrack!, limit: 8)
-            .timeout(const Duration(seconds: 8));
-        if (!_stillValid(generation, intent)) return;
-        final songs = related.where(extractor.isSongTrack).toList();
-        if (songs.isNotEmpty) {
-          _queue.addAllUnique(songs, excluding: _currentTrack);
-          next = _queue.takeNext();
-        }
-      } catch (e, st) {
-        _logError('AUTOPLAY', e, st);
-        // Autoplay is optional; keep the finished song visible.
-      }
+      // Never make the end of a song wait on network discovery. Candidates are
+      // warmed while playback is still running; if they are late, stop now.
+      unawaited(_ensureAutoplayCandidates());
     }
 
     if (!_stillValid(generation, intent)) return;
     if (next == null) {
-      _supposedToBePlaying = false;
-      await _player.stop();
-      notifyListeners();
+      await stop();
       return;
     }
     await _startPlaylist(next, replaceQueue: false);
@@ -474,8 +467,20 @@ class AudioPlayerService extends ChangeNotifier {
       await pause();
       return;
     }
+    await resume();
+  }
+
+  /// Starts or resumes playback without ever turning an active play command
+  /// into a pause. Used by system media controls and video hand-off.
+  Future<void> resume() async {
+    if (_player.playing) return;
     final track = _currentTrack;
     if (track == null) return;
+
+    if (_playbackError != null) {
+      await retry();
+      return;
+    }
 
     if (_playlist == null || _player.processingState == ProcessingState.idle) {
       await _startPlaylist(track, replaceQueue: false);
@@ -523,7 +528,7 @@ class AudioPlayerService extends ChangeNotifier {
   /// Explicit resume used when the video player closes. Unlike toggle, this
   /// can never accidentally pause the song again.
   Future<void> resumeFromVideo() async {
-    if (_currentTrack != null && !_player.playing) await togglePlayPause();
+    if (_currentTrack != null && !_player.playing) await resume();
   }
 
   Future<void> pause() async {
@@ -531,6 +536,17 @@ class AudioPlayerService extends ChangeNotifier {
     _supposedToBePlaying = false;
     _resumeAfterInterruption = false;
     await _player.pause();
+    notifyListeners();
+  }
+
+  Future<void> stop() async {
+    _intentGeneration++;
+    _supposedToBePlaying = false;
+    _resumeAfterInterruption = false;
+    _readyTimer?.cancel();
+    _readyTimer = null;
+    await _player.stop();
+    await session.setActive(false);
     notifyListeners();
   }
 
@@ -646,6 +662,7 @@ class AudioPlayerService extends ChangeNotifier {
     // became current; removing [index] items here used to drop later songs
     // after a natural advance.
     _queue.remove(nextTrack);
+    _queueRevision++;
     _pushPrevious(previous);
     _playlistIndex = index;
     _currentTrack = nextTrack;
@@ -654,48 +671,108 @@ class AudioPlayerService extends ChangeNotifier {
     unawaited(_prefetchMore());
   }
 
+  /// Warms related songs while the current song is still playing so a one-song
+  /// queue does not freeze at the end waiting on a search request.
+  Future<void> _ensureAutoplayCandidates() async {
+    final track = _currentTrack;
+    if (_autoplayLoading || track == null || !_queue.isEmpty) return;
+    _autoplayLoading = true;
+    final generation = _playGeneration;
+    final intent = _intentGeneration;
+    try {
+      final related = await extractor
+          .getRelated(track, limit: 8)
+          .timeout(const Duration(seconds: 6));
+      if (!_stillValid(generation, intent) || !_queue.isEmpty) return;
+      final songs = related.where(extractor.isSongTrack).toList();
+      if (songs.isEmpty) return;
+      _queue.addAllUnique(songs, excluding: track);
+      _onQueueChanged();
+    } catch (e, st) {
+      _logError('AUTOPLAY', e, st);
+    } finally {
+      _autoplayLoading = false;
+    }
+  }
+
   Future<void> _prefetchMore() async {
+    if (_queue.isEmpty) unawaited(_ensureAutoplayCandidates());
     final next = _queue.items.take(3).toList();
     // Warm extra URLs independently. One slow provider response must not hold
     // back the nearest next track from being added to the native playlist.
     for (final track in next) {
       unawaited(extractor.prefetchStreamUrl(track));
     }
-    if (_playlist != null && _playlistIndex >= _playlistTracks.length - 2) {
-      await _extendPlaylist();
-    }
+    await _syncQueuedSources();
   }
 
-  Future<void> _extendPlaylist() async {
+  /// Updates only sources after the active item. Queue edits must never stop
+  /// or seek the song already playing.
+  Future<void> _syncQueuedSources() async {
     final playlist = _playlist;
     final generation = _playGeneration;
     final intent = _intentGeneration;
+    final revision = _queueRevision;
+    final currentIndex = _playlistIndex;
     if (playlist == null ||
-        _extendingPlaylist ||
+        _syncingPlaylist ||
+        _transitioning ||
         !_stillValid(generation, intent)) {
       return;
     }
-    _extendingPlaylist = true;
+    _syncingPlaylist = true;
 
     try {
-      final candidates = _queue.items
-          .where((track) => !_playlistTracks.contains(track))
-          .take(2)
-          .toList();
+      final candidates = _queue.items.take(2).toList();
+      final resolved = <_ResolvedTrack>[];
       for (final track in candidates) {
         try {
           final url = await extractor.resolveStreamUrl(track);
-          if (!_stillValid(generation, intent) || _playlist != playlist) return;
-          // Add each source as it resolves instead of waiting for every
-          // upcoming source. This keeps the immediate next transition warm.
-          await playlist.add(_source(track, url));
-          _playlistTracks.add(track);
+          if (!_stillValid(generation, intent) ||
+              _playlist != playlist ||
+              revision != _queueRevision ||
+              currentIndex != _playlistIndex) {
+            return;
+          }
+          resolved.add(_ResolvedTrack(track, url));
         } catch (e, st) {
-          _logError('EXTEND_QUEUE ${track.id}', e, st);
+          _logError('SYNC_QUEUE ${track.id}', e, st);
         }
       }
+      if (!_stillValid(generation, intent) ||
+          _playlist != playlist ||
+          revision != _queueRevision ||
+          currentIndex != _playlistIndex) {
+        return;
+      }
+      final desired = resolved.map((item) => item.track).toList();
+      final existing = _playlistTracks.skip(currentIndex + 1).toList();
+      if (desired.length == existing.length) {
+        var unchanged = true;
+        for (var i = 0; i < desired.length; i++) {
+          if (desired[i] != existing[i]) {
+            unchanged = false;
+            break;
+          }
+        }
+        if (unchanged) return;
+      }
+
+      while (_playlistTracks.length > _playlistIndex + 1) {
+        await playlist.removeAt(_playlistTracks.length - 1);
+        _playlistTracks.removeLast();
+      }
+      for (final item in resolved) {
+        await playlist.add(_source(item.track, item.url));
+        _playlistTracks.add(item.track);
+      }
     } finally {
-      _extendingPlaylist = false;
+      _syncingPlaylist = false;
+      if (_playlist == playlist &&
+          _stillValid(generation, intent) &&
+          (revision != _queueRevision || currentIndex != _playlistIndex)) {
+        unawaited(Future<void>.microtask(_syncQueuedSources));
+      }
     }
   }
 
@@ -829,24 +906,11 @@ class AudioPlayerService extends ChangeNotifier {
   Future<void> _debugInspectUrl(Track track, String url) async {
     if (!kDebugMode) return;
     debugPrint('KERNL_STREAM final (${track.source}): ${_safeUrl(url)}');
-    final uri = Uri.parse(url);
-    if (uri.scheme != 'https') {
+    if (Uri.parse(url).scheme != 'https') {
       debugPrint('KERNL_STREAM blocked by ATS (non-HTTPS): ${_safeUrl(url)}');
-      return;
     }
-    try {
-      final response = await http.get(
-        uri,
-        headers: const <String, String>{'Range': 'bytes=0-1023'},
-      ).timeout(const Duration(seconds: 6));
-      debugPrint(
-        'KERNL_STREAM range ${response.statusCode} '
-        '${response.headers['content-type'] ?? 'no-content-type'} '
-        '${response.bodyBytes.length}B ${_safeUrl(url)}',
-      );
-    } catch (e, st) {
-      debugPrint('KERNL_STREAM range probe failed: $e\n$st');
-    }
+    // The bounded range probe lives in ExtractorService.verifyStreamUrl. Do
+    // not duplicate it here: an http.get would buffer the whole song.
   }
 
   void _emitError(String message) {
@@ -876,4 +940,34 @@ class _ResolvedTrack {
   final Track track;
   final String url;
   const _ResolvedTrack(this.track, this.url);
+}
+
+/// State captured before a play request mutates the visible queue, so a
+/// failed resolution can put the previous queue and current song back.
+class _PlaybackSnapshot {
+  final List<Track> queue;
+  final List<Track> playlistTracks;
+  final int playlistIndex;
+  final Track? current;
+
+  const _PlaybackSnapshot({
+    required this.queue,
+    required this.playlistTracks,
+    required this.playlistIndex,
+    required this.current,
+  });
+
+  factory _PlaybackSnapshot.capture({
+    required List<Track> queue,
+    required List<Track> playlistTracks,
+    required int playlistIndex,
+    required Track? current,
+  }) {
+    return _PlaybackSnapshot(
+      queue: List<Track>.from(queue),
+      playlistTracks: List<Track>.from(playlistTracks),
+      playlistIndex: playlistIndex,
+      current: current,
+    );
+  }
 }

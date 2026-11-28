@@ -37,6 +37,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   Duration _audioPosition = Duration.zero;
   Timer? _syncTimer;
   bool _resumeMainOnExit = false;
+  bool _ended = false;
   bool _loading = true;
   String? _error;
 
@@ -57,10 +58,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       final stream = await widget.extractor.resolveVideoStreamUrl(widget.track);
       video = VideoPlayerController.networkUrl(
         Uri.parse(stream.url),
-        httpHeaders: widget.extractor.streamHeaders('youtube'),
       );
       await video.initialize();
+      video.addListener(_onVideoTick);
       if (!mounted) {
+        video.removeListener(_onVideoTick);
         await video.dispose();
         return;
       }
@@ -68,18 +70,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       if (!stream.hasAudio) {
         final audioUrl = await widget.extractor.resolveStreamUrl(widget.track);
         audio = AudioPlayer();
-        await audio.setUrl(
-          audioUrl,
-          headers: widget.extractor.streamHeaders('youtube'),
-        );
+        await audio.setUrl(audioUrl);
         _audioPosition = Duration.zero;
         _audioPositionSub = audio.positionStream.listen((position) {
           _audioPosition = position;
+          if (mounted) setState(() {});
         });
       }
 
       if (!mounted) {
         await _audioPositionSub?.cancel();
+        video.removeListener(_onVideoTick);
         await video.dispose();
         await audio?.dispose();
         return;
@@ -92,13 +93,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
       });
 
       _syncTimer = Timer.periodic(
-        const Duration(milliseconds: 500),
+        const Duration(milliseconds: 250),
         (_) => _syncAudio(),
       );
       await video.play();
       if (audio != null) await audio.play();
     } catch (e) {
       await _audioPositionSub?.cancel();
+      video?.removeListener(_onVideoTick);
       await video?.dispose();
       await audio?.dispose();
       if (!mounted) return;
@@ -109,13 +111,23 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     }
   }
 
+  void _onVideoTick() {
+    if (mounted) setState(() {});
+  }
+
   void _syncAudio() {
     final video = _video;
     final audio = _audio;
-    if (video == null || audio == null || !video.value.isPlaying) return;
-    final target = video.value.position;
-    if ((target - _audioPosition).abs().inMilliseconds > 350) {
-      unawaited(audio.seek(target).catchError((_) => Duration.zero));
+    if (video == null) return;
+    if (audio != null && video.value.isPlaying) {
+      final target = video.value.position;
+      if ((target - _audioPosition).abs().inMilliseconds > 350) {
+        unawaited(audio.seek(target).catchError((_) => Duration.zero));
+      }
+    }
+    if (video.value.isCompleted && !_ended) {
+      _ended = true;
+      unawaited(audio?.pause());
     }
   }
 
@@ -144,6 +156,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     await video.seekTo(position);
     await _audio?.seek(position);
     _audioPosition = position;
+    _ended = false;
     if (mounted) setState(() {});
   }
 
@@ -158,6 +171,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
   void dispose() {
     _syncTimer?.cancel();
     unawaited(_audioPositionSub?.cancel());
+    _video?.removeListener(_onVideoTick);
     _video?.dispose();
     _audio?.dispose();
     if (_resumeMainOnExit) unawaited(widget.mainPlayer.resumeFromVideo());
@@ -296,8 +310,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     _VideoControl(
                       icon: Icons.replay_10,
                       onPressed: () => unawaited(
-                            _seek(position - const Duration(seconds: 10)),
-                          ),
+                        _seek(position - const Duration(seconds: 10)),
+                      ),
                     ),
                     const SizedBox(width: 20),
                     GestureDetector(
@@ -320,8 +334,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                     _VideoControl(
                       icon: Icons.forward_10,
                       onPressed: () => unawaited(
-                            _seek(position + const Duration(seconds: 10)),
-                          ),
+                        _seek(position + const Duration(seconds: 10)),
+                      ),
                     ),
                   ],
                 ),

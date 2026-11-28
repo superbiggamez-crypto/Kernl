@@ -35,41 +35,45 @@ class TempFileManager {
 
   Future<List<File>> _kernlFiles() async {
     final dir = await _dir;
-    if (!dir.existsSync()) return const <File>[];
+    if (!await dir.exists()) return const <File>[];
     const extensions = {'.m4a', '.opus', '.mp4', '.mp3', '.webm'};
-    return dir
-        .listSync(recursive: false)
-        .whereType<File>()
-        .where((file) {
-          final name = path.basename(file.path);
-          return name.startsWith('kernl_') &&
-              extensions.any(name.endsWith);
-        })
-        .toList();
+    final files = <File>[];
+    await for (final entity in dir.list(recursive: false)) {
+      if (entity is! File) continue;
+      final name = path.basename(entity.path);
+      if (name.startsWith('kernl_') && extensions.any(name.endsWith)) {
+        files.add(entity);
+      }
+    }
+    return files;
   }
 
   Future<void> cleanup() async {
     try {
       final files = await _kernlFiles();
-      var total = files.fold<int>(0, (sum, file) {
-        return sum + (file.existsSync() ? file.lengthSync() : 0);
-      });
-
-      // Oldest first until the directory is back under the cap.
-      files.sort((a, b) {
-        final aTime = a.existsSync() ? a.lastModifiedSync() : DateTime.fromMillisecondsSinceEpoch(0);
-        final bTime = b.existsSync() ? b.lastModifiedSync() : DateTime.fromMillisecondsSinceEpoch(0);
-        return aTime.compareTo(bTime);
-      });
-
+      final stats = <_TempFileStat>[];
+      var total = 0;
       for (final file in files) {
+        try {
+          final stat = await file.stat();
+          if (stat.type != FileSystemEntityType.file) continue;
+          stats.add(_TempFileStat(file, stat.size, stat.modified));
+          total += stat.size;
+        } catch (_) {
+          // A file can disappear between listing and stat.
+        }
+      }
+
+      // Oldest first until the directory is back under the cap. All file work
+      // is async so a large legacy cache cannot hitch the UI isolate.
+      stats.sort((a, b) => a.modified.compareTo(b.modified));
+      for (final item in stats) {
         if (total <= _maxBytes) break;
         try {
-          final size = file.existsSync() ? file.lengthSync() : 0;
-          file.deleteSync();
-          total -= size;
+          await item.file.delete();
+          total -= item.size;
         } catch (_) {
-          // A file can disappear between listing and deletion.
+          // A file can disappear between stat and deletion.
         }
       }
     } catch (_) {
@@ -90,4 +94,12 @@ class TempFileManager {
     _cleanupTimer = null;
     _started = false;
   }
+}
+
+class _TempFileStat {
+  final File file;
+  final int size;
+  final DateTime modified;
+
+  const _TempFileStat(this.file, this.size, this.modified);
 }

@@ -130,7 +130,8 @@ class _MiniControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = player.uiState;
-    if (state == PlaybackUiState.loading || state == PlaybackUiState.buffering) {
+    if (state == PlaybackUiState.loading ||
+        state == PlaybackUiState.buffering) {
       return const SizedBox(
         width: 34,
         height: 34,

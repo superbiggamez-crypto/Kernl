@@ -47,7 +47,9 @@ class _ShimmerBoxState extends State<ShimmerBox>
           width: widget.width,
           height: widget.height,
           decoration: BoxDecoration(
-            color: AppColors.highlight.withValues(alpha: opacity),
+            color: AppColors.secondaryText.withValues(
+              alpha: 0.14 + (opacity - 0.55) * 0.36,
+            ),
             borderRadius: BorderRadius.circular(widget.radius),
           ),
         );

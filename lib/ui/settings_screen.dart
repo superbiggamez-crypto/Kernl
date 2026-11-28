@@ -48,8 +48,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final value = _clientIdController.text.trim();
     extractor.soundCloudClientId = _autoDetectClientId ? '' : value;
     extractor.invalidateClientId();
+    await extractor.saveSettings();
     _clientIdFocus.unfocus();
     HapticFeedback.selectionClick();
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -125,9 +127,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ListTile(
-              leading: const Icon(Icons.show_chart, color: AppColors.secondaryText),
+              leading:
+                  const Icon(Icons.show_chart, color: AppColors.secondaryText),
               title: const Text('Stream quality', style: AppFont.rowTitle),
-              subtitle: Text(_qualityLabel(extractor.quality), style: AppFont.caption),
+              subtitle: Text(_qualityLabel(extractor.quality),
+                  style: AppFont.caption),
               trailing: DropdownButton<AudioQuality>(
                 value: extractor.quality,
                 dropdownColor: AppColors.highlight,
@@ -154,7 +158,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onChanged: (value) {
                   if (value == null) return;
                   HapticFeedback.selectionClick();
-                  setState(() => extractor.quality = value);
+                  setState(() => extractor.setQuality(value));
+                  unawaited(extractor.saveSettings());
                 },
               ),
             ),

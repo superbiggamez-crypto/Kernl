@@ -128,7 +128,8 @@ class _TrackTileState extends State<TrackTile> {
               },
               itemBuilder: (context) => [
                 const PopupMenuItem(value: 'next', child: Text('Play next')),
-                const PopupMenuItem(value: 'queue', child: Text('Add to queue')),
+                const PopupMenuItem(
+                    value: 'queue', child: Text('Add to queue')),
                 const PopupMenuItem(value: 'play', child: Text('Play now')),
                 if (widget.track.source == 'youtube' && widget.onWatch != null)
                   const PopupMenuItem(

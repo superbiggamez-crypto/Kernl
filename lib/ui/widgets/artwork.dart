@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -105,17 +106,28 @@ class ArtworkPalette {
   ArtworkPalette._();
   static final ArtworkPalette instance = ArtworkPalette._();
 
+  static const int _maxCacheEntries = 64;
+
+  /// Insertion-ordered map used as a small LRU so long search sessions cannot
+  /// retain every artwork URL for their whole lifetime.
   final Map<String, Color> _colors = <String, Color>{};
   final Map<String, Future<Color>> _pending = <String, Future<Color>>{};
 
   Future<Color> colorFor(String? url, {Color fallback = AppColors.highlight}) {
     if (url == null || url.isEmpty) return Future<Color>.value(fallback);
     final cached = _colors[url];
-    if (cached != null) return Future<Color>.value(cached);
+    if (cached != null) {
+      _colors.remove(url);
+      _colors[url] = cached;
+      return Future<Color>.value(cached);
+    }
     final pending = _pending[url];
     if (pending != null) return pending;
 
     final future = _sample(url).then((color) {
+      if (_colors.length >= _maxCacheEntries) {
+        _colors.remove(_colors.keys.first);
+      }
       _colors[url] = color;
       _pending.remove(url);
       return color;
@@ -135,9 +147,18 @@ class ArtworkPalette {
       targetWidth: 48,
       targetHeight: 48,
     );
-    final frame = await codec.getNextFrame();
-    final image = frame.image;
-    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    ui.Image? image;
+    ByteData? data;
+    try {
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    } finally {
+      // Sampling must not leave the decoded image or codec alive: long search
+      // sessions used to accumulate one full image per artwork URL.
+      image?.dispose();
+      codec.dispose();
+    }
     if (data == null) return AppColors.highlight;
 
     final buffer = data.buffer.asUint8List();

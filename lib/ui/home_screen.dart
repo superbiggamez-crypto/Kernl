@@ -47,8 +47,23 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
+    _history.addListener(_refreshHistory);
     // History is local and non-essential: load it after the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadHistory());
+  }
+
+  @override
+  void dispose() {
+    _history.removeListener(_refreshHistory);
+    super.dispose();
+  }
+
+  void _refreshHistory() {
+    if (!mounted || !_history.isLoaded) return;
+    setState(() {
+      _recent = _history.entries.take(24).toList();
+      _loaded = true;
+    });
   }
 
   Future<void> _loadHistory() async {
@@ -158,7 +173,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         ? EmptyState(
                             icon: Icons.history,
                             title: 'Your history starts here',
-                            message: 'Play a song and it will appear instantly.',
+                            message:
+                                'Play a song and it will appear instantly.',
                             action: GreenButton(
                               label: 'Find music',
                               icon: Icons.search,
@@ -219,7 +235,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             accent: const Color(0xFF1DB954),
                             onTap: () => unawaited(
                               _play(_recent.firstWhere(
-                                (e) => e.id == track.id && e.source == track.source,
+                                (e) =>
+                                    e.id == track.id &&
+                                    e.source == track.source,
                               )),
                             ),
                           ),
@@ -240,7 +258,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             accent: const Color(0xFF8D67AB),
                             onTap: () => unawaited(
                               _play(_recent.firstWhere(
-                                (e) => e.id == track.id && e.source == track.source,
+                                (e) =>
+                                    e.id == track.id &&
+                                    e.source == track.source,
                               )),
                             ),
                           ),

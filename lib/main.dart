@@ -31,9 +31,9 @@ Future<void> main() async {
   // History, artwork and temp-file cleanup are started after the UI is up.
   final session = await AudioSession.instance;
   await session.configure(const AudioSessionConfiguration.music());
-  await session.setActive(true);
 
   final extractor = ExtractorService();
+  await extractor.loadSettings();
   final history = HistoryManager.instance;
   final tempFiles = TempFileManager.instance;
   final player = AudioPlayerService(
@@ -59,7 +59,7 @@ Future<void> main() async {
     MultiProvider(
       providers: [
         Provider<ExtractorService>.value(value: extractor),
-        Provider<HistoryManager>.value(value: history),
+        ChangeNotifierProvider<HistoryManager>.value(value: history),
         Provider<TempFileManager>.value(value: tempFiles),
         ChangeNotifierProvider<AudioPlayerService>.value(value: player),
       ],
@@ -110,6 +110,7 @@ class _KernlAppState extends State<KernlApp> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.tempFiles.startCleanup();
       unawaited(context.read<HistoryManager>().getHistory());
+      widget.extractor.startInstanceDiscovery();
     });
   }
 

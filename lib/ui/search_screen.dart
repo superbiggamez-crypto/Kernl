@@ -42,6 +42,9 @@ class _SearchScreenState extends State<SearchScreen> {
   bool _hasSearched = false;
   String _lastQuery = '';
   int _generation = 0;
+  int _pendingSearches = 0;
+  SearchSession? _searchSession;
+  final List<String> _searchErrors = <String>[];
 
   /// 0 = all, 1 = songs, 2 = videos.
   int _filter = 0;
@@ -79,6 +82,7 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _searchSession?.cancel();
     _controller.dispose();
     _focus.dispose();
     super.dispose();
@@ -95,6 +99,8 @@ class _SearchScreenState extends State<SearchScreen> {
     final term = value.trim();
     if (term.isEmpty) {
       _generation++;
+      _searchSession?.cancel();
+      _searchSession = null;
       if (mounted) {
         setState(() {
           _songs = <Track>[];
@@ -102,12 +108,16 @@ class _SearchScreenState extends State<SearchScreen> {
           _searching = false;
           _hasSearched = false;
           _lastQuery = '';
+          _pendingSearches = 0;
+          _searchErrors.clear();
         });
       }
       return;
     }
     _debounce = Timer(const Duration(milliseconds: 320), () {
-      if (term.toLowerCase() == _lastQuery.toLowerCase() && _hasSearched) return;
+      if (term.toLowerCase() == _lastQuery.toLowerCase() && _hasSearched) {
+        return;
+      }
       _runSearch(term);
     });
   }
@@ -118,6 +128,12 @@ class _SearchScreenState extends State<SearchScreen> {
     final term = query.trim();
     if (term.isEmpty) return;
 
+    // Closing the previous session aborts its HTTP requests instead of leaving
+    // old debounced queries competing with the newest one.
+    _searchSession?.cancel();
+    final session = extractor.beginSearch();
+    _searchSession = session;
+
     _lastQuery = term;
     if (mounted) {
       setState(() {
@@ -125,32 +141,46 @@ class _SearchScreenState extends State<SearchScreen> {
         _hasSearched = true;
         _songs = <Track>[];
         _videos = <Track>[];
+        _pendingSearches = 3;
+        _searchErrors.clear();
       });
     }
     unawaited(_history.addRecentSearch(term));
 
     // Progressive: each source paints its results as soon as it answers.
-    unawaited(_collect(
-      extractor.searchYouTubeMusic(term),
-      generation,
-      songs: true,
-    ));
-    unawaited(_collect(
-      extractor.searchSoundCloud(term),
-      generation,
-      songs: true,
-    ));
-    unawaited(_collect(
-      extractor.searchYouTubeMusic('$term official video'),
-      generation,
-      songs: false,
-    ));
+    final requests = <Future<void>>[
+      _collect(
+        extractor.searchYouTubeMusic(term, session: session),
+        generation,
+        songs: true,
+        sourceName: 'YouTube',
+      ),
+      _collect(
+        extractor.searchSoundCloud(term, session: session),
+        generation,
+        songs: true,
+        sourceName: 'SoundCloud',
+      ),
+      _collect(
+        extractor.searchYouTubeMusic('$term official video', session: session),
+        generation,
+        songs: false,
+        sourceName: 'YouTube videos',
+      ),
+    ];
+    unawaited(Future.wait(requests).whenComplete(() {
+      if (identical(_searchSession, session)) {
+        session.close();
+        _searchSession = null;
+      }
+    }));
   }
 
   Future<void> _collect(
     Future<List<Track>> source,
     int generation, {
     required bool songs,
+    required String sourceName,
   }) async {
     try {
       final tracks = await source;
@@ -166,11 +196,17 @@ class _SearchScreenState extends State<SearchScreen> {
         } else {
           _videos = _dedupe(<Track>[..._videos, ...filtered]);
         }
-        _searching = false;
       });
-    } catch (_) {
+    } catch (error) {
       if (mounted && generation == _generation) {
-        setState(() => _searching = false);
+        setState(() => _searchErrors.add('$sourceName: $error'));
+      }
+    } finally {
+      if (mounted && generation == _generation) {
+        setState(() {
+          _pendingSearches = (_pendingSearches - 1).clamp(0, 3);
+          _searching = _pendingSearches > 0;
+        });
       }
     }
   }
@@ -213,7 +249,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   void _playNext(Track track) {
     HapticFeedback.lightImpact();
-    context.read<AudioPlayerService>().enqueue(track);
+    context.read<AudioPlayerService>().queueNext(track);
     _toast('Added next');
   }
 
@@ -274,7 +310,8 @@ class _SearchScreenState extends State<SearchScreen> {
                     ),
                     if (_controller.text.isNotEmpty)
                       IconButton(
-                        icon: const Icon(Icons.close, color: Colors.black, size: 18),
+                        icon: const Icon(Icons.close,
+                            color: Colors.black, size: 18),
                         onPressed: () {
                           _controller.clear();
                           _onChanged('');
@@ -430,17 +467,36 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Widget _resultsView() {
     if (_searching && _results.isEmpty) {
-      return ListView.builder(
-        padding: const EdgeInsets.only(bottom: 110),
-        itemCount: 8,
-        itemBuilder: (_, __) => const TrackRowSkeleton(),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 18, 16, 4),
+            child: Text(
+              'Searching sources…',
+              style: AppFont.caption.copyWith(
+                color: AppColors.secondaryText,
+              ),
+            ),
+          ),
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.only(bottom: 110),
+              itemCount: 8,
+              itemBuilder: (_, __) => const TrackRowSkeleton(),
+            ),
+          ),
+        ],
       );
     }
     if (!_searching && _results.isEmpty) {
-      return const EmptyState(
-        icon: Icons.search_off,
-        title: 'No results',
-        message: 'Try a different spelling or a shorter search.',
+      final unavailable = _searchErrors.isNotEmpty;
+      return EmptyState(
+        icon: unavailable ? Icons.wifi_off_outlined : Icons.search_off,
+        title: unavailable ? 'Search unavailable' : 'No results',
+        message: unavailable
+            ? 'A music source did not respond. Check your connection and try again.'
+            : 'Try a different spelling or a shorter search.',
       );
     }
 

@@ -20,8 +20,7 @@ class PlaybackQueue {
         (item) => item.id == track.id && item.source == track.source,
       );
 
-  static bool _same(Track a, Track b) =>
-      a.id == b.id && a.source == b.source;
+  static bool _same(Track a, Track b) => a.id == b.id && a.source == b.source;
 
   /// Replace the queue with [tracks] after [now] starts playing.
   void playNow(Track now, List<Track> tracks) {
@@ -41,6 +40,13 @@ class PlaybackQueue {
 
   void addUnique(Track track, {Track? excluding}) =>
       addAllUnique([track], excluding: excluding);
+
+  /// Insert one track immediately after the current song.
+  void addNextUnique(Track track, {Track? excluding}) {
+    if (excluding != null && _same(track, excluding)) return;
+    if (contains(track)) return;
+    _tracks.insert(0, track);
+  }
 
   /// Play [index] and keep only the songs after it.
   Track? playFromHere(int index) {
@@ -62,8 +68,7 @@ class PlaybackQueue {
     return taken;
   }
 
-  void remove(Track track) =>
-      _tracks.removeWhere((item) => _same(item, track));
+  void remove(Track track) => _tracks.removeWhere((item) => _same(item, track));
 
   void clear() => _tracks.clear();
 
@@ -89,6 +94,7 @@ class PlaybackQueue {
   void replaceWith(List<Track> tracks, {Track? current}) {
     _tracks
       ..clear()
-      ..addAll(tracks.where((track) => current == null || !_same(track, current)));
+      ..addAll(
+          tracks.where((track) => current == null || !_same(track, current)));
   }
 }

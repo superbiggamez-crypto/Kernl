@@ -51,7 +51,8 @@ class QueueScreen extends StatelessWidget {
                         IconButton(
                           tooltip: 'Now playing',
                           icon: const Icon(Icons.play_circle_outline),
-                          onPressed: onOpenPlayer ?? () => Navigator.of(context).pop(),
+                          onPressed:
+                              onOpenPlayer ?? () => Navigator.of(context).pop(),
                         ),
                     ],
                   ),
@@ -77,16 +78,16 @@ class QueueScreen extends StatelessWidget {
                                   const SizedBox(width: 12),
                                   Expanded(
                                     child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
                                       children: [
                                         Text(
                                           player.uiState.label,
                                           style: AppFont.eyebrow.copyWith(
-                                            color:
-                                                player.uiState ==
-                                                        PlaybackUiState.error
-                                                    ? AppColors.danger
-                                                    : AppColors.green,
+                                            color: player.uiState ==
+                                                    PlaybackUiState.error
+                                                ? AppColors.danger
+                                                : AppColors.green,
                                           ),
                                         ),
                                         const SizedBox(height: 4),
@@ -132,7 +133,8 @@ class QueueScreen extends StatelessWidget {
                               padding: const EdgeInsets.all(20),
                               decoration: BoxDecoration(
                                 color: AppColors.surface,
-                                borderRadius: BorderRadius.circular(AppRadius.card),
+                                borderRadius:
+                                    BorderRadius.circular(AppRadius.card),
                               ),
                               child: const Row(
                                 children: [
@@ -162,7 +164,8 @@ class QueueScreen extends StatelessWidget {
                           itemBuilder: (context, index) {
                             final track = queue[index];
                             return _QueueRow(
-                              key: ValueKey<String>('${track.source}|${track.id}'),
+                              key: ValueKey<String>(
+                                  '${track.source}|${track.id}'),
                               track: track,
                               index: index,
                               onPlay: () {
@@ -174,7 +177,8 @@ class QueueScreen extends StatelessWidget {
                                 player.removeFromQueue(track);
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   SnackBar(
-                                    content: Text('Removed ${track.displayTitle}'),
+                                    content:
+                                        Text('Removed ${track.displayTitle}'),
                                     behavior: SnackBarBehavior.floating,
                                   ),
                                 );

@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/track.dart';
 
@@ -13,6 +15,33 @@ class ExtractionException implements Exception {
 
   @override
   String toString() => 'ExtractionException: $message';
+}
+
+/// Thrown when a superseded search is cancelled. Callers should ignore it.
+class SearchCancelled implements Exception {
+  const SearchCancelled();
+
+  @override
+  String toString() => 'SearchCancelled';
+}
+
+/// One debounced search owns its own HTTP client so replacing the query can
+/// close in-flight requests instead of leaving old connections running.
+class SearchSession {
+  SearchSession._(this.client);
+
+  final http.Client client;
+  bool _closed = false;
+
+  bool get isCancelled => _closed;
+
+  void cancel() {
+    if (_closed) return;
+    _closed = true;
+    client.close();
+  }
+
+  void close() => cancel();
 }
 
 /// Live YouTube/SoundCloud metadata and stream resolution.
@@ -31,6 +60,8 @@ class ExtractorService {
 
   static const Duration _cacheTtl = Duration(hours: 1);
   static const Duration _streamTtl = Duration(minutes: 8);
+  static const _soundCloudClientIdKey = 'kernl_soundcloud_client_id';
+  static const _qualityKey = 'kernl_audio_quality';
 
   static const List<String> _fallbackInstances = [
     'https://yt.chocolatemoo53.com',
@@ -40,12 +71,44 @@ class ExtractorService {
 
   List<String> _instances = List<String>.from(_fallbackInstances);
   DateTime? _instancesFetchedAt;
+  String? _lastWorkingInstance;
+  Future<void>? _instanceRefresh;
 
   String? _clientId;
   DateTime? _clientIdFetchedAt;
 
   final Map<String, _CachedUrl> _streamCache = <String, _CachedUrl>{};
   final Map<String, Future<String>> _inFlight = <String, Future<String>>{};
+
+  /// Starts an isolated, cancellable search session. Cancel it when the user
+  /// changes the query so stale HTTP requests are closed immediately.
+  SearchSession beginSearch() => SearchSession._(http.Client());
+
+  /// Kicks off Invidious discovery at startup. The first search waits only a
+  /// short time for this, so it can use healthy hosts without a long freeze.
+  void startInstanceDiscovery() => unawaited(_refreshInstances());
+
+  Future<void> loadSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    soundCloudClientId = prefs.getString(_soundCloudClientIdKey) ?? '';
+    final qualityName = prefs.getString(_qualityKey);
+    quality = AudioQuality.values.firstWhere(
+      (value) => value.name == qualityName,
+      orElse: () => AudioQuality.auto,
+    );
+  }
+
+  Future<void> saveSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_soundCloudClientIdKey, soundCloudClientId.trim());
+    await prefs.setString(_qualityKey, quality.name);
+  }
+
+  void setQuality(AudioQuality value) {
+    if (quality == value) return;
+    quality = value;
+    _streamCache.clear();
+  }
 
   //--------------------------------------------------------------------------
   // Discovery
@@ -59,6 +122,30 @@ class ExtractorService {
       return _instances;
     }
 
+    // Discovery is started at app startup. If the user searches before it
+    // finishes, wait briefly so we do not burn time on dead fallback hosts.
+    final pending = _instanceRefresh;
+    if (pending != null) {
+      await pending.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {},
+      );
+      if (_instances.isNotEmpty) return _instances;
+    } else {
+      await _refreshInstances().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () {},
+      );
+    }
+    return _instances;
+  }
+
+  Future<void> _refreshInstances() async {
+    final pending = _instanceRefresh;
+    if (pending != null) return pending;
+    final completer = Completer<void>();
+    _instanceRefresh = completer.future;
+    final now = DateTime.now();
     try {
       final response = await _client
           .get(
@@ -71,7 +158,7 @@ class ExtractorService {
         if (live.isNotEmpty) {
           _instances = live.take(8).toList();
           _instancesFetchedAt = now;
-          return _instances;
+          return;
         }
       }
     } catch (e, st) {
@@ -79,18 +166,35 @@ class ExtractorService {
         debugPrint('KERNL_INSTANCES failed: $e\n$st');
       }
       // Fall through to the last known-good instances.
+    } finally {
+      // Avoid a registry request on every typed character when it is down.
+      _instancesFetchedAt = now;
+      completer.complete();
+      _instanceRefresh = null;
     }
-    return _instances;
   }
 
-  Future<T> _withInstance<T>(Future<T> Function(String base) action) async {
-    final instances = List<String>.from(await _instancesNow())..shuffle();
+  Future<T> _withInstance<T>(
+    Future<T> Function(String base) action, {
+    SearchSession? session,
+    int maxInstances = 4,
+  }) async {
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
+    final instances = <String>[
+      if (_lastWorkingInstance != null) _lastWorkingInstance!,
+      ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
+    ];
     Exception? lastError;
     // Never try every dead instance in sequence — that costs minutes.
-    for (final base in instances.take(4)) {
+    for (final base in instances.take(maxInstances)) {
+      if (session?.isCancelled ?? false) throw const SearchCancelled();
       try {
-        return await action(base);
+        final result = await action(base);
+        if (session?.isCancelled ?? false) throw const SearchCancelled();
+        _lastWorkingInstance = base;
+        return result;
       } catch (e) {
+        if (e is SearchCancelled) rethrow;
         lastError = e is Exception ? e : Exception(e.toString());
       }
     }
@@ -98,7 +202,9 @@ class ExtractorService {
         const ExtractionException('No working YouTube instance is available.');
   }
 
-  Future<String> _clientIdNow() async {
+  Future<String> _clientIdNow({http.Client? client, SearchSession? session}) async {
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
+    final active = client ?? _client;
     final manual = soundCloudClientId.trim();
     if (manual.isNotEmpty) return manual;
 
@@ -109,9 +215,11 @@ class ExtractorService {
       return _clientId!;
     }
 
-    final home = await _client
-        .get(Uri.parse('https://soundcloud.com/'), headers: _soundCloudHeaders())
+    final home = await active
+        .get(Uri.parse('https://soundcloud.com/'),
+            headers: _soundCloudHeaders())
         .timeout(const Duration(seconds: 12));
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
     if (home.statusCode == 200) {
       final assets = RegExp(
         r'https://a-v2\.sndcdn\.com/assets/[A-Za-z0-9._-]+\.js',
@@ -119,10 +227,12 @@ class ExtractorService {
 
       final found = await Future.wait(
         assets.take(12).map((asset) async {
+          if (session?.isCancelled ?? false) return null;
           try {
-            final js = await _client
+            final js = await active
                 .get(Uri.parse(asset), headers: _soundCloudHeaders())
                 .timeout(const Duration(seconds: 8));
+            if (session?.isCancelled ?? false) return null;
             if (js.statusCode != 200) return null;
             return RegExp(r'client_id.{0,12}?([A-Za-z0-9]{32})')
                 .firstMatch(js.body)
@@ -135,6 +245,7 @@ class ExtractorService {
           }
         }),
       );
+      if (session?.isCancelled ?? false) throw const SearchCancelled();
       for (final id in found) {
         if (id == null || id.isEmpty) continue;
         _clientId = id;
@@ -155,17 +266,33 @@ class ExtractorService {
     }
   }
 
-  Future<http.Response> _soundCloudGet(Uri uri, {bool retry = true}) async {
-    final id = await _clientIdNow();
+  Future<http.Response> _soundCloudGet(
+    Uri uri, {
+    bool retry = true,
+    http.Client? client,
+    SearchSession? session,
+  }) async {
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
+    final active = client ?? _client;
+    final id = await _clientIdNow(client: active, session: session);
     final withId = uri.replace(
-      queryParameters: <String, dynamic>{...uri.queryParameters, 'client_id': id},
+      queryParameters: <String, dynamic>{
+        ...uri.queryParameters,
+        'client_id': id
+      },
     );
-    final response = await _client
+    final response = await active
         .get(withId, headers: _soundCloudHeaders())
         .timeout(const Duration(seconds: 15));
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
     if ((response.statusCode == 401 || response.statusCode == 403) && retry) {
       invalidateClientId();
-      return _soundCloudGet(uri, retry: false);
+      return _soundCloudGet(
+        uri,
+        retry: false,
+        client: active,
+        session: session,
+      );
     }
     return response;
   }
@@ -174,28 +301,49 @@ class ExtractorService {
   // Public API
   //--------------------------------------------------------------------------
 
-  Future<List<Track>> search(String query, {String source = 'all'}) async {
+  Future<List<Track>> search(
+    String query, {
+    String source = 'all',
+    SearchSession? session,
+  }) async {
     final term = query.trim();
     if (term.isEmpty) return const <Track>[];
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
 
+    final client = session?.client ?? _client;
     final futures = <Future<List<Track>>>[];
     if (source == 'youtube' || source == 'all') {
-      futures.add(_searchYouTube(term));
+      futures.add(_searchYouTube(term, client: client, session: session));
     }
     if (source == 'soundcloud' || source == 'all') {
-      futures.add(_searchSoundCloud(term));
+      futures.add(_searchSoundCloud(term, client: client, session: session));
     }
     if (futures.isEmpty) return const <Track>[];
 
-    final lists = await Future.wait(futures);
+    final lists = await Future.wait(futures.map(_emptyOnFailure));
+    if (session?.isCancelled ?? false) throw const SearchCancelled();
     return _dedupe(lists.expand((list) => list).toList());
   }
 
-  Future<List<Track>> searchAll(String query) => search(query);
-  Future<List<Track>> searchYouTubeMusic(String query) =>
-      search(query, source: 'youtube');
-  Future<List<Track>> searchSoundCloud(String query) =>
-      search(query, source: 'soundcloud');
+  Future<List<Track>> _emptyOnFailure(Future<List<Track>> request) async {
+    try {
+      return await request;
+    } catch (e, st) {
+      if (e is! SearchCancelled && kDebugMode) {
+        debugPrint('KERNL_SEARCH source failed: $e\n$st');
+      }
+      return const <Track>[];
+    }
+  }
+
+  Future<List<Track>> searchAll(String query, {SearchSession? session}) =>
+      search(query, session: session);
+  Future<List<Track>> searchYouTubeMusic(String query,
+          {SearchSession? session}) =>
+      search(query, source: 'youtube', session: session);
+  Future<List<Track>> searchSoundCloud(String query,
+          {SearchSession? session}) =>
+      search(query, source: 'soundcloud', session: session);
 
   /// Resolves (and caches) the current audio URL. Expired URLs are refreshed
   /// once by the caller via [forceRefresh].
@@ -262,14 +410,32 @@ class ExtractorService {
     final title = track.title.toLowerCase();
     final artist = track.artist.toLowerCase();
     const notSongs = [
-      'trailer', 'teaser', 'tutorial', 'podcast', 'interview', 'reaction',
-      'review', 'shorts', 'vlog', 'commentary', 'behind the scenes',
+      'trailer',
+      'teaser',
+      'tutorial',
+      'podcast',
+      'interview',
+      'reaction',
+      'review',
+      'shorts',
+      'vlog',
+      'commentary',
+      'behind the scenes',
       'making of',
     ];
     if (notSongs.any(title.contains)) return false;
     const hints = [
-      'official audio', 'official video', 'official music video', 'audio',
-      'lyrics', 'lyric', 'vevo', 'music', 'visualizer', 'full song', 'single',
+      'official audio',
+      'official video',
+      'official music video',
+      'audio',
+      'lyrics',
+      'lyric',
+      'vevo',
+      'music',
+      'visualizer',
+      'full song',
+      'single',
     ];
     if (hints.any((k) => title.contains(k) || artist.contains(k))) return true;
     return track.duration >= const Duration(seconds: 45) &&
@@ -280,33 +446,43 @@ class ExtractorService {
   // YouTube
   //--------------------------------------------------------------------------
 
-  Future<List<Track>> _searchYouTube(String query) async {
+  Future<List<Track>> _searchYouTube(
+    String query, {
+    http.Client? client,
+    SearchSession? session,
+  }) async {
+    final active = client ?? _client;
     return _withInstance((base) async {
+      if (session?.isCancelled ?? false) throw const SearchCancelled();
       final uri = Uri.parse(
         '$base/api/v1/search?q=${Uri.encodeComponent(query)}&type=video',
       );
-      final response = await _client
+      final response = await active
           .get(uri, headers: _youtubeHeaders())
           .timeout(const Duration(seconds: 10));
+      if (session?.isCancelled ?? false) throw const SearchCancelled();
       if (response.statusCode != 200) {
         throw ExtractionException(
           'YouTube search failed (HTTP ${response.statusCode})',
         );
       }
       final items = parseYouTubeSearch(response.body);
-      return items.map((item) {
-        final id = item['videoId'] ?? '';
-        if (id.isEmpty) return null;
-        return Track(
-          id: id,
-          source: 'youtube',
-          title: item['title'] ?? 'Untitled',
-          artist: item['author'] ?? 'Unknown artist',
-          artworkUrl: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
-          duration: Duration(seconds: item['lengthSeconds'] ?? 0),
-        );
-      }).whereType<Track>().toList();
-    });
+      return items
+          .map((item) {
+            final id = item['videoId'] ?? '';
+            if (id.isEmpty) return null;
+            return Track(
+              id: id,
+              source: 'youtube',
+              title: item['title'] ?? 'Untitled',
+              artist: item['author'] ?? 'Unknown artist',
+              artworkUrl: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
+              duration: Duration(seconds: item['lengthSeconds'] ?? 0),
+            );
+          })
+          .whereType<Track>()
+          .toList();
+    }, session: session, maxInstances: 2);
   }
 
   Future<String> _resolveYouTubeStream(Track track) async {
@@ -341,7 +517,7 @@ class ExtractorService {
     return _withInstance((base) async {
       final response = await _client
           .get(
-            Uri.parse('$base/api/v1/videos/${track.id}'),
+            Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
             headers: _youtubeHeaders(),
           )
           .timeout(const Duration(seconds: 10));
@@ -359,10 +535,9 @@ class ExtractorService {
         progressive.sort((a, b) => quality == AudioQuality.dataSaver
             ? (a['bitrate'] as int).compareTo(b['bitrate'] as int)
             : (b['bitrate'] as int).compareTo(a['bitrate'] as int));
-        return VideoStream(
-          absoluteStreamUrl(base, progressive.first['url'] as String),
-          hasAudio: true,
-        );
+        final url = absoluteStreamUrl(base, progressive.first['url'] as String);
+        await verifyStreamUrl(url, 'youtube');
+        return VideoStream(url, hasAudio: true);
       }
       final adaptive = (data['adaptive'] ?? <Map<String, dynamic>>[])
           .where((f) => (f['mime'] ?? '').toString().startsWith('video/mp4'))
@@ -374,10 +549,9 @@ class ExtractorService {
       adaptive.sort((a, b) => quality == AudioQuality.dataSaver
           ? (a['bitrate'] as int).compareTo(b['bitrate'] as int)
           : (b['bitrate'] as int).compareTo(a['bitrate'] as int));
-      return VideoStream(
-        absoluteStreamUrl(base, adaptive.first['url'] as String),
-        hasAudio: false,
-      );
+      final url = absoluteStreamUrl(base, adaptive.first['url'] as String);
+      await verifyStreamUrl(url, 'youtube');
+      return VideoStream(url, hasAudio: false);
     });
   }
 
@@ -385,12 +559,18 @@ class ExtractorService {
   // SoundCloud
   //--------------------------------------------------------------------------
 
-  Future<List<Track>> _searchSoundCloud(String query) async {
+  Future<List<Track>> _searchSoundCloud(
+    String query, {
+    http.Client? client,
+    SearchSession? session,
+  }) async {
     final response = await _soundCloudGet(
       Uri.parse(
         'https://api-v2.soundcloud.com/search/tracks'
         '?q=${Uri.encodeComponent(query)}&limit=20',
       ),
+      client: client,
+      session: session,
     );
     if (response.statusCode != 200) {
       throw ExtractionException(
@@ -398,18 +578,21 @@ class ExtractorService {
       );
     }
     final items = parseSoundCloudSearch(response.body);
-    return items.map((item) {
-      final id = item['id'] ?? '';
-      if (id.isEmpty) return null;
-      return Track(
-        id: id,
-        source: 'soundcloud',
-        title: item['title'] ?? 'Untitled',
-        artist: item['artist'] ?? 'Unknown artist',
-        artworkUrl: item['artworkUrl'],
-        duration: Duration(milliseconds: item['duration'] ?? 0),
-      );
-    }).whereType<Track>().toList();
+    return items
+        .map((item) {
+          final id = item['id'] ?? '';
+          if (id.isEmpty) return null;
+          return Track(
+            id: id,
+            source: 'soundcloud',
+            title: item['title'] ?? 'Untitled',
+            artist: item['artist'] ?? 'Unknown artist',
+            artworkUrl: item['artworkUrl'],
+            duration: Duration(milliseconds: item['duration'] ?? 0),
+          );
+        })
+        .whereType<Track>()
+        .toList();
   }
 
   Future<String> _resolveSoundCloudStream(Track track) async {
@@ -451,7 +634,9 @@ class ExtractorService {
 
   List<Track> _dedupe(List<Track> tracks) {
     final seen = <String>{};
-    return tracks.where((track) => seen.add('${track.source}|${track.id}')).toList();
+    return tracks
+        .where((track) => seen.add('${track.source}|${track.id}'))
+        .toList();
   }
 
   /// Turns relative Invidious URLs into absolute HTTPS URLs. ATS blocks any
@@ -476,24 +661,24 @@ class ExtractorService {
       throw ExtractionException('Refusing non-HTTPS stream: ${_safeUrl(url)}');
     }
     try {
-      final response = await _client
-          .get(
-            uri,
-            headers: <String, String>{
-              ...streamHeaders(source),
-              'Range': 'bytes=0-1023',
-            },
-          )
-          .timeout(const Duration(seconds: 8));
+      final request = http.Request('GET', uri)
+        ..headers.addAll(<String, String>{
+          ...streamHeaders(source),
+          'Range': 'bytes=0-1023',
+        });
+      final response =
+          await _client.send(request).timeout(const Duration(seconds: 8));
+      final bytes = await response.stream
+          .take(1024)
+          .fold<List<int>>(<int>[], (all, chunk) => all..addAll(chunk));
       final type = (response.headers['content-type'] ?? '').toLowerCase();
-      final statusOk =
-          response.statusCode == 200 || response.statusCode == 206;
+      final statusOk = response.statusCode == 200 || response.statusCode == 206;
       final typeOk = type.isEmpty ||
           type.startsWith('audio/') ||
           type.contains('mpegurl') ||
           type.contains('octet-stream') ||
           type.contains('mp4');
-      if (!statusOk || !typeOk || response.bodyBytes.isEmpty) {
+      if (!statusOk || !typeOk || bytes.isEmpty) {
         throw ExtractionException(
           'Stream probe failed (HTTP ${response.statusCode}, '
           'content-type: ${type.isEmpty ? 'none' : type}) for ${_safeUrl(url)}',
@@ -661,9 +846,12 @@ Map<String, dynamic> pickSoundCloudUrl(
         (mime.contains('audio/mpeg') || mime.contains('audio/mp3'));
   }).toList();
   if (mp3.isNotEmpty) return mp3.first;
-  final hls = usable.where(
-    (item) => (item['mime'] ?? '').toString().toLowerCase().contains('mpegurl'),
-  ).toList();
+  final hls = usable
+      .where(
+        (item) =>
+            (item['mime'] ?? '').toString().toLowerCase().contains('mpegurl'),
+      )
+      .toList();
   if (hls.isNotEmpty) return hls.first;
   return usable.first;
 }
@@ -737,15 +925,15 @@ List<Map<String, dynamic>> parseSoundCloudSearch(String body) {
   final out = <Map<String, dynamic>>[];
   for (final item in items) {
     if (item is! Map) continue;
-    final user = item['user'] is Map ? item['user'] as Map : const <dynamic, dynamic>{};
+    final user =
+        item['user'] is Map ? item['user'] as Map : const <dynamic, dynamic>{};
     final artwork = item['artwork_url']?.toString() ?? '';
     out.add({
       'id': (item['id'] ?? '').toString(),
       'title': (item['title'] ?? 'Untitled').toString(),
       'artist': (user['username'] ?? 'Unknown artist').toString(),
-      'artworkUrl': artwork.isEmpty
-          ? null
-          : artwork.replaceFirst('-large', '-t500x500'),
+      'artworkUrl':
+          artwork.isEmpty ? null : artwork.replaceFirst('-large', '-t500x500'),
       'duration': _asInt(item['duration']),
     });
   }

@@ -8,12 +8,10 @@ import 'package:kernl/models/track.dart';
 import 'package:kernl/services/extractor_service.dart';
 
 Future<bool> _rangeProbe(String url, Map<String, String> headers) async {
-  final response = await http
-      .get(
-        Uri.parse(url),
-        headers: <String, String>{...headers, 'Range': 'bytes=0-1023'},
-      )
-      .timeout(const Duration(seconds: 20));
+  final response = await http.get(
+    Uri.parse(url),
+    headers: <String, String>{...headers, 'Range': 'bytes=0-1023'},
+  ).timeout(const Duration(seconds: 20));
   return (response.statusCode == 200 || response.statusCode == 206) &&
       response.bodyBytes.isNotEmpty;
 }

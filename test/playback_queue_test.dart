@@ -84,5 +84,17 @@ void main() {
 
       expect(queue.items, [b, d]);
     });
+
+    test('add next inserts directly after the current song', () {
+      final queue = PlaybackQueue();
+      final a = _track('a');
+      final b = _track('b');
+      final c = _track('c');
+      queue.addAllUnique([a, b]);
+
+      queue.addNextUnique(c);
+
+      expect(queue.items, [c, a, b]);
+    });
   });
 }

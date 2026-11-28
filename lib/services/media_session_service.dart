@@ -9,7 +9,8 @@ import 'history_manager.dart';
 /// Bridges the player to iOS lock screen, Control Center, Bluetooth controls
 /// and CarPlay's media template. Metadata and playback state stay in sync
 /// because the service listens to the same ChangeNotifier as the Flutter UI.
-class KernlAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
+class KernlAudioHandler extends BaseAudioHandler
+    with QueueHandler, SeekHandler {
   KernlAudioHandler({
     required this.player,
     required this.extractor,
@@ -45,7 +46,9 @@ class KernlAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
     ]);
 
     final state = player.uiState;
-    final playing = player.isPlaying && state == PlaybackUiState.playing;
+    // Real playback state: a failed tap must not make lock screen claim the
+    // old song stopped if AVPlayer is still producing audio.
+    final playing = player.isPlaying;
     playbackState.add(
       PlaybackState(
         processingState: state == PlaybackUiState.error
@@ -78,14 +81,14 @@ class KernlAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
   }
 
   @override
-  Future<void> play() => player.togglePlayPause();
+  Future<void> play() => player.resume();
 
   @override
   Future<void> pause() => player.pause();
 
   @override
   Future<void> stop() async {
-    await player.pause();
+    await player.stop();
     await super.stop();
   }
 
@@ -156,14 +159,16 @@ class KernlAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       [Map<String, dynamic>? extras]) async {
     Track? track;
     for (final candidate in <Track?>[player.currentTrack, ...player.queue]) {
-      if (candidate != null && KernlAudioHandler.mediaId(candidate) == mediaId) {
+      if (candidate != null &&
+          KernlAudioHandler.mediaId(candidate) == mediaId) {
         track = candidate;
         break;
       }
     }
     track ??= await _historyTrack(mediaId);
     if (track != null) {
-      await player.playNow(track, context: player.queue.where((t) => t != track).toList());
+      await player.playNow(track,
+          context: player.queue.where((t) => t != track).toList());
     }
   }
 
@@ -171,7 +176,11 @@ class KernlAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
   Future<List<MediaItem>> search(String query,
       [Map<String, dynamic>? extras]) async {
     final results = await extractor.search(query);
-    return results.where(extractor.isSongTrack).take(30).map(toMediaItem).toList();
+    return results
+        .where(extractor.isSongTrack)
+        .take(30)
+        .map(toMediaItem)
+        .toList();
   }
 
   @override
