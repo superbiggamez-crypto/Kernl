@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/track.dart';
@@ -73,7 +74,10 @@ class ExtractorService {
           return _instances;
         }
       }
-    } catch (_) {
+    } catch (e, st) {
+      if (kDebugMode) {
+        debugPrint('KERNL_INSTANCES failed: $e\n$st');
+      }
       // Fall through to the last known-good instances.
     }
     return _instances;
@@ -123,7 +127,10 @@ class ExtractorService {
             return RegExp(r'client_id.{0,12}?([A-Za-z0-9]{32})')
                 .firstMatch(js.body)
                 ?.group(1);
-          } catch (_) {
+          } catch (e, st) {
+            if (kDebugMode) {
+              debugPrint('KERNL_CLIENT_ID asset failed: $e\n$st');
+            }
             return null;
           }
         }),
@@ -227,7 +234,8 @@ class ExtractorService {
   Future<void> prefetchStreamUrl(Track track) async {
     try {
       await resolveStreamUrl(track);
-    } catch (_) {
+    } catch (e, st) {
+      if (kDebugMode) debugPrint('KERNL_PREFETCH skipped: $e\n$st');
       // Prefetch is an optimisation only.
     }
   }
@@ -303,9 +311,12 @@ class ExtractorService {
 
   Future<String> _resolveYouTubeStream(Track track) async {
     return _withInstance((base) async {
+      // local=true makes Invidious return URLs proxied through the instance.
+      // Without it, googlevideo URLs are IP-locked to the Invidious server and
+      // stall or 403 when AVPlayer fetches them from the phone.
       final response = await _client
           .get(
-            Uri.parse('$base/api/v1/videos/${track.id}'),
+            Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
             headers: _youtubeHeaders(),
           )
           .timeout(const Duration(seconds: 10));
@@ -316,24 +327,10 @@ class ExtractorService {
       }
       final data = parseInvidiousVideo(response.body);
       final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
-      final audio = formats
-          .where((f) => (f['mime'] ?? '').toString().toLowerCase().startsWith('audio/'))
-          .where((f) => (f['url'] ?? '').toString().isNotEmpty)
-          .map((f) => (
-                url: f['url'] as String,
-                mime: f['mime'] as String,
-                bitrate: f['bitrate'] as int,
-              ))
-          .toList();
-      if (audio.isEmpty) {
-        throw ExtractionException('No audio-only stream for "${track.title}".');
-      }
-      final aac = audio.where((f) => _isAac(f.mime)).toList();
-      final pool = aac.isNotEmpty ? aac : audio;
-      pool.sort((a, b) => quality == AudioQuality.dataSaver
-          ? a.bitrate.compareTo(b.bitrate)
-          : b.bitrate.compareTo(a.bitrate));
-      return pool.first.url;
+      final picked = pickIosAudioUrl(formats, quality: quality);
+      final url = absoluteStreamUrl(base, picked);
+      await verifyStreamUrl(url, 'youtube');
+      return url;
     });
   }
 
@@ -362,7 +359,10 @@ class ExtractorService {
         progressive.sort((a, b) => quality == AudioQuality.dataSaver
             ? (a['bitrate'] as int).compareTo(b['bitrate'] as int)
             : (b['bitrate'] as int).compareTo(a['bitrate'] as int));
-        return VideoStream(progressive.first['url'] as String, hasAudio: true);
+        return VideoStream(
+          absoluteStreamUrl(base, progressive.first['url'] as String),
+          hasAudio: true,
+        );
       }
       final adaptive = (data['adaptive'] ?? <Map<String, dynamic>>[])
           .where((f) => (f['mime'] ?? '').toString().startsWith('video/mp4'))
@@ -374,7 +374,10 @@ class ExtractorService {
       adaptive.sort((a, b) => quality == AudioQuality.dataSaver
           ? (a['bitrate'] as int).compareTo(b['bitrate'] as int)
           : (b['bitrate'] as int).compareTo(a['bitrate'] as int));
-      return VideoStream(adaptive.first['url'] as String, hasAudio: false);
+      return VideoStream(
+        absoluteStreamUrl(base, adaptive.first['url'] as String),
+        hasAudio: false,
+      );
     });
   }
 
@@ -422,14 +425,7 @@ class ExtractorService {
     if (transcodings.isEmpty) {
       throw ExtractionException('No streamable audio for "${track.title}".');
     }
-    Map<String, dynamic>? chosen;
-    for (final item in transcodings) {
-      if (item['protocol'] == 'progressive') {
-        chosen = item;
-        break;
-      }
-    }
-    chosen ??= transcodings.first;
+    final chosen = pickSoundCloudUrl(transcodings);
     final mediaUrl = chosen['url'] ?? '';
     if (mediaUrl.isEmpty) {
       throw const ExtractionException('SoundCloud returned no media URL.');
@@ -444,7 +440,9 @@ class ExtractorService {
     if (url.isEmpty) {
       throw const ExtractionException('SoundCloud returned no CDN stream.');
     }
-    return url;
+    final resolved = absoluteStreamUrl('https://soundcloud.com', url);
+    await verifyStreamUrl(resolved, 'soundcloud');
+    return resolved;
   }
 
   //--------------------------------------------------------------------------
@@ -456,12 +454,68 @@ class ExtractorService {
     return tracks.where((track) => seen.add('${track.source}|${track.id}')).toList();
   }
 
-  bool _isAac(String mime) {
-    final value = mime.toLowerCase();
-    return value.contains('audio/mp4') ||
-        value.contains('audio/aac') ||
-        value.contains('audio/m4a') ||
-        value.contains('mp4a');
+  /// Turns relative Invidious URLs into absolute HTTPS URLs. ATS blocks any
+  /// remaining http:// stream, so plain HTTP is upgraded rather than played.
+  String absoluteStreamUrl(String base, String url) {
+    final resolved = Uri.parse(base).resolve(url);
+    final https = resolved.scheme == 'http'
+        ? resolved.replace(scheme: 'https')
+        : resolved;
+    if (kDebugMode && https.toString() != url) {
+      debugPrint('KERNL_STREAM resolved: ${_safeUrl(https.toString())}');
+    }
+    return https.toString();
+  }
+
+  /// Quick range GET before handing a URL to just_audio. This catches
+  /// IP-locked googlevideo URLs, expired signatures and HTML error pages
+  /// instead of letting AVPlayer sit in `loading` forever.
+  Future<void> verifyStreamUrl(String url, String source) async {
+    final uri = Uri.parse(url);
+    if (uri.scheme != 'https') {
+      throw ExtractionException('Refusing non-HTTPS stream: ${_safeUrl(url)}');
+    }
+    try {
+      final response = await _client
+          .get(
+            uri,
+            headers: <String, String>{
+              ...streamHeaders(source),
+              'Range': 'bytes=0-1023',
+            },
+          )
+          .timeout(const Duration(seconds: 8));
+      final type = (response.headers['content-type'] ?? '').toLowerCase();
+      final statusOk =
+          response.statusCode == 200 || response.statusCode == 206;
+      final typeOk = type.isEmpty ||
+          type.startsWith('audio/') ||
+          type.contains('mpegurl') ||
+          type.contains('octet-stream') ||
+          type.contains('mp4');
+      if (!statusOk || !typeOk || response.bodyBytes.isEmpty) {
+        throw ExtractionException(
+          'Stream probe failed (HTTP ${response.statusCode}, '
+          'content-type: ${type.isEmpty ? 'none' : type}) for ${_safeUrl(url)}',
+        );
+      }
+      if (kDebugMode) {
+        debugPrint(
+          'KERNL_STREAM probe OK ${response.statusCode} $type ${_safeUrl(url)}',
+        );
+      }
+    } on ExtractionException {
+      rethrow;
+    } catch (e, st) {
+      if (kDebugMode) debugPrint('KERNL_STREAM probe failed: $e\n$st');
+      throw ExtractionException('Stream probe failed for ${_safeUrl(url)}: $e');
+    }
+  }
+
+  String _safeUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return url;
+    return uri.replace(queryParameters: const <String, String>{}).toString();
   }
 
   Map<String, String> _youtubeHeaders() => const {
@@ -528,6 +582,93 @@ class VideoStream {
 }
 
 //----------------------------------------------------------------------------
+// iOS-safe format selection
+//----------------------------------------------------------------------------
+
+const List<String> _unsupportedAudioTokens = <String>[
+  'webm',
+  'opus',
+  'ogg',
+  'vorbis',
+  'flac',
+];
+
+bool _isUnsupportedAudioMime(String mime) {
+  final value = mime.toLowerCase();
+  return _unsupportedAudioTokens.any(value.contains);
+}
+
+bool _isAacMime(String mime) {
+  final value = mime.toLowerCase();
+  return (value.contains('audio/mp4') ||
+          value.contains('audio/aac') ||
+          value.contains('audio/m4a') ||
+          value.contains('mp4a')) &&
+      !_isUnsupportedAudioMime(value);
+}
+
+/// AVPlayer cannot decode WebM/Opus (itag 249/250/251). Select AAC in MP4,
+/// preferring itag 140, and never fall back to an unsupported codec.
+String pickIosAudioUrl(
+  List<Map<String, dynamic>> formats, {
+  AudioQuality quality = AudioQuality.auto,
+}) {
+  final usable = formats.where((f) {
+    final mime = (f['mime'] ?? '').toString();
+    final url = (f['url'] ?? '').toString();
+    return url.isNotEmpty && _isAacMime(mime);
+  }).toList();
+  if (usable.isEmpty) {
+    throw const ExtractionException(
+      'No iOS-compatible AAC/MP4 audio stream. WebM/Opus was skipped.',
+    );
+  }
+  usable.sort((a, b) {
+    final aPreferred = _asInt(a['itag']) == 140 ? 1 : 0;
+    final bPreferred = _asInt(b['itag']) == 140 ? 1 : 0;
+    if (aPreferred != bPreferred) return bPreferred - aPreferred;
+    final aBitrate = _asInt(a['bitrate']);
+    final bBitrate = _asInt(b['bitrate']);
+    return quality == AudioQuality.dataSaver
+        ? aBitrate.compareTo(bBitrate)
+        : bBitrate.compareTo(aBitrate);
+  });
+  return usable.first['url'] as String;
+}
+
+/// SoundCloud offers progressive MP3, HLS and Opus transcodings. Keep only
+/// MP3/HLS/AAC so AVPlayer always receives a decodable stream.
+Map<String, dynamic> pickSoundCloudUrl(
+  List<Map<String, dynamic>> transcodings,
+) {
+  final usable = transcodings.where((item) {
+    final mime = (item['mime'] ?? '').toString().toLowerCase();
+    final url = (item['url'] ?? '').toString();
+    if (url.isEmpty || _isUnsupportedAudioMime(mime)) return false;
+    return mime.contains('audio/mpeg') ||
+        mime.contains('audio/mp3') ||
+        mime.contains('audio/mp4') ||
+        mime.contains('mpegurl');
+  }).toList();
+  if (usable.isEmpty) {
+    throw const ExtractionException(
+      'No iOS-compatible SoundCloud stream. Opus was skipped.',
+    );
+  }
+  final mp3 = usable.where((item) {
+    final mime = (item['mime'] ?? '').toString().toLowerCase();
+    return item['protocol'] == 'progressive' &&
+        (mime.contains('audio/mpeg') || mime.contains('audio/mp3'));
+  }).toList();
+  if (mp3.isNotEmpty) return mp3.first;
+  final hls = usable.where(
+    (item) => (item['mime'] ?? '').toString().toLowerCase().contains('mpegurl'),
+  ).toList();
+  if (hls.isNotEmpty) return hls.first;
+  return usable.first;
+}
+
+//----------------------------------------------------------------------------
 // Isolate-safe JSON parsers
 //----------------------------------------------------------------------------
 
@@ -575,6 +716,7 @@ Map<String, dynamic> parseInvidiousVideo(String body) {
         'mime': (f['mimeType'] ?? f['type'] ?? '').toString(),
         'url': (f['url'] ?? '').toString(),
         'bitrate': _asInt(f['bitrate']),
+        'itag': _asInt(f['itag']),
       };
     }).toList();
   }
@@ -622,6 +764,7 @@ List<Map<String, dynamic>> parseSoundCloudTranscodings(String body) {
     final format = item['format'];
     out.add({
       'protocol': format is Map ? (format['protocol'] ?? '').toString() : '',
+      'mime': format is Map ? (format['mime_type'] ?? '').toString() : '',
       'url': (item['url'] ?? '').toString(),
     });
   }

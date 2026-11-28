@@ -100,17 +100,7 @@ class MiniPlayer extends StatelessWidget {
                             ],
                           ),
                         ),
-                        IconButton(
-                          icon: Icon(
-                            player.isPlaying ? Icons.pause : Icons.play_arrow,
-                            color: AppColors.text,
-                            size: 26,
-                          ),
-                          onPressed: () {
-                            HapticFeedback.lightImpact();
-                            unawaited(onToggle());
-                          },
-                        ),
+                        _MiniControl(player: player, onToggle: onToggle),
                         const SizedBox(width: 2),
                       ],
                     ),
@@ -126,6 +116,55 @@ class MiniPlayer extends StatelessWidget {
             );
           },
         );
+      },
+    );
+  }
+}
+
+class _MiniControl extends StatelessWidget {
+  final AudioPlayerService player;
+  final Future<void> Function() onToggle;
+
+  const _MiniControl({required this.player, required this.onToggle});
+
+  @override
+  Widget build(BuildContext context) {
+    final state = player.uiState;
+    if (state == PlaybackUiState.loading || state == PlaybackUiState.buffering) {
+      return const SizedBox(
+        width: 34,
+        height: 34,
+        child: Center(
+          child: SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              valueColor: AlwaysStoppedAnimation<Color>(AppColors.text),
+            ),
+          ),
+        ),
+      );
+    }
+    if (state == PlaybackUiState.error) {
+      return IconButton(
+        icon: const Icon(Icons.refresh, color: AppColors.danger, size: 24),
+        tooltip: 'Retry',
+        onPressed: () {
+          HapticFeedback.lightImpact();
+          unawaited(player.retry());
+        },
+      );
+    }
+    return IconButton(
+      icon: Icon(
+        player.isPlaying ? Icons.pause : Icons.play_arrow,
+        color: AppColors.text,
+        size: 26,
+      ),
+      onPressed: () {
+        HapticFeedback.lightImpact();
+        unawaited(onToggle());
       },
     );
   }

@@ -79,9 +79,15 @@ class QueueScreen extends StatelessWidget {
                                     child: Column(
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
-                                        const Text(
-                                          'NOW PLAYING',
-                                          style: AppFont.eyebrow,
+                                        Text(
+                                          player.uiState.label,
+                                          style: AppFont.eyebrow.copyWith(
+                                            color:
+                                                player.uiState ==
+                                                        PlaybackUiState.error
+                                                    ? AppColors.danger
+                                                    : AppColors.green,
+                                          ),
                                         ),
                                         const SizedBox(height: 4),
                                         Text(

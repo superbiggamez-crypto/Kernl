@@ -44,10 +44,13 @@ class KernlAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler 
       ...player.queue.map(toMediaItem),
     ]);
 
-    final playing = player.isPlaying;
+    final state = player.uiState;
+    final playing = player.isPlaying && state == PlaybackUiState.playing;
     playbackState.add(
       PlaybackState(
-        processingState: _map(player.processingState),
+        processingState: state == PlaybackUiState.error
+            ? AudioProcessingState.error
+            : _map(player.processingState),
         playing: playing,
         controls: <MediaControl>[
           MediaControl.skipToPrevious,

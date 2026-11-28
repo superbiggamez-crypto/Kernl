@@ -2,10 +2,12 @@
 
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
 import '../services/history_manager.dart';
 import '../services/temp_file_manager.dart';
@@ -156,6 +158,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 },
               ),
             ),
+            if (kDebugMode)
+              _plainRow(
+                icon: Icons.bug_report_outlined,
+                title: 'Play test stream',
+                subtitle: 'Debug: known-good HTTPS MP3 through the player.',
+                onTap: () {
+                  HapticFeedback.lightImpact();
+                  unawaited(
+                    context.read<AudioPlayerService>().playTestStream(),
+                  );
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Playing debug test stream…'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                },
+              ),
             _section('Storage'),
             _plainRow(
               icon: Icons.delete_sweep_outlined,

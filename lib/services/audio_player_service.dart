@@ -3,12 +3,28 @@ import 'dart:async';
 import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
 
 import '../models/playback_queue.dart';
 import '../models/track.dart';
 import 'extractor_service.dart';
 import 'history_manager.dart';
+
+/// UI state derived from just_audio's real [PlayerState] stream. No intent
+/// flag is ever used to claim that audio is playing.
+enum PlaybackUiState { idle, loading, buffering, playing, paused, error }
+
+extension PlaybackUiStateX on PlaybackUiState {
+  String get label => switch (this) {
+        PlaybackUiState.idle => 'READY',
+        PlaybackUiState.loading => 'LOADING',
+        PlaybackUiState.buffering => 'BUFFERING',
+        PlaybackUiState.playing => 'PLAYING',
+        PlaybackUiState.paused => 'PAUSED',
+        PlaybackUiState.error => 'ERROR',
+      };
+}
 
 /// Playback engine built on just_audio.
 ///
@@ -26,11 +42,11 @@ class AudioPlayerService extends ChangeNotifier {
   }) {
     _stateSubscription = _player.playerStateStream.listen(
       _onPlayerState,
-      onError: (_) {
-        if (_supposedToBePlaying && !_recovering && !_transitioning) {
-          unawaited(_recoverFromStreamError());
-        }
-      },
+      onError: _onPlayerError,
+    );
+    _eventSubscription = _player.playbackEventStream.listen(
+      (_) => _notifyState(),
+      onError: _onPlayerError,
     );
     _positionSubscription = _player.positionStream.listen(_onRawPosition);
     _sequenceSubscription = _player.sequenceStateStream.listen(_onSequenceState);
@@ -62,10 +78,15 @@ class AudioPlayerService extends ChangeNotifier {
   int _intentGeneration = 0;
   bool _supposedToBePlaying = false;
   bool _transitioning = false;
-  bool _recovering = false;
   bool _currentPlayRecorded = false;
   bool _resumeAfterInterruption = false;
-  int _recoveryAttempts = 0;
+
+  bool _preparing = false;
+  String? _playbackError;
+  Timer? _readyTimer;
+
+  static const String _testStreamUrl =
+      'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
 
   final StreamController<String> _errorController =
       StreamController<String>.broadcast();
@@ -74,6 +95,7 @@ class AudioPlayerService extends ChangeNotifier {
   DateTime _lastPositionPublish = DateTime.fromMillisecondsSinceEpoch(0);
 
   StreamSubscription<PlayerState>? _stateSubscription;
+  StreamSubscription<PlaybackEvent>? _eventSubscription;
   StreamSubscription<Duration>? _positionSubscription;
   StreamSubscription<SequenceState?>? _sequenceSubscription;
   StreamSubscription<AudioInterruptionEvent>? _interruptionSubscription;
@@ -86,6 +108,23 @@ class AudioPlayerService extends ChangeNotifier {
   Stream<String> get errorStream => _errorController.stream;
   Stream<Duration> get positionStream => _positionController.stream;
   Stream<PlayerState> get playerStateStream => _player.playerStateStream;
+
+  /// Status shown by every surface. It is computed from real just_audio state.
+  PlaybackUiState get uiState {
+    if (_playbackError != null) return PlaybackUiState.error;
+    if (_preparing) return PlaybackUiState.loading;
+    return switch (_player.processingState) {
+      ProcessingState.idle => PlaybackUiState.idle,
+      ProcessingState.loading => PlaybackUiState.loading,
+      ProcessingState.buffering => PlaybackUiState.buffering,
+      ProcessingState.ready => _player.playing
+          ? PlaybackUiState.playing
+          : PlaybackUiState.paused,
+      ProcessingState.completed => PlaybackUiState.idle,
+    };
+  }
+
+  String? get playbackError => _playbackError;
 
   bool get isPlaying => _player.playing;
   Track? get currentTrack => _currentTrack;
@@ -182,15 +221,17 @@ class AudioPlayerService extends ChangeNotifier {
     bool replaceQueue = true,
     Duration? initialPosition,
     bool shouldPlay = true,
+    bool forceRefresh = false,
+    String? directUrl,
   }) async {
     final generation = ++_playGeneration;
     final intent = ++_intentGeneration;
 
     _transitioning = true;
-    _recovering = false;
     _currentPlayRecorded = false;
-    _recoveryAttempts = 0;
     _supposedToBePlaying = shouldPlay;
+    _playbackError = null;
+    _setPreparing(true);
 
     if (replaceQueue) {
       _queue.playNow(track, _queue.items);
@@ -204,12 +245,18 @@ class AudioPlayerService extends ChangeNotifier {
 
     String url;
     try {
-      url = await _resolveForPlay(track, generation, intent);
-    } catch (_) {
+      url = directUrl ??
+          await _resolveForPlay(
+            track,
+            generation,
+            intent,
+            forceRefresh: forceRefresh,
+          );
+    } catch (e, st) {
+      _logError('RESOLVE', e, st);
       if (_stillValid(generation, intent)) {
         _transitioning = false;
-        _emitError('"${track.displayTitle}" is unavailable. Skipping.');
-        await playNext();
+        _fail('"${track.displayTitle}" could not be loaded. Tap retry.', e, st);
       } else {
         _releaseStaleTransition(generation, intent);
       }
@@ -220,7 +267,9 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
 
-    final upcoming = await _resolveUpcoming(generation, intent, limit: 2);
+    final upcoming = directUrl != null
+        ? const <_ResolvedTrack>[]
+        : await _resolveUpcoming(generation, intent, limit: 2);
     if (!_stillValid(generation, intent)) {
       _releaseStaleTransition(generation, intent);
       return;
@@ -240,11 +289,16 @@ class AudioPlayerService extends ChangeNotifier {
   Future<String> _resolveForPlay(
     Track track,
     int generation,
-    int intent,
-  ) async {
+    int intent, {
+    bool forceRefresh = false,
+  }) async {
     try {
-      return await extractor.resolveStreamUrl(track);
-    } catch (_) {
+      return await extractor.resolveStreamUrl(
+        track,
+        forceRefresh: forceRefresh,
+      );
+    } catch (e, st) {
+      _logError('RESOLVE_FIRST', e, st);
       if (!_stillValid(generation, intent)) rethrow;
       extractor.invalidateStreamUrl(track);
       return extractor.resolveStreamUrl(track, forceRefresh: true);
@@ -261,7 +315,8 @@ class AudioPlayerService extends ChangeNotifier {
       candidates.map((track) async {
         try {
           return _ResolvedTrack(track, await extractor.resolveStreamUrl(track));
-        } catch (_) {
+        } catch (e, st) {
+          _logError('RESOLVE_UPCOMING ${track.id}', e, st);
           return null;
         }
       }),
@@ -291,32 +346,43 @@ class AudioPlayerService extends ChangeNotifier {
     _playlist = playlist;
     _playlistIndex = 0;
 
-    await _player.stop();
-    if (!_stillValid(generation, intent)) {
-      _releaseStaleTransition(generation, intent);
-      return;
-    }
-    await _player.setAudioSource(playlist, initialIndex: 0, preload: false);
-    if (!_stillValid(generation, intent)) {
-      _releaseStaleTransition(generation, intent);
-      return;
-    }
+    unawaited(_debugInspectUrl(track, currentUrl));
 
-    if (initialPosition != null && initialPosition > Duration.zero) {
-      await _player.seek(initialPosition);
+    try {
+      await _player.stop();
       if (!_stillValid(generation, intent)) {
         _releaseStaleTransition(generation, intent);
         return;
       }
-    }
+      await _player.setAudioSource(playlist, initialIndex: 0, preload: false);
+      if (!_stillValid(generation, intent)) {
+        _releaseStaleTransition(generation, intent);
+        return;
+      }
+      _startReadyWatchdog(generation, intent);
 
-    if (shouldPlay) {
+      if (initialPosition != null && initialPosition > Duration.zero) {
+        await _player.seek(initialPosition);
+        if (!_stillValid(generation, intent)) {
+          _releaseStaleTransition(generation, intent);
+          return;
+        }
+      }
+
       await session.setActive(true);
+      await _player.setVolume(1);
+      await _player.setSpeed(1);
       if (!_stillValid(generation, intent)) {
         _releaseStaleTransition(generation, intent);
         return;
       }
-      await _player.play();
+      if (shouldPlay) await _player.play();
+    } catch (e, st) {
+      _logError('INSTALL', e, st);
+      if (_stillValid(generation, intent)) {
+        _fail('Could not start "${track.displayTitle}". Tap retry.', e, st);
+      }
+      return;
     }
 
     if (!_stillValid(generation, intent)) {
@@ -325,8 +391,9 @@ class AudioPlayerService extends ChangeNotifier {
     }
     _transitioning = false;
     _supposedToBePlaying = shouldPlay;
+    _setPreparing(false);
     notifyListeners();
-    unawaited(_prefetchMore());
+    if (shouldPlay) unawaited(_prefetchMore());
   }
 
   Future<void> _rebuildPlaylistPreservingPosition() async {
@@ -335,7 +402,7 @@ class AudioPlayerService extends ChangeNotifier {
     final generation = _playGeneration;
     final intent = _intentGeneration;
     final resumeAt = position;
-    final wasPlaying = _player.playing || _supposedToBePlaying;
+    final wasPlaying = _player.playing;
 
     try {
       final url = await extractor.resolveStreamUrl(track);
@@ -351,7 +418,8 @@ class AudioPlayerService extends ChangeNotifier {
         initialPosition: resumeAt,
         shouldPlay: wasPlaying,
       );
-    } catch (_) {
+    } catch (e, st) {
+      _logError('REBUILD_QUEUE', e, st);
       if (_stillValid(generation, intent)) {
         _emitError('Could not refresh the queue. Playback continues.');
       }
@@ -391,7 +459,8 @@ class AudioPlayerService extends ChangeNotifier {
           _queue.addAllUnique(songs, excluding: _currentTrack);
           next = _queue.takeNext();
         }
-      } catch (_) {
+      } catch (e, st) {
+        _logError('AUTOPLAY', e, st);
         // Autoplay is optional; keep the finished song visible.
       }
     }
@@ -446,12 +515,35 @@ class AudioPlayerService extends ChangeNotifier {
       if (intent != _intentGeneration || !_supposedToBePlaying) return;
       await _player.play();
       if (intent == _intentGeneration) notifyListeners();
-    } catch (e) {
+    } catch (e, st) {
+      _logError('RESUME', e, st);
       if (intent == _intentGeneration) {
         _supposedToBePlaying = false;
-        _emitError('Could not resume playback: $e');
+        _fail('Could not resume playback. Tap retry.', e, st);
       }
     }
+  }
+
+  /// Re-resolves the current track and retries through the same player path.
+  Future<void> retry() async {
+    final track = _currentTrack;
+    if (track == null) return;
+    _playbackError = null;
+    await _startPlaylist(track, replaceQueue: false, forceRefresh: true);
+  }
+
+  /// Debug-only: a known-good HTTPS MP3 pushed through the exact same player
+  /// path as real songs. If this plays but songs don't, the extractor is at
+  /// fault; if this fails, the audio session/player setup is at fault.
+  Future<void> playTestStream() async {
+    const track = Track(
+      id: 'debug-test-stream',
+      source: 'test',
+      title: 'Debug test stream',
+      artist: 'Kernl',
+      duration: Duration.zero,
+    );
+    await _startPlaylist(track, replaceQueue: false, directUrl: _testStreamUrl);
   }
 
   /// Explicit resume used when the video player closes. Unlike toggle, this
@@ -463,7 +555,6 @@ class AudioPlayerService extends ChangeNotifier {
   Future<void> pause() async {
     _intentGeneration++;
     _supposedToBePlaying = false;
-    _recovering = false;
     _resumeAfterInterruption = false;
     await _player.pause();
     notifyListeners();
@@ -507,14 +598,37 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   void _onPlayerState(PlayerState state) {
+    if (state.processingState == ProcessingState.ready) {
+      _readyTimer?.cancel();
+      _readyTimer = null;
+      if (_preparing) _setPreparing(false);
+    }
     notifyListeners();
     if (state.processingState == ProcessingState.completed) {
       unawaited(_handleNaturalEnd());
     }
   }
 
+  void _onPlayerError(Object error, StackTrace stackTrace) {
+    String detail = '';
+    if (error is PlayerException) {
+      detail = ' (code ${error.code}: ${error.message ?? 'unknown'})';
+    }
+    _logError('PLAYER_ERROR$detail', error, stackTrace);
+    if (_transitioning || _playbackError != null) return;
+    final track = _currentTrack;
+    _fail(
+      '${track == null ? 'Playback' : '"${track.displayTitle}"'} '
+      'failed$detail. Tap retry.',
+      error,
+      stackTrace,
+    );
+  }
+
+  void _notifyState() => notifyListeners();
+
   Future<void> _handleNaturalEnd() async {
-    if (_transitioning || _recovering) return;
+    if (_transitioning) return;
     await _recordCurrentPlay(completedPlay: true);
     if (_repeatMode == RepeatMode.one && _currentTrack != null) {
       await seekTo(Duration.zero);
@@ -552,7 +666,6 @@ class AudioPlayerService extends ChangeNotifier {
     _playlistIndex = index;
     _currentTrack = _playlistTracks[index];
     _currentPlayRecorded = false;
-    _recoveryAttempts = 0;
     notifyListeners();
     unawaited(_prefetchMore());
   }
@@ -579,7 +692,8 @@ class AudioPlayerService extends ChangeNotifier {
       candidates.map((track) async {
         try {
           return _ResolvedTrack(track, await extractor.resolveStreamUrl(track));
-        } catch (_) {
+        } catch (e, st) {
+          _logError('EXTEND_QUEUE ${track.id}', e, st);
           return null;
         }
       }),
@@ -588,49 +702,6 @@ class AudioPlayerService extends ChangeNotifier {
     for (final item in resolved.whereType<_ResolvedTrack>()) {
       playlist.add(_source(item.track, item.url));
       _playlistTracks.add(item.track);
-    }
-  }
-
-  Future<void> _recoverFromStreamError() async {
-    if (_recovering) return;
-    final track = _currentTrack;
-    if (!_supposedToBePlaying || track == null || _transitioning) return;
-    final generation = _playGeneration;
-    final intent = _intentGeneration;
-    if (!_stillValid(generation, intent)) return;
-
-    _recovering = true;
-    try {
-      if (_recoveryAttempts >= 1) {
-        _emitError('"${track.displayTitle}" stopped. Moving to the next song.');
-        await playNext();
-        return;
-      }
-      _recoveryAttempts++;
-      final resumeAt = position;
-      extractor.invalidateStreamUrl(track);
-      final url = await extractor
-          .resolveStreamUrl(track, forceRefresh: true)
-          .timeout(const Duration(seconds: 15));
-      if (!_stillValid(generation, intent)) return;
-      final upcoming = await _resolveUpcoming(generation, intent, limit: 2);
-      if (!_stillValid(generation, intent)) return;
-      await _installPlaylist(
-        track: track,
-        currentUrl: url,
-        upcoming: upcoming,
-        generation: generation,
-        intent: intent,
-        initialPosition: resumeAt,
-        shouldPlay: true,
-      );
-    } catch (_) {
-      if (_stillValid(generation, intent)) {
-        _emitError('"${track.displayTitle}" could not be resumed. Moving on.');
-        await playNext();
-      }
-    } finally {
-      _recovering = false;
     }
   }
 
@@ -650,9 +721,11 @@ class AudioPlayerService extends ChangeNotifier {
   // Helpers
   //--------------------------------------------------------------------------
 
+  // Plain AudioSource.uri: custom headers force just_audio's local proxy on
+  // iOS. Invidious local URLs and SoundCloud CDN URLs are public HTTPS, so no
+  // headers are needed and AVPlayer reads the stream directly.
   AudioSource _source(Track track, String url) => AudioSource.uri(
         Uri.parse(url),
-        headers: extractor.streamHeaders(track.source),
         tag: MediaItem(
           id: '${track.source}|${track.id}',
           title: track.displayTitle,
@@ -717,6 +790,74 @@ class AudioPlayerService extends ChangeNotifier {
     }
   }
 
+  void _setPreparing(bool value) {
+    if (_preparing == value) return;
+    _preparing = value;
+    notifyListeners();
+  }
+
+  void _startReadyWatchdog(int generation, int intent) {
+    _readyTimer?.cancel();
+    _readyTimer = Timer(const Duration(seconds: 10), () {
+      if (!_stillValid(generation, intent)) return;
+      if (_player.processingState == ProcessingState.ready) return;
+      _fail(
+        'Audio did not become ready within 10 seconds. Tap retry.',
+        TimeoutException('ready timeout', const Duration(seconds: 10)),
+        StackTrace.current,
+      );
+    });
+  }
+
+  void _logError(String where, Object error, StackTrace? stackTrace) {
+    if (!kDebugMode) return;
+    debugPrint('KERNL_$where: $error\n$stackTrace');
+  }
+
+  void _fail(String message, Object error, StackTrace? stackTrace) {
+    _logError('FAIL $message', error, stackTrace);
+    _readyTimer?.cancel();
+    _readyTimer = null;
+    _preparing = false;
+    _transitioning = false;
+    _supposedToBePlaying = false;
+    final changed = _playbackError != message;
+    _playbackError = message;
+    if (changed) _emitError(message);
+    notifyListeners();
+  }
+
+  String _safeUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return url;
+    return uri.replace(queryParameters: const <String, String>{}).toString();
+  }
+
+  Future<void> _debugInspectUrl(Track track, String url) async {
+    if (!kDebugMode) return;
+    debugPrint('KERNL_STREAM final (${track.source}): ${_safeUrl(url)}');
+    final uri = Uri.parse(url);
+    if (uri.scheme != 'https') {
+      debugPrint('KERNL_STREAM blocked by ATS (non-HTTPS): ${_safeUrl(url)}');
+      return;
+    }
+    try {
+      final response = await http
+          .get(
+            uri,
+            headers: const <String, String>{'Range': 'bytes=0-1023'},
+          )
+          .timeout(const Duration(seconds: 6));
+      debugPrint(
+        'KERNL_STREAM range ${response.statusCode} '
+        '${response.headers['content-type'] ?? 'no-content-type'} '
+        '${response.bodyBytes.length}B ${_safeUrl(url)}',
+      );
+    } catch (e, st) {
+      debugPrint('KERNL_STREAM range probe failed: $e\n$st');
+    }
+  }
+
   void _emitError(String message) {
     if (!_errorController.isClosed) _errorController.add(message);
   }
@@ -726,7 +867,9 @@ class AudioPlayerService extends ChangeNotifier {
     _playGeneration++;
     _intentGeneration++;
     _supposedToBePlaying = false;
+    _readyTimer?.cancel();
     await _stateSubscription?.cancel();
+    await _eventSubscription?.cancel();
     await _positionSubscription?.cancel();
     await _sequenceSubscription?.cancel();
     await _interruptionSubscription?.cancel();

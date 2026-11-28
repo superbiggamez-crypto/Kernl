@@ -92,7 +92,8 @@ class PlayerScreen extends StatelessWidget {
                             child: _artwork(context, player, track),
                           ),
                           _metadata(track),
-                          const SizedBox(height: 10),
+                          const SizedBox(height: 6),
+                          _status(context, player),
                           SeekBar(
                             player: player,
                             onSeek: (position) => player.seekTo(position),
@@ -127,7 +128,7 @@ class PlayerScreen extends StatelessWidget {
             child: Column(
               children: [
                 Text(
-                  'PLAYING FROM QUEUE',
+                  'FROM QUEUE',
                   style: AppFont.eyebrow.copyWith(fontSize: 9),
                 ),
                 const SizedBox(height: 2),
@@ -229,6 +230,70 @@ class PlayerScreen extends StatelessWidget {
     );
   }
 
+  Widget _status(BuildContext context, AudioPlayerService player) {
+    final state = player.uiState;
+    if (state == PlaybackUiState.loading || state == PlaybackUiState.buffering) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                valueColor: AlwaysStoppedAnimation<Color>(AppColors.green),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              state == PlaybackUiState.loading ? 'Loading audio…' : 'Buffering…',
+              style: AppFont.caption,
+            ),
+          ],
+        ),
+      );
+    }
+    if (state == PlaybackUiState.error) {
+      return Container(
+        margin: const EdgeInsets.symmetric(vertical: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: AppColors.danger.withOpacity(0.16),
+          borderRadius: BorderRadius.circular(AppRadius.small),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.error_outline, size: 16, color: AppColors.danger),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                player.playbackError ?? 'Playback failed.',
+                maxLines: 2,
+                style: AppFont.caption.copyWith(color: AppColors.danger),
+              ),
+            ),
+            TextButton(
+              onPressed: () => unawaited(player.retry()),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Text(
+        state.label,
+        style: AppFont.eyebrow.copyWith(
+          color: state == PlaybackUiState.playing
+              ? AppColors.green
+              : AppColors.secondaryText,
+        ),
+      ),
+    );
+  }
+
   Widget _controls(AudioPlayerService player) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 12),
@@ -252,25 +317,7 @@ class PlayerScreen extends StatelessWidget {
               unawaited(player.playPrevious());
             },
           ),
-          Container(
-            width: 64,
-            height: 64,
-            decoration: const BoxDecoration(
-              color: Colors.white,
-              shape: BoxShape.circle,
-            ),
-            child: IconButton(
-              icon: Icon(
-                player.isPlaying ? Icons.pause : Icons.play_arrow,
-                color: Colors.black,
-                size: 30,
-              ),
-              onPressed: () {
-                HapticFeedback.mediumImpact();
-                unawaited(player.togglePlayPause());
-              },
-            ),
-          ),
+          _primaryControl(player),
           _controlIcon(
             icon: Icons.skip_next,
             active: false,
@@ -282,6 +329,59 @@ class PlayerScreen extends StatelessWidget {
           ),
           _RepeatControl(player: player),
         ],
+      ),
+    );
+  }
+
+  Widget _primaryControl(AudioPlayerService player) {
+    final state = player.uiState;
+    if (state == PlaybackUiState.loading || state == PlaybackUiState.buffering) {
+      return const SizedBox(
+        width: 64,
+        height: 64,
+        child: Center(
+          child: CircularProgressIndicator(
+            strokeWidth: 3,
+            valueColor: AlwaysStoppedAnimation<Color>(AppColors.green),
+          ),
+        ),
+      );
+    }
+    if (state == PlaybackUiState.error) {
+      return Container(
+        width: 64,
+        height: 64,
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          shape: BoxShape.circle,
+        ),
+        child: IconButton(
+          icon: const Icon(Icons.refresh, color: Colors.black, size: 30),
+          tooltip: 'Retry',
+          onPressed: () {
+            HapticFeedback.mediumImpact();
+            unawaited(player.retry());
+          },
+        ),
+      );
+    }
+    return Container(
+      width: 64,
+      height: 64,
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        shape: BoxShape.circle,
+      ),
+      child: IconButton(
+        icon: Icon(
+          player.isPlaying ? Icons.pause : Icons.play_arrow,
+          color: Colors.black,
+          size: 30,
+        ),
+        onPressed: () {
+          HapticFeedback.mediumImpact();
+          unawaited(player.togglePlayPause());
+        },
       ),
     );
   }
