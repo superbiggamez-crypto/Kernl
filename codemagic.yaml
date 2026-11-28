@@ -1,69 +1,63 @@
 workflows:
   kernl-ios:
-    name: Kernl 2.0 — iOS IPA Build
-    instance_type: mac_mini_m2
+    name: Kernl - Unsigned Archive & IPA
     max_build_duration: 60
+    instance_type: mac_mini_m2
+
     environment:
-      flutter: stable
       xcode: latest
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: main
-          include: true
+      flutter: stable
+
     scripts:
-      - name: Install Flutter dependencies
-        script: flutter pub get
-      - name: Build unsigned iOS archive
+      - name: Get Flutter dependencies
         script: |
-          #!/usr/bin/env bash
+          flutter pub get
+
+      - name: Build unsigned XCArchive
+        script: |
           set -euo pipefail
 
-          flutter build ios --release \
-            --no-codesign \
-            --build-name=1.0.0 \
-            --build-number=1
+          ARCHIVE="$CM_BUILD_DIR/build/ios/archive/Kernl.xcarchive"
 
-          echo "Building unsigned iOS archive..."
-
-          cd ios
+          mkdir -p "$(dirname "$ARCHIVE")"
 
           xcodebuild \
-            -workspace Runner.xcworkspace \
+            -workspace ios/Runner.xcworkspace \
             -scheme Runner \
             -configuration Release \
-            -sdk iphoneos \
-            -archivePath "$PWD/../build/ios/archive/Kernl.xcarchive" \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
             archive
 
-          cd ..
+          test -d "$ARCHIVE/Products/Applications/Runner.app"
 
-          APP_PATH="build/ios/archive/Kernl.xcarchive/Products/Applications/Runner.app"
+          echo "XCARCHIVE successfully created."
 
-          if [ ! -d "$APP_PATH" ]; then
-            echo "ERROR: Runner.app not found"
-            find build/ios -name "Runner.app" -type d
-            exit 1
-          fi
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
 
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/Runner.app
+          ARCHIVE="$CM_BUILD_DIR/build/ios/archive/Kernl.xcarchive"
+          APP="$ARCHIVE/Products/Applications/Runner.app"
+          OUTPUT="$CM_BUILD_DIR/build/ios/ipa/Kernl.ipa"
 
-          mkdir -p build/ios/ipa
+          mkdir -p "$(dirname "$OUTPUT")"
 
-          cd Payload
-          zip -r -q ../build/ios/ipa/Kernl.ipa Payload/
-          cd ..
+          TEMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TEMP_DIR"' EXIT
 
-          rm -rf Payload
+          mkdir -p "$TEMP_DIR/Payload"
+          cp -R "$APP" "$TEMP_DIR/Payload/Runner.app"
 
-          echo "Unsigned IPA created: build/ios/ipa/Kernl.ipa"
+          cd "$TEMP_DIR"
+          /usr/bin/zip -qr "$OUTPUT" Payload
+
+          echo "Unsigned IPA successfully created."
+          ls -lh "$OUTPUT"
+
     artifacts:
+      - build/ios/archive/Kernl.xcarchive/**
       - build/ios/ipa/Kernl.ipa
-    publishing:
-      email:
-        recipients:
-          - innovationthedeveloper@gmail.com
