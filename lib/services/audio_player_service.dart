@@ -47,6 +47,9 @@ class AudioPlayerService extends ChangeNotifier {
   Timer? _autoSkipTimer;
   bool _userIntervened = false;
 
+  /// Invalidates in-flight play requests when the user taps another song.
+  int _playGeneration = 0;
+
   //--------------------------------------------------------------------------
   // Read-only state
   //--------------------------------------------------------------------------
@@ -152,22 +155,34 @@ class AudioPlayerService extends ChangeNotifier {
   /// with HTTP range requests. No player UI, no ads, no full-file download
   /// wait, and the URL is never persisted.
   Future<void> playTrack(Track track) async {
+    final generation = ++_playGeneration;
+
     _stopAutoSkipTimer();
     _userIntervened = false;
+
+    // Cancel BEFORE stop(): stop() can emit a completed state which would
+    // otherwise trigger the old track's auto-skip countdown on the new track.
+    _completionSubscription?.cancel();
+    _completionSubscription = null;
+
     _currentTrack = track;
     notifyListeners();
 
     // Stop any currently playing item and clean up any legacy temp file.
     await _player.stop();
+    if (generation != _playGeneration) return;
     await tempFiles.deleteCurrentTempFile();
+    if (generation != _playGeneration) return;
 
     String streamUrl;
     try {
       streamUrl = await extractor.resolveStreamUrl(track);
     } catch (e) {
+      if (generation != _playGeneration) return;
       debugPrint('[AudioPlayerService] resolveStreamUrl failed: $e');
       rethrow;
     }
+    if (generation != _playGeneration) return;
 
     try {
       await _player.setAudioSource(
@@ -185,17 +200,18 @@ class AudioPlayerService extends ChangeNotifier {
         ),
         preload: false,
       );
+      if (generation != _playGeneration) return;
       await _player.play();
     } catch (e, st) {
+      if (generation != _playGeneration) return;
       debugPrint('[AudioPlayerService] setAudioSource/play failed: $e\n$st');
       rethrow;
     }
+    if (generation != _playGeneration) return;
 
     unawaited(discord.push());
 
     // Stream URL used ONCE — do not persist it.
-    // Start listening to completion for this item (cancel previous listener first).
-    _completionSubscription?.cancel();
     _attachCompletionListener();
     notifyListeners();
   }
@@ -206,6 +222,7 @@ class AudioPlayerService extends ChangeNotifier {
     _userIntervened = false;
 
     if (_queue.isEmpty) {
+      _playGeneration++;
       // Nothing left to play. Record natural completion unless the caller
       // already recorded this play (skip/natural-end paths).
       if (recordCurrent) {
@@ -338,6 +355,7 @@ class AudioPlayerService extends ChangeNotifier {
 
   @override
   Future<void> dispose() async {
+    _playGeneration++;
     _stopAutoSkipTimer();
     _completionSubscription?.cancel();
     await _player.dispose();
