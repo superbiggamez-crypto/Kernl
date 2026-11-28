@@ -7,12 +7,10 @@ workflows:
       xcode: latest
       flutter: stable
     scripts:
-      - name: Get Flutter dependencies
-        script: |
-          flutter pub get
+      - name: Install Flutter dependencies
+        script: flutter pub get
       - name: Build iOS app bundle
-        script: |
-          flutter build ios --release --no-codesign
+        script: flutter build ios --release --no-codesign
       - name: Install CocoaPods
         script: |
           cd ios
