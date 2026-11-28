@@ -25,13 +25,13 @@ class TempFileManager {
   File _fileFor(String trackId, String extension) {
     final dir = _tempDir;
     final folder = dir?.path ?? '';
-    return File(path.join(folder, '$trackId.$extension'));
+    return File(path.join(folder, 'kernl_$trackId.$extension'));
   }
 
   /// Resolve the extension of an existing temp file for [trackId], if any.
   Future<String?> _existingExtension(String trackId) async {
     await _dir; // ensure temp dir is initialized
-    final candidates = ['m4a', 'opus', 'mp4', 'mp3'];
+    const candidates = ['m4a', 'opus', 'mp4', 'mp3', 'webm'];
     for (final ext in candidates) {
       final file = _fileFor(trackId, ext);
       if (await file.exists()) return ext;
@@ -56,6 +56,9 @@ class TempFileManager {
       {required Uint8List data, required String trackId, required String extension}) async {
     // Enforce only one temp file at a time: remove previous.
     await deleteCurrentTempFile();
+
+    // Ensure _tempDir is initialized before _fileFor is used.
+    await _dir;
 
     _currentTrackId = trackId;
     final file = _fileFor(trackId, extension);
@@ -83,16 +86,21 @@ class TempFileManager {
     if (_currentTrackId == trackId) _currentTrackId = null;
   }
 
-  /// Clear ALL temp files in the cache directory (e.g., on app close / settings).
+  /// Clear only Kernl's own cached audio files. Never touch other app files.
   Future<void> clearAllTempFiles() async {
     final dir = await _dir;
-    final entities = dir.listSync(recursive: false);
-    for (final entity in entities) {
-      if (entity is File) {
-        try {
-          await entity.delete();
-        } catch (_) {}
-      }
+    const extensions = ['m4a', 'opus', 'mp4', 'mp3', 'webm'];
+
+    for (final entity in dir.listSync(recursive: false)) {
+      if (entity is! File) continue;
+      final name = path.basename(entity.path);
+      final isKernlAudio = name.startsWith('kernl_') &&
+          extensions.any((ext) => name.endsWith('.$ext'));
+      if (!isKernlAudio) continue;
+
+      try {
+        await entity.delete();
+      } catch (_) {}
     }
     _currentTrackId = null;
   }

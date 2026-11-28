@@ -88,7 +88,7 @@ class _QueueScreenState extends State<QueueScreen> {
                     ),
                   ],
                 ),
-                onTap: () => _player.playTrack(track),
+                onTap: () => _play(track),
               );
             },
           );
@@ -107,11 +107,33 @@ class _QueueScreenState extends State<QueueScreen> {
                     ? Icons.pause
                     : Icons.play_arrow,
                     color: Colors.blueAccent),
-                onPressed: _player.togglePlayPause,
+                onPressed: _togglePlayPause,
               ),
             )
           : null,
     );
+  }
+
+  Future<void> _play(Track track) async {
+    try {
+      await _player.playTrack(track);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Playback failed: $e'), backgroundColor: Colors.red),
+      );
+    }
+  }
+
+  Future<void> _togglePlayPause() async {
+    try {
+      await _player.togglePlayPause();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Playback failed: $e'), backgroundColor: Colors.red),
+      );
+    }
   }
 
   Future<void> _remove(Track track) async {

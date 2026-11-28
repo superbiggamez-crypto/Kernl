@@ -59,6 +59,17 @@ class _PlayerScreenState extends State<PlayerScreen> {
     });
   }
 
+  Future<void> _run(Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Playback failed: $e'), backgroundColor: Colors.red),
+      );
+    }
+  }
+
   @override
   void dispose() {
     _positionSub?.cancel();
@@ -121,7 +132,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       _ProgressBar(
                         position: _position,
                         duration: _duration,
-                        onSeek: player.seekTo,
+                        onSeek: (p) => _run(() => player.seekTo(p)),
                       ),
                       const SizedBox(height: 20),
 
@@ -147,7 +158,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                         children: [
                           IconButton(
                             icon: const Icon(Icons.skip_previous, size: 34, color: Colors.white),
-                            onPressed: player.playPrevious,
+                            onPressed: () => _run(player.playPrevious),
                             tooltip: 'Previous',
                           ),
                           const SizedBox(width: 16),
@@ -157,13 +168,13 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               size: 44,
                               color: Colors.white,
                             ),
-                            onPressed: player.togglePlayPause,
+                            onPressed: () => _run(player.togglePlayPause),
                             tooltip: player.isPlaying ? 'Pause' : 'Play',
                           ),
                           const SizedBox(width: 16),
                           IconButton(
                             icon: const Icon(Icons.skip_next, size: 34, color: Colors.white),
-                            onPressed: player.skipCurrent,
+                            onPressed: () => _run(player.skipCurrent),
                             tooltip: 'Skip (immediate)',
                           ),
                         ],

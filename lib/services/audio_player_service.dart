@@ -98,15 +98,16 @@ class AudioPlayerService extends ChangeNotifier {
 
   /// Play a specific track immediately.
   ///
-  /// Resolves the REAL stream URL, downloads once to a temp file, then plays
-  /// from the file. The stream URL is discarded after use (never stored).
+  /// Resolves the REAL audio-only stream URL and lets just_audio stream it
+  /// with HTTP range requests. No player UI, no ads, no full-file download
+  /// wait, and the URL is never persisted.
   Future<void> playTrack(Track track) async {
     _stopAutoSkipTimer();
     _userIntervened = false;
     _currentTrack = track;
     notifyListeners();
 
-    // Stop any currently playing item and clear the temp file of the previous track.
+    // Stop any currently playing item and clean up any legacy temp file.
     await _player.stop();
     await tempFiles.deleteCurrentTempFile();
 
@@ -118,27 +119,15 @@ class AudioPlayerService extends ChangeNotifier {
       rethrow;
     }
 
-    // Download once → save to temp file → play from file → discard streamUrl.
-    Uint8List bytes;
     try {
-      bytes = await extractor.downloadStreamBytes(streamUrl);
-    } catch (e) {
-      debugPrint('[AudioPlayerService] downloadStreamBytes failed: $e');
-      rethrow;
-    }
-
-    final ext = _extensionFor(streamUrl);
-    final file = await tempFiles.saveAudio(
-      data: bytes,
-      trackId: track.id,
-      extension: ext,
-    );
-
-    try {
-      await _player.setFilePath(file.path);
+      await _player.setUrl(
+        streamUrl,
+        headers: extractor.streamHeaders(track.source),
+        preload: false,
+      );
       await _player.play();
     } catch (e, st) {
-      debugPrint('[AudioPlayerService] setFilePath/play failed: $e\n$st');
+      debugPrint('[AudioPlayerService] setUrl/play failed: $e\n$st');
       rethrow;
     }
 
@@ -150,13 +139,16 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   /// Play the next song in the queue.
-  Future<void> playNext() async {
+  Future<void> playNext({bool recordCurrent = true}) async {
     _stopAutoSkipTimer();
     _userIntervened = false;
 
     if (_queue.isEmpty) {
-      // Nothing left to play. Record natural completion of the current track.
-      await _recordCurrentPlay(completedPlay: true);
+      // Nothing left to play. Record natural completion unless the caller
+      // already recorded this play (skip/natural-end paths).
+      if (recordCurrent) {
+        await _recordCurrentPlay(completedPlay: true);
+      }
       _currentTrack = null;
       await _player.stop();
       notifyListeners();
@@ -201,7 +193,7 @@ class AudioPlayerService extends ChangeNotifier {
     // Delete current temp file immediately.
     await tempFiles.deleteCurrentTempFile();
 
-    await playNext();
+    await playNext(recordCurrent: false);
   }
 
   Future<void> seekTo(Duration position) async {
@@ -246,7 +238,7 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> _deleteCurrentTempAndPlayNext() async {
     await tempFiles.deleteCurrentTempFile();
-    await playNext();
+    await playNext(recordCurrent: false);
   }
 
   //--------------------------------------------------------------------------
@@ -272,15 +264,6 @@ class AudioPlayerService extends ChangeNotifier {
   //--------------------------------------------------------------------------
   // Helpers / cleanup
   //--------------------------------------------------------------------------
-
-  String _extensionFor(String url) {
-    final lower = url.toLowerCase();
-    if (lower.contains('.m4a') || lower.contains('aac')) return 'm4a';
-    if (lower.contains('.opus') || lower.contains('ogg')) return 'opus';
-    if (lower.contains('.mp4')) return 'mp4';
-    if (lower.contains('.mp3')) return 'mp3';
-    return 'm4a';
-  }
 
   /// Delete the current track's temp file without playing next.
   Future<void> deleteCurrentTempFile() => tempFiles.deleteCurrentTempFile();

@@ -1,0 +1,67 @@
+// ignore_for_file: avoid_print
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:kernl/models/track.dart';
+import 'package:kernl/services/extractor_service.dart';
+
+Future<bool> _rangeProbe(String url, Map<String, String> headers) async {
+  final response = await http
+      .get(
+        Uri.parse(url),
+        headers: <String, String>{...headers, 'Range': 'bytes=0-1023'},
+      )
+      .timeout(const Duration(seconds: 20));
+  return (response.statusCode == 200 || response.statusCode == 206) &&
+      response.bodyBytes.isNotEmpty;
+}
+
+void main() {
+  test('live extractor endpoints', () async {
+    final extractor = ExtractorService();
+
+    final yt = await extractor.search(
+      'never gonna give you up',
+      source: 'youtube',
+    );
+    print('YT_RESULTS=${yt.length}');
+    expect(yt.isNotEmpty, isTrue);
+
+    final ytUrl = await extractor.getStreamUrl(yt.first);
+    print('YT_URL_HOST=${Uri.parse(ytUrl).host}');
+    expect(
+      await _rangeProbe(ytUrl, extractor.streamHeaders('youtube')),
+      isTrue,
+      reason: 'YouTube audio URL must serve bytes',
+    );
+
+    final sc = await extractor.search(
+      'never gonna give you up',
+      source: 'soundcloud',
+    );
+    print('SC_RESULTS=${sc.length}');
+    expect(sc.isNotEmpty, isTrue);
+
+    Track? playable;
+    for (final track in sc.take(5)) {
+      try {
+        final url = await extractor.getStreamUrl(track);
+        if (await _rangeProbe(url, extractor.streamHeaders('soundcloud'))) {
+          print('SC_PLAYABLE=${track.id}');
+          playable = track;
+          break;
+        }
+      } catch (e) {
+        print('SC_SKIP=${track.id}: $e');
+      }
+    }
+    expect(playable, isNotNull);
+
+    final mixed = await extractor.search(
+      'never gonna give you up',
+      source: 'all',
+    );
+    print('MIXED_RESULTS=${mixed.length}');
+    expect(mixed.isNotEmpty, isTrue);
+  }, timeout: const Timeout(Duration(minutes: 4)));
+}

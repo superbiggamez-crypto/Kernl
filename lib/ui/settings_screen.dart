@@ -102,9 +102,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           _sectionTitle('SoundCloud'),
           ListTile(
-            title: const Text('SoundCloud Client ID',
+            title: const Text('SoundCloud Client ID (optional override)',
                 style: TextStyle(color: Colors.white)),
-            subtitle: const Text('Get from soundcloud.com → embedded player page',
+            subtitle: const Text('Kernl auto-detects this. Leave blank unless detection fails.',
                 style: TextStyle(color: Colors.grey)),
             trailing: SizedBox(
               width: 200,
@@ -124,10 +124,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 style: const TextStyle(color: Colors.blueAccent)),
             onTap: _loadingClientId ? null : _saveClientId,
           ),
-          ListTile(
-            title: const Text('How to get SoundCloud Client ID',
+          const ListTile(
+            title: Text('How to get SoundCloud Client ID',
                 style: TextStyle(color: Colors.white, fontSize: 13)),
-            subtitle: const Text('1. Open soundcloud.com in browser\n2. Open any song page\n3. Open DevTools (F12) → Network\n4. Play the song\n5. Look for a request with ?client_id= in URL\n6. Copy the client_id value',
+            subtitle: Text('1. Open soundcloud.com in browser\n2. Open any song page\n3. Open DevTools (F12) → Network\n4. Play the song\n5. Look for a request with ?client_id= in URL\n6. Copy the client_id value',
                 style: TextStyle(color: Colors.grey, fontSize: 11)),
             onTap: null,
           ),
