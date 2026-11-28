@@ -17,30 +17,50 @@ workflows:
         script: flutter pub get
       - name: Build unsigned iOS archive
         script: |
-          flutter build ipa --release \
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          flutter build ios --release \
             --no-codesign \
-            --build-name=1.0.0 --build-number=1
+            --build-name=1.0.0 \
+            --build-number=1
 
-          # Find the .app bundle inside the xcarchive
-          APP_PATH=$(find build/ios/archive -name "Runner.app" -type d | head -1)
-          echo "Found app at: $APP_PATH"
+          echo "Building unsigned iOS archive..."
 
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: Could not find Runner.app in archive"
+          cd ios
+
+          xcodebuild \
+            -workspace Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$PWD/../build/ios/archive/Kernl.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
+
+          cd ..
+
+          APP_PATH="build/ios/archive/Kernl.xcarchive/Products/Applications/Runner.app"
+
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Runner.app not found"
+            find build/ios -name "Runner.app" -type d
             exit 1
           fi
 
-          # Package as unsigned IPA
           mkdir -p Payload
-          cp -r "$APP_PATH" Payload/
+          cp -R "$APP_PATH" Payload/Runner.app
+
+          mkdir -p build/ios/ipa
+
           cd Payload
-          zip -r ../Kernl.ipa Payload/
+          zip -r -q ../build/ios/ipa/Kernl.ipa Payload/
           cd ..
 
-          # Move IPA to artifacts location
-          mkdir -p build/ios/ipa
-          cp Kernl.ipa build/ios/ipa/Kernl.ipa
-          echo "IPA created at: build/ios/ipa/Kernl.ipa"
+          rm -rf Payload
+
+          echo "Unsigned IPA created: build/ios/ipa/Kernl.ipa"
     artifacts:
       - build/ios/ipa/Kernl.ipa
     publishing:
