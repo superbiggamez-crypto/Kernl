@@ -35,6 +35,15 @@ void main() {
       reason: 'YouTube audio URL must serve bytes',
     );
 
+    final video = await extractor.resolveVideoStreamUrl(yt.first);
+    print('VIDEO_STREAM_HOST=${Uri.parse(video.url).host}');
+    print('VIDEO_HAS_AUDIO=${video.hasAudio}');
+    expect(
+      await _rangeProbe(video.url, extractor.streamHeaders('youtube')),
+      isTrue,
+      reason: 'YouTube video URL must serve bytes',
+    );
+
     final sc = await extractor.search(
       'never gonna give you up',
       source: 'soundcloud',

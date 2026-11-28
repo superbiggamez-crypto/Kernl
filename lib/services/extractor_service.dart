@@ -406,6 +406,115 @@ class ExtractorService {
     });
   }
 
+  /// Resolves a YouTube video stream for the WATCH side.
+  ///
+  /// Prefers a progressive MP4 (audio + video) when an instance provides one.
+  /// Otherwise returns an adaptive MP4 video stream and the caller plays the
+  /// matching AAC audio stream separately, in sync.
+  Future<VideoStream> resolveVideoStreamUrl(Track track) async {
+    if (track.source != 'youtube') {
+      throw ExtractionException('Only YouTube results can be watched.');
+    }
+
+    return _tryInvidious((base) async {
+      final response = await http
+          .get(
+            Uri.parse('$base/api/v1/videos/${track.id}'),
+            headers: _youtubeHeaders(),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode != 200) {
+        throw ExtractionException(
+          'YouTube video resolve failed (HTTP ${response.statusCode})',
+        );
+      }
+
+      final json = jsonDecode(response.body) as Map<String, dynamic>;
+      final progressive =
+          json['formatStreams'] as List<dynamic>? ?? const <dynamic>[];
+      final adaptive =
+          json['adaptiveFormats'] as List<dynamic>? ?? const <dynamic>[];
+
+      final withAudio = <VideoFormat>[];
+      for (final format in progressive) {
+        if (format is! Map) continue;
+        final mime = (format['type'] ?? format['mimeType'] ?? '').toString();
+        final url = (format['url'] ?? '').toString();
+        if (!mime.toLowerCase().startsWith('video/mp4') || url.isEmpty) {
+          continue;
+        }
+        withAudio.add(
+          VideoFormat(
+            bitrate: _asInt(format['bitrate']),
+            url: url,
+            mimeType: mime,
+          ),
+        );
+      }
+      if (withAudio.isNotEmpty) {
+        withAudio.sort((a, b) => quality == AudioQuality.dataSaver
+            ? a.bitrate.compareTo(b.bitrate)
+            : b.bitrate.compareTo(a.bitrate));
+        return VideoStream(withAudio.first.url, hasAudio: true);
+      }
+
+      final videoOnly = <VideoFormat>[];
+      for (final format in adaptive) {
+        if (format is! Map) continue;
+        final mime = (format['mimeType'] ?? format['type'] ?? '').toString();
+        final url = (format['url'] ?? '').toString();
+        if (!mime.toLowerCase().startsWith('video/mp4') || url.isEmpty) {
+          continue;
+        }
+        videoOnly.add(
+          VideoFormat(
+            bitrate: _asInt(format['bitrate']),
+            url: url,
+            mimeType: mime,
+          ),
+        );
+      }
+      if (videoOnly.isEmpty) {
+        throw ExtractionException(
+          'No MP4 video stream available for "${track.title}".',
+        );
+      }
+      videoOnly.sort((a, b) => quality == AudioQuality.dataSaver
+          ? a.bitrate.compareTo(b.bitrate)
+          : b.bitrate.compareTo(a.bitrate));
+      return VideoStream(videoOnly.first.url, hasAudio: false);
+    });
+  }
+
+  /// Audio side filter: SoundCloud tracks are always songs. YouTube results
+  /// must look like a song/official audio, not a clip, vlog or tutorial.
+  bool isSongTrack(Track track) {
+    if (track.source == 'soundcloud') return true;
+
+    final title = track.title.toLowerCase();
+    final artist = track.artist.toLowerCase();
+    const notSongs = [
+      'trailer', 'teaser', 'tutorial', 'podcast', 'interview',
+      'reaction', 'review', 'shorts', 'vlog', 'commentary',
+      'behind the scenes', 'making of',
+    ];
+    if (notSongs.any(title.contains)) return false;
+
+    const songHints = [
+      'official audio', 'official video', 'official music video',
+      'audio', 'lyrics', 'lyric', 'vevo', 'music', 'visualizer',
+      'full song', 'single',
+    ];
+    if (songHints.any((k) => title.contains(k) || artist.contains(k))) {
+      return true;
+    }
+
+    final duration = track.duration;
+    return duration >= const Duration(seconds: 45) &&
+        duration <= const Duration(minutes: 15);
+  }
+
   //--------------------------------------------------------------------------
   // SoundCloud via api-v2 — live public JSON, no player, no ads
   //--------------------------------------------------------------------------
@@ -591,4 +700,23 @@ class AudioFormat {
     required this.url,
     required this.mimeType,
   });
+}
+
+class VideoFormat {
+  final int bitrate;
+  final String url;
+  final String mimeType;
+
+  VideoFormat({
+    required this.bitrate,
+    required this.url,
+    required this.mimeType,
+  });
+}
+
+class VideoStream {
+  final String url;
+  final bool hasAudio;
+
+  const VideoStream(this.url, {required this.hasAudio});
 }

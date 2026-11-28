@@ -7,8 +7,11 @@ import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
 import 'app_theme.dart';
+import 'video_player_screen.dart';
 
-/// Search screen: debounced live search → tap a result to play it immediately.
+/// Search screen with two sides:
+///   LEFT  → VIDEOS you can watch
+///   RIGHT → SONGS only (audio, no music videos) you can listen to
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
 
@@ -21,7 +24,11 @@ class _SearchScreenState extends State<SearchScreen> {
   final _focus = FocusNode();
   Timer? _debounce;
 
-  List<Track> _results = [];
+  /// 0 = VIDEOS (left), 1 = SONGS (right).
+  int _tab = 1;
+
+  List<Track> _videos = [];
+  List<Track> _songs = [];
   bool _isSearching = false;
   String? _error;
 
@@ -38,7 +45,8 @@ class _SearchScreenState extends State<SearchScreen> {
     setState(() {
       _error = null;
       if (query.trim().isEmpty) {
-        _results = [];
+        _videos = [];
+        _songs = [];
         _isSearching = false;
       }
     });
@@ -58,9 +66,13 @@ class _SearchScreenState extends State<SearchScreen> {
       final results = await extractor.searchAll(query);
       if (!mounted) return;
       setState(() {
-        _results = results;
+        _videos =
+            results.where((track) => track.source == 'youtube').toList();
+        _songs = results.where(extractor.isSongTrack).toList();
         _isSearching = false;
-        if (results.isEmpty) _error = 'No results found';
+        if (_videos.isEmpty && _songs.isEmpty) {
+          _error = 'No results found';
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -74,30 +86,96 @@ class _SearchScreenState extends State<SearchScreen> {
   Future<void> _playNow(Track track) async {
     final player = context.read<AudioPlayerService>();
     try {
-      await player.playNow(track, context: _results);
+      await player.playNow(track, context: _songs);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Playing ${track.title}'),
-          backgroundColor: AppColors.greenDark,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-        ),
-      );
+      _toast('Playing ${track.title}', green: true);
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Playback failed: $e'),
-          backgroundColor: AppColors.danger,
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+      _toast('Playback failed: $e');
     }
+  }
+
+  void _watch(Track track) {
+    final extractor = context.read<ExtractorService>();
+    final player = context.read<AudioPlayerService>();
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => VideoPlayerScreen(
+          track: track,
+          extractor: extractor,
+          mainPlayer: player,
+        ),
+      ),
+    );
+  }
+
+  void _toast(String message, {bool green = false}) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: green ? AppColors.greenDark : AppColors.danger,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ),
+    );
+  }
+
+  Widget _sideButton({
+    required int index,
+    required IconData icon,
+    required String label,
+    required int count,
+  }) {
+    final active = _tab == index;
+    return Expanded(
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: () => setState(() => _tab = index),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          decoration: BoxDecoration(
+            color: active ? AppColors.green : AppColors.surfaceLight,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: active ? Colors.black : AppColors.muted,
+              ),
+              const SizedBox(width: 7),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? Colors.black : AppColors.muted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 0.7,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '$count',
+                style: TextStyle(
+                  color: active ? Colors.black54 : AppColors.faint,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final isVideos = _tab == 0;
+    final list = isVideos ? _videos : _songs;
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -123,7 +201,7 @@ class _SearchScreenState extends State<SearchScreen> {
               focusNode: _focus,
               style: const TextStyle(color: AppColors.text, fontSize: 15),
               decoration: InputDecoration(
-                hintText: 'What do you want to play?',
+                hintText: 'Search videos or songs…',
                 hintStyle: const TextStyle(color: AppColors.faint),
                 prefixIcon: const Icon(Icons.search, color: AppColors.muted),
                 suffixIcon: _controller.text.isNotEmpty
@@ -144,7 +222,8 @@ class _SearchScreenState extends State<SearchScreen> {
                 ),
                 focusedBorder: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(999),
-                  borderSide: const BorderSide(color: AppColors.green, width: 2),
+                  borderSide:
+                      const BorderSide(color: AppColors.green, width: 2),
                 ),
               ),
               onChanged: _onSearchChanged,
@@ -152,6 +231,27 @@ class _SearchScreenState extends State<SearchScreen> {
                 _debounce?.cancel();
                 if (value.trim().isNotEmpty) _search(value);
               },
+            ),
+          ),
+
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: Row(
+              children: [
+                _sideButton(
+                  index: 0,
+                  icon: Icons.play_circle_fill,
+                  label: 'VIDEOS',
+                  count: _videos.length,
+                ),
+                const SizedBox(width: 8),
+                _sideButton(
+                  index: 1,
+                  icon: Icons.audiotrack,
+                  label: 'SONGS',
+                  count: _songs.length,
+                ),
+              ],
             ),
           ),
 
@@ -171,7 +271,8 @@ class _SearchScreenState extends State<SearchScreen> {
                   ),
                   SizedBox(width: 10),
                   Text('Finding music…',
-                      style: TextStyle(color: AppColors.muted, fontSize: 12)),
+                      style:
+                          TextStyle(color: AppColors.muted, fontSize: 12)),
                 ],
               ),
             ),
@@ -188,30 +289,32 @@ class _SearchScreenState extends State<SearchScreen> {
                 ),
                 child: Text(
                   _error!,
-                  style: const TextStyle(color: Color(0xFFFFCDD2), fontSize: 12),
+                  style: const TextStyle(
+                      color: Color(0xFFFFCDD2), fontSize: 12),
                 ),
               ),
             ),
 
           Expanded(
-            child: _results.isEmpty
-                ? _emptyState()
+            child: list.isEmpty
+                ? _emptyState(isVideos)
                 : ListView.separated(
                     padding: const EdgeInsets.only(bottom: 16),
-                    itemCount: _results.length,
-                    separatorBuilder: (_, __) =>
-                        const SizedBox(height: 4),
+                    itemCount: list.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 4),
                     itemBuilder: (context, index) {
-                      final track = _results[index];
+                      final track = list[index];
                       return Card(
                         color: AppColors.surface,
-                        margin: const EdgeInsets.symmetric(horizontal: 10),
+                        margin:
+                            const EdgeInsets.symmetric(horizontal: 10),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: InkWell(
                           borderRadius: BorderRadius.circular(12),
-                          onTap: () => _playNow(track),
+                          onTap: () =>
+                              isVideos ? _watch(track) : _playNow(track),
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 10, vertical: 8),
@@ -268,8 +371,13 @@ class _SearchScreenState extends State<SearchScreen> {
                                   ),
                                 ),
                                 const SizedBox(width: 8),
-                                const Icon(Icons.play_arrow,
-                                    color: AppColors.green, size: 28),
+                                Icon(
+                                  isVideos
+                                      ? Icons.play_circle_outline
+                                      : Icons.play_arrow,
+                                  color: AppColors.green,
+                                  size: 28,
+                                ),
                               ],
                             ),
                           ),
@@ -283,7 +391,7 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
-  Widget _emptyState() => Center(
+  Widget _emptyState(bool isVideos) => Center(
         child: Padding(
           padding: const EdgeInsets.all(32),
           child: Column(
@@ -296,23 +404,28 @@ class _SearchScreenState extends State<SearchScreen> {
                   color: AppColors.surfaceLight,
                   shape: BoxShape.circle,
                 ),
-                child: const Icon(Icons.music_note,
-                    size: 44, color: AppColors.faint),
+                child: Icon(
+                  isVideos ? Icons.movie_outlined : Icons.music_note,
+                  size: 44,
+                  color: AppColors.faint,
+                ),
               ),
               const SizedBox(height: 18),
-              const Text(
-                'Find your next favorite',
-                style: TextStyle(
+              Text(
+                isVideos ? 'Watch on the left' : 'Listen on the right',
+                style: const TextStyle(
                   color: AppColors.text,
                   fontSize: 18,
                   fontWeight: FontWeight.w700,
                 ),
               ),
               const SizedBox(height: 8),
-              const Text(
-                'Search YouTube Music and SoundCloud. Tap a result to play it instantly.',
+              Text(
+                isVideos
+                    ? 'Search YouTube videos, then tap one to watch it.'
+                    : 'SoundCloud + song-only YouTube results. No videos here.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: AppColors.faint, fontSize: 12),
+                style: const TextStyle(color: AppColors.faint, fontSize: 12),
               ),
             ],
           ),
