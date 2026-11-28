@@ -3,7 +3,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/track.dart';
 
@@ -20,7 +19,8 @@ class ExtractionException implements Exception {
 
 /// Real data source for YouTube Music + SoundCloud.
 ///
-/// YouTube: [youtube_explode_dart] (`YoutubeExplode`) — search + streams, no API key.
+/// YouTube: Uses [Invidious](https://github.com/iv-org/invidious) instances as
+/// a reliable proxy — no API key, no cat-and-mouse with YouTube's obfuscation.
 /// SoundCloud: direct `http` calls to the public SoundCloud API (needs a client_id).
 ///
 /// Every method makes a live network call. No mock data, no hardcoded fallbacks,
@@ -30,12 +30,45 @@ class ExtractorService {
 
   AudioQuality quality;
 
-  /// YouTube client.
-  final _yt = YoutubeExplode();
-
+  /// YouTube client_id not needed — Invidious handles extraction.
   /// SoundCloud client_id. Set this (e.g. from Settings) before searching SoundCloud.
   /// Get one from the SoundCloud embedded player page (F12 → Network → play a song → look for client_id=).
   String soundCloudClientId = '';
+
+  //--------------------------------------------------------------------------
+  // Invidious instances (YouTube proxy) — tried in order
+  //--------------------------------------------------------------------------
+  static const List<String> _invidiousInstances = [
+    'https://invidious.f5.si',
+    'https://yewtu.be',
+    'https://inv.nadeko.net',
+    'https://iv.melmac.space',
+    'https://invidious.nerdvpn.de',
+    'https://invidious.privacyredirect.com',
+  ];
+
+  /// Pick a random Invidious instance to distribute load.
+  String _randomInvidiousInstance() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    return _invidiousInstances[now % _invidiousInstances.length];
+  }
+
+  /// Try all Invidious instances until one works.
+  Future<T> _tryInvidious<T>(Future<T> Function(String base) fn) async {
+    final instances = List<String>.from(_invidiousInstances)
+      ..shuffle();
+    Exception? lastError;
+    for (final base in instances) {
+      try {
+        return await fn(base);
+      } catch (e) {
+        lastError = e is Exception ? e : Exception(e.toString());
+        debugPrint('[ExtractorService] Invidious $base failed: $e');
+      }
+    }
+    throw lastError ??
+        ExtractionException('All Invidious instances failed for YouTube');
+  }
 
   //--------------------------------------------------------------------------
   // CANONICAL API
@@ -106,96 +139,93 @@ class ExtractorService {
   }
 
   //--------------------------------------------------------------------------
-  // YouTube
+  // YouTube via Invidious
   //--------------------------------------------------------------------------
 
   Future<List<Track>> _searchYouTube(String query) async {
-    try {
-      final list = await _yt.search.search(query);
-      return list.map((v) {
-        final id = v.id.value;
+    return _tryInvidious((base) async {
+      final uri = Uri.parse(
+        '${base}/api/v1/search?q=${Uri.encodeComponent(query)}&type=video',
+      );
+      final response = await http.get(uri).timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        throw ExtractionException('YouTube search failed (HTTP ${response.statusCode})');
+      }
+      final List<dynamic> json = jsonDecode(response.body) as List<dynamic>;
+      return json.map((item) {
+        final id = item['videoId'] ?? '';
+        final author = item['authorName'] ?? 'Unknown Artist';
+        final title = item['title'] ?? 'Unknown Title';
+        final durationSec = item['lengthSeconds'] ?? 0;
         return Track(
           id: id,
           source: 'youtube',
-          title: v.title,
-          artist: v.author.isNotEmpty ? v.author : 'Unknown Artist',
-          artworkURL: null,
+          title: title,
+          artist: author,
+          artworkURL: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
           streamUrl: 'https://www.youtube.com/watch?v=$id',
-          duration: v.duration ?? Duration.zero,
+          duration: Duration(seconds: durationSec is int ? durationSec : 0),
         );
       }).toList();
-    } catch (e, st) {
-      debugPrint('[ExtractorService] YouTube search error: $e\n$st');
-      rethrow;
-    }
+    });
   }
 
   Future<String> _resolveYouTubeStream(Track track) async {
-    final videoId = _youTubeVideoId(track);
+    return _tryInvidious((base) async {
+      final uri = Uri.parse('${base}/api/v1/videos/${track.id}');
+      final response = await http.get(uri).timeout(const Duration(seconds: 15));
+      if (response.statusCode != 200) {
+        throw ExtractionException(
+          'YouTube stream resolve failed (HTTP ${response.statusCode})',
+        );
+      }
+      final json = jsonDecode(response.body) as Map<String, dynamic>;
 
-    // Get stream manifest
-    final manifest = await _yt.videos.streamsClient.getManifest(videoId);
-    final audioStreams = manifest.audioOnly;
+      // Get adaptive formats (audio-only streams)
+      final adaptiveFormats = json['adaptiveFormats'] as List<dynamic>? ?? [];
+      final audioFormats = adaptiveFormats.where((f) {
+        final mime = f['mimeType'] ?? '';
+        return mime.contains('audio/');
+      }).toList();
 
-    if (audioStreams.isEmpty) {
-      throw ExtractionException(
-        'No audio stream available for "${track.title}". '
-        'This video may be restricted or region-blocked.',
+      if (audioFormats.isEmpty) {
+        throw ExtractionException(
+          'No audio stream available for "${track.title}".',
+        );
+      }
+
+      // Select best audio by bitrate
+      AudioFormat? best;
+      for (final f in audioFormats) {
+        final bitrate = (f['bitrate'] ?? 0) as int;
+        final mime = f['mimeType'] ?? '';
+        final url = f['url'] ?? '';
+        if (url.isEmpty) continue;
+
+        final candidate = AudioFormat(
+          bitrate: bitrate,
+          url: url,
+          mimeType: mime,
+        );
+        if (best == null || bitrate > best.bitrate) {
+          best = candidate;
+        }
+      }
+
+      if (best == null) {
+        throw ExtractionException(
+          'No playable audio stream for "${track.title}".',
+        );
+      }
+
+      debugPrint(
+        '[ExtractorService] YouTube stream resolved: ${track.title} → '
+        '${best.url.substring(0, min(best.url.length, 80))}... '
+        '(bitrate: ${best.bitrate})',
       );
-    }
 
-    // Select best audio stream based on quality preference
-    AudioOnlyStreamInfo? best;
-    switch (quality) {
-      case AudioQuality.high:
-        best = _highestBitrate(audioStreams);
-        break;
-      case AudioQuality.dataSaver:
-        best = _lowestBitrate(audioStreams);
-        break;
-      case AudioQuality.auto:
-      default:
-        // Best AAC (m4a) — best balance of quality/size, iOS-friendly.
-        best = _bestAac(audioStreams) ?? _highestBitrate(audioStreams);
-    }
-
-    if (best == null) {
-      throw ExtractionException(
-        'No playable audio stream for "${track.title}".',
-      );
-    }
-
-    final streamUrl = best.url.toString();
-    debugPrint('[ExtractorService] YouTube stream resolved: ${track.title} → ${streamUrl.substring(0, min(streamUrl.length, 80))}...');
-
-    return streamUrl;
-  }
-
-  VideoId _youTubeVideoId(Track track) {
-    final parsed = VideoId.parseVideoId(track.streamUrl);
-    return VideoId(parsed ?? track.id);
-  }
-
-  AudioOnlyStreamInfo? _bestAac(List<AudioOnlyStreamInfo> streams) {
-    try {
-      return streams.firstWhere(
-        (s) =>
-            s.container.toString().toLowerCase().contains('m4a') ||
-            s.audioCodec.toLowerCase().contains('aac'),
-      );
-    } catch (_) {
-      return null;
-    }
-  }
-
-  AudioOnlyStreamInfo? _highestBitrate(List<AudioOnlyStreamInfo> streams) {
-    return streams.reduce(
-        (a, b) => a.bitrate.bitsPerSecond > b.bitrate.bitsPerSecond ? a : b);
-  }
-
-  AudioOnlyStreamInfo? _lowestBitrate(List<AudioOnlyStreamInfo> streams) {
-    return streams.reduce(
-        (a, b) => a.bitrate.bitsPerSecond < b.bitrate.bitsPerSecond ? a : b);
+      return best.url;
+    });
   }
 
   //--------------------------------------------------------------------------
@@ -279,9 +309,13 @@ class ExtractorService {
     return out;
   }
 
-  void dispose() {
-    _yt.close();
-  }
+  void dispose() {}
 }
 
-int min(int a, int b) => a < b ? a : b;
+class AudioFormat {
+  final int bitrate;
+  final String url;
+  final String mimeType;
+
+  AudioFormat({required this.bitrate, required this.url, required this.mimeType});
+}
