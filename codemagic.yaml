@@ -22,10 +22,24 @@ workflows:
             --build-name=1.0.0 --build-number=1
       - name: Extract app and create unsigned IPA
         script: |
-          mkdir -p build/ios/ipa/Payload
-          cp -r build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app build/ios/ipa/Payload/
-          cd build/ios/ipa
-          zip -r ../Kernl.ipa Payload/
+          # Find the .app bundle inside the xcarchive
+          APP_PATH=$(find build/ios/archive -name "Runner.app" -type d | head -1)
+          echo "Found app at: $APP_PATH"
+          
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Could not find Runner.app in archive"
+            exit 1
+          fi
+          
+          # Package as unsigned IPA
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r Kernl.ipa Payload/
+          
+          # Move IPA to artifacts location
+          mkdir -p build/ios/ipa
+          cp Kernl.ipa build/ios/ipa/Kernl.ipa
+          echo "IPA created at: build/ios/ipa/Kernl.ipa"
     artifacts:
       - build/ios/ipa/Kernl.ipa
     publishing:
