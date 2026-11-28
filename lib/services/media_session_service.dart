@@ -1,5 +1,9 @@
+import 'dart:io';
+
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart' as ja;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/track.dart';
 import 'audio_player_service.dart';
@@ -27,13 +31,21 @@ class KernlAudioHandler extends BaseAudioHandler
 
   static String mediaId(Track track) => '${track.source}|${track.id}';
 
+  /// File path to the copied Kernl logo, used as lock-screen artwork when a
+  /// track has no artwork. Populated at app startup in main.dart.
+  static String? logoFilePath;
+
   MediaItem toMediaItem(Track track) => MediaItem(
         id: mediaId(track),
         title: track.displayTitle,
         artist: track.displayArtist,
         album: 'Kernl',
         duration: track.duration > Duration.zero ? track.duration : null,
-        artUri: Uri.tryParse(track.artworkUrl ?? ''),
+        artUri: track.artworkUrl != null && track.artworkUrl!.isNotEmpty
+            ? Uri.tryParse(track.artworkUrl!)
+            : logoFilePath != null
+                ? Uri.file(logoFilePath!)
+                : null,
         playable: true,
       );
 

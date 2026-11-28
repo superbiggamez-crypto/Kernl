@@ -246,17 +246,19 @@ class SectionTitle extends StatelessWidget {
 }
 
 class EmptyState extends StatelessWidget {
-  final IconData icon;
+  final IconData? icon;
   final String title;
   final String message;
   final Widget? action;
+  final Widget? logo;
 
   const EmptyState({
     super.key,
-    required this.icon,
+    this.icon,
     required this.title,
     required this.message,
     this.action,
+    this.logo,
   });
 
   @override
@@ -267,16 +269,21 @@ class EmptyState extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 88,
-              height: 88,
-              decoration: const BoxDecoration(
-                color: AppColors.highlight,
-                shape: BoxShape.circle,
+            if (logo != null) ...[
+              logo!,
+              const SizedBox(height: 18),
+            ] else ...[
+              Container(
+                width: 88,
+                height: 88,
+                decoration: const BoxDecoration(
+                  color: AppColors.highlight,
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, size: 40, color: AppColors.tertiaryText),
               ),
-              child: Icon(icon, size: 40, color: AppColors.tertiaryText),
-            ),
-            const SizedBox(height: 18),
+              const SizedBox(height: 18),
+            ],
             Text(title, style: AppFont.rowTitle, textAlign: TextAlign.center),
             const SizedBox(height: 8),
             Text(

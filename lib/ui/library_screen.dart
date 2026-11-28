@@ -13,6 +13,7 @@ import '../services/history_manager.dart';
 import '../services/import/import_service.dart';
 import 'app_theme.dart';
 import 'import_screen.dart';
+import 'widgets/kernl_logo.dart';
 import 'widgets/track_tile.dart';
 
 class LibraryScreen extends StatefulWidget {
@@ -173,8 +174,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
             const SizedBox(height: 8),
             Expanded(
               child: !_loaded || shown.isEmpty
-                  ? const EmptyState(
-                      icon: Icons.library_music_outlined,
+                  ? EmptyState(
+                      logo: KernlLogo(size: 80, rounded: false),
                       title: 'Nothing here yet',
                       message: 'Songs you play will collect in Your Library.',
                     )

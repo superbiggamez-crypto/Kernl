@@ -14,6 +14,7 @@ import '../services/import/import_service.dart';
 import '../services/temp_file_manager.dart';
 import 'app_theme.dart';
 import 'import_screen.dart';
+import 'widgets/kernl_logo.dart';
 
 class SettingsScreen extends StatefulWidget {
   final ImportService importService;
@@ -237,20 +238,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
             _section('About'),
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Text(
-                'Kernl streams audio directly from public sources. No ads, no '
-                'track downloads, and no analytics. Music and artwork belong '
-                'to their respective rights holders.',
-                style: AppFont.caption,
-              ),
-            ),
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-              child: Text(
-                'KERNL 2.0 • iOS',
-                style: AppFont.eyebrow,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Row(
+                children: [
+                  KernlLogo(size: 32, rounded: false),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'KERNL',
+                          style: AppFont.heading,
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'KERNL 2.0 • iOS',
+                          style: AppFont.eyebrow,
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          'Kernl streams audio directly from public sources. '
+                          'No ads, no track downloads, and no analytics. Music '
+                          'and artwork belong to their respective rights '
+                          'holders.',
+                          style: AppFont.caption,
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
             ),
           ],

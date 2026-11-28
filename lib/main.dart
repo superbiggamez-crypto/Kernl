@@ -1,8 +1,10 @@
 // ignore_for_file: deprecated_member_use
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -37,6 +39,15 @@ Future<void> main() async {
 
   final extractor = ExtractorService();
   await extractor.loadSettings();
+
+  // Copy the bundled Kernl logo to app documents so it can be used as
+  // lock-screen artwork when a track has no artwork.
+  final logoData = await rootBundle.load('assets/branding/kernl_logo.png');
+  final logoDir = await getApplicationDocumentsDirectory();
+  final logoFile = File('${logoDir.path}/kernl_logo.png');
+  await logoFile.writeAsBytes(logoData.buffer.asUint8List());
+  KernlAudioHandler.logoFilePath = logoFile.path;
+
   final history = HistoryManager.instance;
   final storage = PlaylistStorage.instance;
   final importService = ImportService(

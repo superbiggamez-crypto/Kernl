@@ -12,6 +12,7 @@ import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
 import '../services/history_manager.dart';
 import 'app_theme.dart';
+import 'widgets/kernl_logo.dart';
 import 'widgets/shimmer.dart';
 import 'widgets/track_tile.dart';
 
@@ -502,7 +503,7 @@ class _SearchScreenState extends State<SearchScreen> {
       final total = _songs.length + _videos.length;
       if (total > 0 && _filter != 0) {
         return EmptyState(
-          icon: Icons.filter_list_off,
+          logo: KernlLogo(size: 80, rounded: false),
           title: 'Nothing in this filter',
           message: 'There are $total results in other tabs.',
           action: GreenButton(
@@ -518,7 +519,7 @@ class _SearchScreenState extends State<SearchScreen> {
           ? '\n\n${_searchErrors.take(3).join('\n')}'
           : '';
       return EmptyState(
-        icon: unavailable ? Icons.wifi_off_outlined : Icons.search_off,
+        logo: KernlLogo(size: 80, rounded: false),
         title: unavailable ? 'Search unavailable' : 'No results',
         message: unavailable
             ? 'A music source did not respond. Check your connection and try again.$debugDetail'

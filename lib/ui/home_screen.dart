@@ -12,6 +12,7 @@ import '../services/audio_player_service.dart';
 import '../services/history_manager.dart';
 import 'app_theme.dart';
 import 'widgets/artwork.dart';
+import 'widgets/kernl_logo.dart';
 import 'widgets/shelf.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -144,7 +145,15 @@ class _HomeScreenState extends State<HomeScreen> {
                     child: Row(
                       children: [
                         Expanded(
-                          child: Text(_greeting, style: AppFont.heading),
+                          child: Row(
+                            children: [
+                              KernlLogo(size: 24, rounded: false),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(_greeting, style: AppFont.heading),
+                              ),
+                            ],
+                          ),
                         ),
                         IconButton(
                           tooltip: 'Settings',
@@ -171,7 +180,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
                     child: !_loaded || _recent.isEmpty
                         ? EmptyState(
-                            icon: Icons.history,
+                            logo: KernlLogo(size: 80, rounded: false),
                             title: 'Your history starts here',
                             message:
                                 'Play a song and it will appear instantly.',

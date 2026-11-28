@@ -26,6 +26,7 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^3.0.0
+  flutter_launcher_icons: ^0.13.1
 
 flutter:
   uses-material-design: true
@@ -42,3 +43,11 @@ flutter:
           weight: 700
         - asset: assets/fonts/Montserrat-ExtraBold.ttf
           weight: 800
+  assets:
+    - assets/branding/kernl_logo.png
+
+flutter_icons:
+  ios: true
+  android: false
+  image_path: "assets/branding/app_icon_1024.png"
+  remove_alpha_ios: true
