@@ -142,26 +142,31 @@ class ExtractorService {
             .map((m) => m.group(0)!)
             .toList();
 
-        for (final asset in assets.take(12)) {
-          try {
-            final js = await http
-                .get(Uri.parse(asset), headers: _soundCloudHeaders())
-                .timeout(const Duration(seconds: 15));
-            if (js.statusCode != 200) continue;
-
-            final match = RegExp(
-              r"client_id.{0,12}?([A-Za-z0-9]{32})",
-            ).firstMatch(js.body);
-
-            if (match != null) {
-              final id = match.group(1)!;
-              _discoveredSoundCloudClientId = id;
-              _soundCloudClientIdFetchedAt = now;
-              return id;
+        // Scan the first few bundles in parallel. Sequential scanning could
+        // take 12 * 15s before the first playable request was even made.
+        final found = await Future.wait(
+          assets.take(12).map((asset) async {
+            try {
+              final js = await http
+                  .get(Uri.parse(asset), headers: _soundCloudHeaders())
+                  .timeout(const Duration(seconds: 10));
+              if (js.statusCode != 200) return null;
+              final match = RegExp(
+                r"client_id.{0,12}?([A-Za-z0-9]{32})",
+              ).firstMatch(js.body);
+              return match?.group(1);
+            } catch (e) {
+              debugPrint('[ExtractorService] SoundCloud asset scan failed: $e');
+              return null;
             }
-          } catch (e) {
-            debugPrint('[ExtractorService] SoundCloud asset scan failed: $e');
-          }
+          }),
+        );
+
+        for (final id in found) {
+          if (id == null || id.isEmpty) continue;
+          _discoveredSoundCloudClientId = id;
+          _soundCloudClientIdFetchedAt = now;
+          return id;
         }
       }
     } catch (e) {

@@ -1,13 +1,14 @@
 import 'dart:async';
 
+import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
-import 'package:just_audio_background/just_audio_background.dart';
 import 'package:provider/provider.dart';
 
 import 'services/audio_player_service.dart';
 import 'services/extractor_service.dart';
 import 'services/history_manager.dart';
+import 'services/media_session_service.dart';
 import 'services/temp_file_manager.dart';
 import 'ui/app_theme.dart';
 import 'ui/home_screen.dart';
@@ -19,48 +20,65 @@ import 'ui/settings_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Lock-screen controls + uninterrupted playback with the screen off.
-  await JustAudioBackground.init(
-    androidNotificationChannelId: 'com.example.kernlflutter.audio',
-    androidNotificationChannelName: 'Kernl playback',
-    androidNotificationOngoing: true,
-    androidStopForegroundOnPause: false,
-  );
-
+  // Lock-screen, Control Center, Bluetooth and car media controls all speak
+  // through one audio session + media session.
   final session = await AudioSession.instance;
   await session.configure(const AudioSessionConfiguration.music());
   await session.setActive(true);
 
-  runApp(KernlApp(session: session));
+  final extractor = ExtractorService();
+  final history = HistoryManager.instance;
+  final player = AudioPlayerService(
+    extractor: extractor,
+    history: history,
+    session: session,
+  );
+
+  await AudioService.init(
+    builder: () => KernlAudioHandler(
+      player: player,
+      extractor: extractor,
+      history: history,
+    ),
+    config: const AudioServiceConfig(
+      fastForwardInterval: Duration(seconds: 10),
+      rewindInterval: Duration(seconds: 10),
+    ),
+  );
+
+  runApp(
+    KernlApp(
+      session: session,
+      extractor: extractor,
+      history: history,
+      player: player,
+    ),
+  );
 }
 
 class KernlApp extends StatelessWidget {
   final AudioSession session;
+  final ExtractorService extractor;
+  final HistoryManager history;
+  final AudioPlayerService player;
 
-  const KernlApp({super.key, required this.session});
+  const KernlApp({
+    super.key,
+    required this.session,
+    required this.extractor,
+    required this.history,
+    required this.player,
+  });
 
   @override
   Widget build(BuildContext context) {
     return MultiProvider(
       providers: [
         Provider<AudioSession>.value(value: session),
-        Provider<ExtractorService>(create: (_) => ExtractorService()),
-        Provider<TempFileManager>(create: (_) => TempFileManager.instance),
-        Provider<HistoryManager>(create: (_) => HistoryManager.instance),
-        ProxyProvider2<ExtractorService, HistoryManager, AudioPlayerService>(
-          create: (context) => AudioPlayerService(
-            extractor: context.read<ExtractorService>(),
-            history: context.read<HistoryManager>(),
-            session: context.read<AudioSession>(),
-          ),
-          update: (_, extractor, history, previous) =>
-              previous ??
-              AudioPlayerService(
-                extractor: extractor,
-                history: history,
-                session: session,
-              ),
-        ),
+        Provider<ExtractorService>.value(value: extractor),
+        Provider<HistoryManager>.value(value: history),
+        Provider<TempFileManager>.value(value: TempFileManager.instance),
+        Provider<AudioPlayerService>.value(value: player),
       ],
       child: MaterialApp(
         title: 'Kernl 2.0',
