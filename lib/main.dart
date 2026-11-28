@@ -25,6 +25,7 @@ import 'ui/search_screen.dart';
 import 'ui/settings_screen.dart';
 import 'ui/video_player_screen.dart';
 import 'ui/widgets/mini_player.dart';
+import 'ui/import_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -114,6 +115,8 @@ class _KernlAppState extends State<KernlApp> {
   int _tab = 0;
   String _searchSeed = '';
   int _searchNonce = 0;
+  String? _clipboardImportUrl;
+  bool _clipboardShown = false;
 
   @override
   void initState() {
@@ -123,7 +126,81 @@ class _KernlAppState extends State<KernlApp> {
       widget.tempFiles.startCleanup();
       unawaited(context.read<HistoryManager>().getHistory());
       widget.extractor.startInstanceDiscovery();
+      _checkClipboard();
+      _showClipboardBanner();
     });
+  }
+
+  Future<void> _checkClipboard() async {
+    if (_clipboardShown) return;
+    try {
+      final clipboard = await Clipboard.getData('text/plain');
+      final text = clipboard?.text?.trim();
+      if (text == null || text.isEmpty) return;
+      final uri = Uri.tryParse(text);
+      if (uri == null) return;
+      // Check if any registered fetcher can handle this URL
+      final hasHandler = _anyFetcherHandles(uri);
+      if (hasHandler) {
+        setState(() => _clipboardImportUrl = text);
+      }
+    } catch (_) {}
+  }
+
+  bool _anyFetcherHandles(Uri uri) {
+    // YouTube
+    final ytHosts = <String>['www.youtube.com', 'youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+    if (ytHosts.contains(uri.host.toLowerCase())) {
+      final hasList = uri.queryParameters.containsKey('list');
+      if (hasList) return true;
+    }
+    // SoundCloud
+    final scHosts = <String>['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com'];
+    if (scHosts.contains(uri.host.toLowerCase())) return true;
+    return false;
+  }
+
+  String textFromUri(Uri uri) => uri.toString();
+
+  void _showClipboardBanner() {
+    if (_clipboardImportUrl == null || _clipboardShown) return;
+    _clipboardShown = true;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const Text('Import playlist from clipboard? '),
+            TextButton(
+              onPressed: () {
+                ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                unawaited(_navigateToImport(_clipboardImportUrl!));
+              },
+              child: const Text('Import'),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: () => ScaffoldMessenger.of(context).hideCurrentSnackBar(),
+              child: const Text('Dismiss'),
+            ),
+          ],
+        ),
+        backgroundColor: AppColors.highlight,
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 5),
+      ),
+    );
+  }
+
+  Future<void> _navigateToImport(String url) async {
+    setState(() => _clipboardImportUrl = null);
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ImportScreen(
+          importService: widget.importService,
+          initialUrl: url,
+        ),
+      ),
+    );
   }
 
   @override
