@@ -76,10 +76,10 @@ class ExtractorService {
     if (query.trim().isEmpty) return [];
     final futures = <Future<List<Track>>>{};
     if (source == 'youtube' || source == 'all') {
-      futures.add(_searchYouTube(query));
+      futures.add(_searchYouTube(query).catchError((_) => <Track>[]));
     }
     if (source == 'soundcloud' || source == 'all') {
-      futures.add(_searchSoundCloud(query));
+      futures.add(_searchSoundCloud(query).catchError((_) => <Track>[]));
     }
     final results = await Future.wait(futures);
     final all = <Track>[];
