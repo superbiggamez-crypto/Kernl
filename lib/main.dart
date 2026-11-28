@@ -12,7 +12,9 @@ import 'models/track.dart';
 import 'services/audio_player_service.dart';
 import 'services/extractor_service.dart';
 import 'services/history_manager.dart';
+import 'services/import/import_service.dart';
 import 'services/media_session_service.dart';
+import 'services/playlist_storage.dart';
 import 'services/temp_file_manager.dart';
 import 'ui/app_theme.dart';
 import 'ui/home_screen.dart';
@@ -35,6 +37,11 @@ Future<void> main() async {
   final extractor = ExtractorService();
   await extractor.loadSettings();
   final history = HistoryManager.instance;
+  final storage = PlaylistStorage.instance;
+  final importService = ImportService(
+    extractor: extractor,
+    storage: storage,
+  );
   final tempFiles = TempFileManager.instance;
   final player = AudioPlayerService(
     extractor: extractor,
@@ -61,6 +68,8 @@ Future<void> main() async {
         Provider<ExtractorService>.value(value: extractor),
         ChangeNotifierProvider<HistoryManager>.value(value: history),
         Provider<TempFileManager>.value(value: tempFiles),
+        Provider<PlaylistStorage>.value(value: storage),
+        Provider<ImportService>.value(value: importService),
         ChangeNotifierProvider<AudioPlayerService>.value(value: player),
       ],
       child: KernlApp(
@@ -68,6 +77,7 @@ Future<void> main() async {
         extractor: extractor,
         player: player,
         tempFiles: tempFiles,
+        importService: importService,
       ),
     ),
   );
@@ -78,6 +88,7 @@ class KernlApp extends StatefulWidget {
   final ExtractorService extractor;
   final AudioPlayerService player;
   final TempFileManager tempFiles;
+  final ImportService importService;
 
   const KernlApp({
     super.key,
@@ -85,6 +96,7 @@ class KernlApp extends StatefulWidget {
     required this.extractor,
     required this.player,
     required this.tempFiles,
+    required this.importService,
   });
 
   @override
@@ -205,7 +217,9 @@ class _KernlAppState extends State<KernlApp> {
         page = HomeScreen(
           onOpenSettings: () => _navigatorKeys[0].currentState?.push<void>(
                 MaterialPageRoute<void>(
-                  builder: (_) => const SettingsScreen(),
+                  builder: (_) => SettingsScreen(
+                    importService: widget.importService,
+                  ),
                 ),
               ),
           onOpenSearch: () => _selectTab(1),
@@ -218,7 +232,9 @@ class _KernlAppState extends State<KernlApp> {
           onOpenVideo: _openVideo,
         );
       default:
-        page = const LibraryScreen();
+        page = LibraryScreen(
+          importService: widget.importService,
+        );
     }
     return MaterialPageRoute<dynamic>(
       settings: settings,

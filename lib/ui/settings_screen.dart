@@ -10,11 +10,18 @@ import 'package:provider/provider.dart';
 import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
 import '../services/history_manager.dart';
+import '../services/import/import_service.dart';
 import '../services/temp_file_manager.dart';
 import 'app_theme.dart';
+import 'import_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  final ImportService importService;
+
+  const SettingsScreen({
+    super.key,
+    required this.importService,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -163,17 +170,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 },
               ),
             ),
-            _switchRow(
-              title: 'Direct YouTube fallback',
-              subtitle: 'If proxies fail, stream directly from YouTube. '
-                  'YouTube can see your IP when this happens.',
-              value: extractor.directYouTubeFallback,
-              onChanged: (value) {
-                HapticFeedback.selectionClick();
-                setState(() => extractor.directYouTubeFallback = value);
-                unawaited(extractor.saveSettings());
+            _section('Import'),
+            _plainRow(
+              icon: Icons.import_export,
+              title: 'Import playlist',
+              subtitle: 'Paste a Spotify, YouTube, SoundCloud or Deezer link.',
+              onTap: () async {
+                await Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) => ImportScreen(
+                      importService: widget.importService,
+                    ),
+                  ),
+                );
               },
-            ),            if (kDebugMode)
+            ),
+            if (kDebugMode)
               _plainRow(
                 icon: Icons.bug_report_outlined,
                 title: 'Play test stream',

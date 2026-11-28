@@ -10,11 +10,18 @@ import '../models/history_entry.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../services/history_manager.dart';
+import '../services/import/import_service.dart';
 import 'app_theme.dart';
+import 'import_screen.dart';
 import 'widgets/track_tile.dart';
 
 class LibraryScreen extends StatefulWidget {
-  const LibraryScreen({super.key});
+  final ImportService importService;
+
+  const LibraryScreen({
+    super.key,
+    required this.importService,
+  });
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -25,6 +32,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   List<PlayHistoryEntry> _entries = <PlayHistoryEntry>[];
   bool _loaded = false;
   bool _recentOnly = true;
+  bool _showPlaylists = false;
 
   static Track _track(PlayHistoryEntry entry) => Track(
         id: entry.id,
@@ -76,6 +84,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
+  Future<void> _openImport() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ImportScreen(
+          importService: widget.importService,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {});
+  }
+
   @override
   Widget build(BuildContext context) {
     final shown = _recentOnly ? _entries.take(40).toList() : _entries;
@@ -91,6 +111,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 children: [
                   const Expanded(
                     child: Text('Your Library', style: AppFont.heading),
+                  ),
+                  IconButton(
+                    tooltip: 'Import playlist',
+                    icon: const Icon(Icons.import_export),
+                    onPressed: _openImport,
                   ),
                   if (_entries.isNotEmpty)
                     IconButton(
