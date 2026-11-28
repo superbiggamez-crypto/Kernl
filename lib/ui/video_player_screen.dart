@@ -97,7 +97,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         (_) => _syncAudio(),
       );
       await video.play();
-      if (audio != null) await audio.play();
+      if (audio != null) {
+        unawaited(audio.play().catchError((e, st) {
+          debugPrint('KERNL_VIDEO_AUDIO_PLAY: $e\n$st');
+        }));
+      }
     } catch (e) {
       await _audioPositionSub?.cancel();
       video?.removeListener(_onVideoTick);

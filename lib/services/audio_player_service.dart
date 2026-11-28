@@ -33,12 +33,115 @@ extension PlaybackUiStateX on PlaybackUiState {
 ///   the background. No whole-file downloads are performed.
 /// * Every async play request has a generation/intent token, so rapid taps and
 ///   explicit pause can never be overridden by stale work.
+/// Interface subset of [AudioPlayer] used by [AudioPlayerService].
+/// Extracting it lets tests inject a mock player without needing platform
+/// channels, while production keeps using the real [AudioPlayer].
+abstract class AudioPlayerLike {
+  Stream<PlayerState> get playerStateStream;
+  Stream<PlaybackEvent> get playbackEventStream;
+  Stream<Duration> get positionStream;
+  Stream<SequenceState?> get sequenceStateStream;
+  bool get playing;
+  ProcessingState get processingState;
+  Duration get position;
+  Duration? get duration;
+  Future<void> play();
+  Future<void> pause();
+  Future<void> stop();
+  Future<Duration?> setAudioSource(
+    AudioSource source, {
+    int? initialIndex,
+    Duration? initialPosition,
+    bool preload = false,
+  });
+  Future<void> seek(Duration? position, {int? index});
+  Future<void> seekToNext();
+  Future<void> seekToPrevious();
+  Future<void> setVolume(double volume);
+  Future<void> setSpeed(double speed);
+  Future<void> dispose();
+}
+
+/// Production adapter: delegates every [_AudioPlayerLike] member to a real
+/// [AudioPlayer]. [AudioPlayer] itself is not changed, so this class is the
+/// only place that touches just_audio's platform-dependent API.
+class _RealAudioPlayer implements AudioPlayerLike {
+  final AudioPlayer _delegate = AudioPlayer();
+
+  @override
+  Stream<PlayerState> get playerStateStream => _delegate.playerStateStream;
+
+  @override
+  Stream<PlaybackEvent> get playbackEventStream => _delegate.playbackEventStream;
+
+  @override
+  Stream<Duration> get positionStream => _delegate.positionStream;
+
+  @override
+  Stream<SequenceState?> get sequenceStateStream => _delegate.sequenceStateStream;
+
+  @override
+  bool get playing => _delegate.playing;
+
+  @override
+  ProcessingState get processingState => _delegate.processingState;
+
+  @override
+  Duration get position => _delegate.position;
+
+  @override
+  Duration? get duration => _delegate.duration;
+
+  @override
+  Future<void> play() => _delegate.play();
+
+  @override
+  Future<void> pause() => _delegate.pause();
+
+  @override
+  Future<void> stop() => _delegate.stop();
+
+  @override
+  Future<Duration?> setAudioSource(
+    AudioSource source, {
+    int? initialIndex,
+    Duration? initialPosition,
+    bool preload = false,
+  }) =>
+      _delegate.setAudioSource(
+        source,
+        initialIndex: initialIndex,
+        initialPosition: initialPosition,
+        preload: preload,
+      );
+
+  @override
+  Future<void> seek(Duration? position, {int? index}) =>
+      _delegate.seek(position, index: index);
+
+  @override
+  Future<void> seekToNext() => _delegate.seekToNext();
+
+  @override
+  Future<void> seekToPrevious() => _delegate.seekToPrevious();
+
+  @override
+  Future<void> setVolume(double volume) => _delegate.setVolume(volume);
+
+  @override
+  Future<void> setSpeed(double speed) => _delegate.setSpeed(speed);
+
+  @override
+  Future<void> dispose() => _delegate.dispose();
+}
+
 class AudioPlayerService extends ChangeNotifier {
   AudioPlayerService({
     required this.extractor,
     required this.history,
     required this.session,
-  }) {
+    AudioPlayerLike? audioPlayer,
+  }) : _player = audioPlayer ?? _RealAudioPlayer() {
     _stateSubscription = _player.playerStateStream.listen(
       _onPlayerState,
       onError: _onPlayerError,
@@ -60,7 +163,7 @@ class AudioPlayerService extends ChangeNotifier {
   final HistoryManager history;
   final AudioSession session;
 
-  final AudioPlayer _player = AudioPlayer();
+  final AudioPlayerLike _player;
   final PlaybackQueue _queue = PlaybackQueue();
 
   Track? _currentTrack;
@@ -152,6 +255,9 @@ class AudioPlayerService extends ChangeNotifier {
       _currentTrack!.source == track.source;
 
   bool isQueued(Track track) => _queue.contains(track);
+
+  /// Whether a play transition is currently in flight. Exposed for tests.
+  bool get transitioningInProgress => _transitioning;
 
   //--------------------------------------------------------------------------
   // Queue
@@ -330,6 +436,14 @@ class AudioPlayerService extends ChangeNotifier {
     } catch (e, st) {
       _logError('RESOLVE_FIRST', e, st);
       if (!_stillValid(generation, intent)) rethrow;
+      // Only retry on an expired/forbidden URL (403). A timeout or other error
+      // means the instance is dead; retrying the same URL just burns the 12s
+      // budget again. Surface the error immediately instead.
+      final message = e.toString();
+      final isExpiredOrForbidden = message.contains('403') ||
+          message.contains('expired') ||
+          message.contains('signature');
+      if (!isExpiredOrForbidden) rethrow;
       extractor.invalidateStreamUrl(track);
       return extractor.resolveStreamUrl(track, forceRefresh: true);
     }
@@ -382,28 +496,42 @@ class AudioPlayerService extends ChangeNotifier {
       await session.setActive(true);
       await _player.setVolume(1);
       await _player.setSpeed(1);
-      if (!_stillValid(generation, intent)) {
-        _releaseStaleTransition(generation, intent);
+      if (!shouldPlay) {
+        _transitioning = false;
+        _supposedToBePlaying = false;
+        _setPreparing(false);
+        notifyListeners();
         return;
       }
-      if (shouldPlay) await _player.play();
+
+      // Never await AudioPlayer.play(): in just_audio 0.9.x the returned Future
+      // does not complete until the song pauses, stops or completes. Firing it
+      // as unauthenticated keeps transition bookkeeping fast and accurate.
+      unawaited(
+        _player.play().catchError((e, st) {
+          _logError('PLAY', e, st);
+          if (!_stillValid(generation, intent)) return;
+          _transitioning = false;
+          _setPreparing(false);
+          _supposedToBePlaying = false;
+          _fail('Could not start "${track.displayTitle}". Tap retry.', e, st);
+        }),
+      );
+      _transitioning = false;
+      _supposedToBePlaying = true;
+      _setPreparing(false);
+      notifyListeners();
+      if (shouldPlay) unawaited(_prefetchMore());
     } catch (e, st) {
       _logError('INSTALL', e, st);
       if (_stillValid(generation, intent)) {
+        _transitioning = false;
+        _setPreparing(false);
+        _supposedToBePlaying = false;
         _fail('Could not start "${track.displayTitle}". Tap retry.', e, st);
       }
       return;
     }
-
-    if (!_stillValid(generation, intent)) {
-      _releaseStaleTransition(generation, intent);
-      return;
-    }
-    _transitioning = false;
-    _supposedToBePlaying = shouldPlay;
-    _setPreparing(false);
-    notifyListeners();
-    if (shouldPlay) unawaited(_prefetchMore());
   }
 
   Future<void> playNext() async {
@@ -492,12 +620,25 @@ class AudioPlayerService extends ChangeNotifier {
     try {
       await session.setActive(true);
       if (intent != _intentGeneration || !_supposedToBePlaying) return;
-      await _player.play();
+      unawaited(
+        _player.play().catchError((e, st) {
+          _logError('RESUME_PLAY', e, st);
+          if (intent != _intentGeneration) return;
+          _supposedToBePlaying = false;
+          _transitioning = false;
+          _setPreparing(false);
+          _fail('Could not resume playback. Tap retry.', e, st);
+        }),
+      );
+      _transitioning = false;
+      _setPreparing(false);
       if (intent == _intentGeneration) notifyListeners();
     } catch (e, st) {
       _logError('RESUME', e, st);
       if (intent == _intentGeneration) {
         _supposedToBePlaying = false;
+        _transitioning = false;
+        _setPreparing(false);
         _fail('Could not resume playback. Tap retry.', e, st);
       }
     }
@@ -588,6 +729,9 @@ class AudioPlayerService extends ChangeNotifier {
     _positionController.add(position);
   }
 
+  /// Simulates a just_audio player state change. For tests only.
+  void pumpPlayerState(PlayerState state) => _onPlayerState(state);
+
   void _onPlayerState(PlayerState state) {
     if (state.processingState == ProcessingState.ready) {
       _readyTimer?.cancel();
@@ -628,7 +772,15 @@ class AudioPlayerService extends ChangeNotifier {
         await seekTo(Duration.zero);
         if (_supposedToBePlaying) {
           await session.setActive(true);
-          await _player.play();
+          unawaited(
+            _player.play().catchError((e, st) {
+              _logError('REPEAT_PLAY', e, st);
+              _supposedToBePlaying = false;
+              _transitioning = false;
+              _setPreparing(false);
+              _fail('Could not repeat track. Tap retry.', e, st);
+            }),
+          );
         }
         return;
       }

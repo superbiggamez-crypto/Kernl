@@ -141,6 +141,7 @@ class _SearchScreenState extends State<SearchScreen> {
         _hasSearched = true;
         _songs = <Track>[];
         _videos = <Track>[];
+        _filter = 0;
         _pendingSearches = 3;
         _searchErrors.clear();
       });
@@ -490,6 +491,20 @@ class _SearchScreenState extends State<SearchScreen> {
       );
     }
     if (!_searching && _results.isEmpty) {
+      final total = _songs.length + _videos.length;
+      if (total > 0 && _filter != 0) {
+        return EmptyState(
+          icon: Icons.filter_list_off,
+          title: 'Nothing in this filter',
+          message: 'There are $total results in other tabs.',
+          action: GreenButton(
+            label: 'Show all results',
+            icon: Icons.apps,
+            compact: true,
+            onPressed: () => setState(() => _filter = 0),
+          ),
+        );
+      }
       final unavailable = _searchErrors.isNotEmpty;
       return EmptyState(
         icon: unavailable ? Icons.wifi_off_outlined : Icons.search_off,
@@ -505,10 +520,23 @@ class _SearchScreenState extends State<SearchScreen> {
         return ListView.builder(
           key: const PageStorageKey<String>('search_results'),
           padding: const EdgeInsets.only(bottom: 110),
-          itemCount: _results.length + (_searching ? 2 : 0),
+          itemCount: _results.length + 1 + (_searching ? 2 : 0),
           itemBuilder: (context, index) {
-            if (index >= _results.length) return const TrackRowSkeleton();
-            final track = _results[index];
+            if (index == 0) {
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                child: Text(
+                  '${_results.length} results  •  ${_songs.length} songs'
+                  '  •  ${_videos.length} videos',
+                  style: AppFont.caption.copyWith(
+                    color: AppColors.secondaryText,
+                  ),
+                ),
+              );
+            }
+            final row = index - 1;
+            if (row >= _results.length) return const TrackRowSkeleton();
+            final track = _results[row];
             return TrackTile(
               track: track,
               isCurrent: player.isCurrent(track),

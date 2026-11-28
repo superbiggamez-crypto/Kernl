@@ -363,7 +363,7 @@ class ExtractorService {
     final future = (track.source == 'soundcloud'
             ? _resolveSoundCloudStream(track)
             : _resolveYouTubeStream(track))
-        .timeout(const Duration(seconds: 20))
+        .timeout(const Duration(seconds: 12))
         .then((url) {
       _streamCache[key] = _CachedUrl(
         url,
@@ -486,28 +486,54 @@ class ExtractorService {
   }
 
   Future<String> _resolveYouTubeStream(Track track) async {
-    return _withInstance((base) async {
-      // local=true makes Invidious return URLs proxied through the instance.
-      // Without it, googlevideo URLs are IP-locked to the Invidious server and
-      // stall or 403 when AVPlayer fetches them from the phone.
-      final response = await _client
-          .get(
-            Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
-            headers: _youtubeHeaders(),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) {
-        throw ExtractionException(
-          'YouTube resolve failed (HTTP ${response.statusCode})',
-        );
-      }
-      final data = parseInvidiousVideo(response.body);
-      final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
-      final picked = pickIosAudioUrl(formats, quality: quality);
-      final url = absoluteStreamUrl(base, picked);
-      await verifyStreamUrl(url, 'youtube');
-      return url;
-    });
+    final instances = <String>[
+      if (_lastWorkingInstance != null) _lastWorkingInstance!,
+      ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
+    ].take(2).toList();
+    if (instances.isEmpty) {
+      throw const ExtractionException('No working YouTube instance is available.');
+    }
+
+    // local=true makes Invidious return URLs proxied through the instance.
+    // Without it, googlevideo URLs are IP-locked to the Invidious server and
+    // stall or 403 when AVPlayer fetches them from the phone.
+    //
+    // Race the first two instances in parallel and return the first success.
+    // Each request has its own 6s timeout; the overall 12s cap is applied by
+    // [resolveStreamUrl].
+    final completer = Completer<String>();
+    var remaining = instances.length;
+    for (final base in instances) {
+      _resolveFromInstance(base, track).then((url) {
+        if (!completer.isCompleted) completer.complete(url);
+      }).catchError((e) {
+        remaining--;
+        if (remaining <= 0 && !completer.isCompleted) {
+          completer.completeError(e);
+        }
+      });
+    }
+    return completer.future;
+  }
+
+  Future<String> _resolveFromInstance(String base, Track track) async {
+    final response = await _client
+        .get(
+          Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
+          headers: _youtubeHeaders(),
+        )
+        .timeout(const Duration(seconds: 6));
+    if (response.statusCode != 200) {
+      throw ExtractionException(
+        'YouTube resolve failed (HTTP ${response.statusCode})',
+      );
+    }
+    final data = parseInvidiousVideo(response.body);
+    final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
+    final picked = pickIosAudioUrl(formats, quality: quality);
+    final url = absoluteStreamUrl(base, picked);
+    await verifyStreamUrl(url, 'youtube');
+    return url;
   }
 
   Future<VideoStream> resolveVideoStreamUrl(Track track) async {
@@ -655,6 +681,10 @@ class ExtractorService {
   /// Quick range GET before handing a URL to just_audio. This catches
   /// IP-locked googlevideo URLs, expired signatures and HTML error pages
   /// instead of letting AVPlayer sit in `loading` forever.
+  ///
+  /// The whole probe is bounded to 5 seconds. We read only the first chunk
+  /// (canceling the subscription immediately) so a server that ignores Range
+  /// can never stream the whole song into memory.
   Future<void> verifyStreamUrl(String url, String source) async {
     final uri = Uri.parse(url);
     if (uri.scheme != 'https') {
@@ -667,17 +697,25 @@ class ExtractorService {
           'Range': 'bytes=0-1023',
         });
       final response =
-          await _client.send(request).timeout(const Duration(seconds: 8));
-      final bytes = await response.stream
-          .take(1024)
-          .fold<List<int>>(<int>[], (all, chunk) => all..addAll(chunk));
-      final type = (response.headers['content-type'] ?? '').toLowerCase();
+          await _client.send(request).timeout(const Duration(seconds: 3));
       final statusOk = response.statusCode == 200 || response.statusCode == 206;
+      final type = (response.headers['content-type'] ?? '').toLowerCase();
       final typeOk = type.isEmpty ||
           type.startsWith('audio/') ||
           type.contains('mpegurl') ||
           type.contains('octet-stream') ||
           type.contains('mp4');
+
+      final bytes = <int>[];
+      try {
+        final first = await response.stream.first.timeout(const Duration(seconds: 2));
+        bytes.addAll(first);
+      } on TimeoutException {
+        throw ExtractionException(
+          'Stream probe timed out waiting for body: ${_safeUrl(url)}',
+        );
+      }
+
       if (!statusOk || !typeOk || bytes.isEmpty) {
         throw ExtractionException(
           'Stream probe failed (HTTP ${response.statusCode}, '

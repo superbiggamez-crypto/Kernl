@@ -82,7 +82,8 @@ class _TrackTileState extends State<TrackTile> {
             ),
             subtitle: Row(
               children: [
-                const Text('Song • ', style: AppFont.caption),
+                Text('${_sourceLabel(widget.track.source)} • ',
+                    style: AppFont.caption),
                 Expanded(
                   child: Text(
                     subtitle,
@@ -146,3 +147,10 @@ class _TrackTileState extends State<TrackTile> {
     );
   }
 }
+
+String _sourceLabel(String source) => switch (source) {
+      'youtube' => 'YouTube',
+      'soundcloud' => 'SoundCloud',
+      'test' => 'Test',
+      _ => source.isEmpty ? 'Song' : source.toUpperCase(),
+    };
