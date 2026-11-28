@@ -1,18 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:just_audio/just_audio.dart';
 import 'package:provider/provider.dart';
 
 import '../services/audio_player_service.dart';
-import '../ui/queue_screen.dart';
+import 'app_theme.dart';
 
-/// Now Playing screen — real track data bound to just_audio.
-///
-/// - REAL progress bar (positionStream + durationStream)
-/// - Play/Pause, Previous, Skip (manual skip = immediate, no auto-skip)
-/// - Queue button → QueueScreen
-/// - Shows "✨ Suggested" badge when the current track is a Smart DJ pick
+/// Full now-playing screen: large artwork, source badge, real seek slider,
+/// and Spotify-style transport controls.
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({super.key});
 
@@ -21,313 +16,324 @@ class PlayerScreen extends StatefulWidget {
 }
 
 class _PlayerScreenState extends State<PlayerScreen> {
-  StreamSubscription<Duration>? _positionSub;
-  StreamSubscription<Duration?>? _durationSub;
-  StreamSubscription<PlayerState>? _stateSub;
-
-  Duration _position = Duration.zero;
-  Duration _duration = Duration.zero;
-
-  @override
-  void initState() {
-    super.initState();
-    _bind();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _bind();
-  }
-
-  void _bind() {
-    final player = context.read<AudioPlayerService>();
-    _positionSub?.cancel();
-    _durationSub?.cancel();
-    _stateSub?.cancel();
-    _position = player.position;
-    _duration = player.duration;
-
-    _positionSub = player.positionStream.listen((p) {
-      if (mounted) setState(() => _position = p);
-    });
-    _durationSub = player.durationStream.listen((d) {
-      if (mounted) setState(() => _duration = d ?? Duration.zero);
-    });
-    _stateSub = player.playerStateStream.listen((_) {
-      if (mounted) setState(() {});
-    });
-  }
-
   Future<void> _run(Future<void> Function() action) async {
     try {
       await action();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Playback failed: $e'), backgroundColor: Colors.red),
+        SnackBar(
+          content: Text('Playback failed: $e'),
+          backgroundColor: AppColors.danger,
+          behavior: SnackBarBehavior.floating,
+        ),
       );
     }
   }
 
   @override
-  void dispose() {
-    _positionSub?.cancel();
-    _durationSub?.cancel();
-    _stateSub?.cancel();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Consumer<AudioPlayerService>(
-        builder: (context, player, child) {
-          final track = player.currentTrack;
-          if (track == null) {
-            return _emptyState();
-          }
+    return Consumer<AudioPlayerService>(
+      builder: (context, player, _) {
+        final track = player.currentTrack;
+        if (track == null) {
+          return Scaffold(
+            backgroundColor: AppColors.background,
+            appBar: AppBar(title: const Text('Now Playing')),
+            body: const Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.audiotrack, size: 72, color: AppColors.faint),
+                  SizedBox(height: 16),
+                  Text(
+                    'Nothing playing yet',
+                    style: TextStyle(
+                      color: AppColors.text,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  SizedBox(height: 8),
+                  Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 48),
+                    child: Text(
+                      'Search for a song and tap it to start playback.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: AppColors.faint, fontSize: 12),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
 
-          return Column(
-            children: [
-              Expanded(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    children: [
-                      const SizedBox(height: 40),
-                      // Artwork
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(20),
-                        child: track.artworkUrl != null
-                            ? Image.network(track.artworkUrl!,
-                                width: 260, height: 260, fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => _artPlaceholder())
-                            : _artPlaceholder(),
-                      ),
-                      const SizedBox(height: 24),
-                      SmartDJBadge(isSuggested: track.isSuggested),
-                      const SizedBox(height: 8),
-                      Text(track.title,
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 24,
-                              fontWeight: FontWeight.bold),
-                          textAlign: TextAlign.center,
-                          maxLines: 2),
-                      const SizedBox(height: 6),
-                      Text(track.artist,
-                          style: const TextStyle(color: Colors.grey, fontSize: 16),
-                          textAlign: TextAlign.center),
-                      const SizedBox(height: 4),
-                      Text(track.source.toUpperCase(),
-                          style: const TextStyle(
-                              color: Colors.blueAccent,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600)),
-                      const SizedBox(height: 32),
-
-                      // Progress bar — REAL position/duration
-                      _ProgressBar(
-                        position: _position,
-                        duration: _duration,
-                        onSeek: (p) => _run(() => player.seekTo(p)),
-                      ),
-                      const SizedBox(height: 20),
-
-                      // Auto-skip countdown indicator
-                      if (player.isAutoSkipCountdownActive)
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: Colors.blueAccent.withOpacity(0.15),
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(color: Colors.blueAccent.withOpacity(0.5)),
-                          ),
-                          child: const Text(
-                            'Auto-playing next in 3s — skip or pause to stop',
-                            style: TextStyle(color: Colors.blueAccent, fontSize: 12),
+        final duration = player.duration;
+        return Scaffold(
+          backgroundColor: AppColors.background,
+          appBar: AppBar(
+            title: const Text('Now Playing'),
+            centerTitle: true,
+          ),
+          body: DecoratedBox(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Color(0xFF1DA85B),
+                  Color(0xFF0E2C1C),
+                  AppColors.background,
+                ],
+                stops: [0.0, 0.42, 0.78],
+              ),
+            ),
+            child: SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(24, 12, 24, 100),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    const SizedBox(height: 8),
+                    SourceChip(source: track.source),
+                    const SizedBox(height: 18),
+                    TrackArtwork(
+                      url: track.artworkUrl,
+                      size: 260,
+                      radius: 18,
+                    ),
+                    const SizedBox(height: 28),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                track.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: AppColors.text,
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                track.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Color(0xFFD6D6D6),
+                                  fontSize: 15,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                      const SizedBox(height: 30),
-
-                      // Controls
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
+                        const Icon(Icons.favorite_border,
+                            color: AppColors.muted, size: 24),
+                      ],
+                    ),
+                    const SizedBox(height: 26),
+                    _ProgressBar(
+                      player: player,
+                      fallbackDuration: duration,
+                      onSeek: (position) => _run(() => player.seekTo(position)),
+                    ),
+                    const SizedBox(height: 22),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _ControlButton(
+                          icon: Icons.skip_previous,
+                          tooltip: 'Restart',
+                          onPressed: () => _run(player.playPrevious),
+                        ),
+                        _ControlButton(
+                          icon: player.isPlaying
+                              ? Icons.pause
+                              : Icons.play_arrow,
+                          tooltip: player.isPlaying ? 'Pause' : 'Play',
+                          isPrimary: true,
+                          onPressed: () => _run(player.togglePlayPause),
+                        ),
+                        _ControlButton(
+                          icon: Icons.skip_next,
+                          tooltip: 'Next',
+                          onPressed: () => _run(player.skipCurrent),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 28),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: const Color(0x22FFFFFF),
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Row(
                         children: [
-                          IconButton(
-                            icon: const Icon(Icons.skip_previous, size: 34, color: Colors.white),
-                            onPressed: () => _run(player.playPrevious),
-                            tooltip: 'Previous',
-                          ),
-                          const SizedBox(width: 16),
-                          IconButton(
-                            icon: Icon(
-                              player.isPlaying ? Icons.pause : Icons.play_arrow,
-                              size: 44,
-                              color: Colors.white,
+                          const Icon(Icons.queue_music,
+                              color: AppColors.green, size: 20),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              '${player.queue.length} song(s) up next',
+                              style: const TextStyle(
+                                color: AppColors.muted,
+                                fontSize: 12,
+                              ),
                             ),
-                            onPressed: () => _run(player.togglePlayPause),
-                            tooltip: player.isPlaying ? 'Pause' : 'Play',
                           ),
-                          const SizedBox(width: 16),
-                          IconButton(
-                            icon: const Icon(Icons.skip_next, size: 34, color: Colors.white),
-                            onPressed: () => _run(player.skipCurrent),
-                            tooltip: 'Skip (immediate)',
+                          const Text(
+                            'AD-FREE',
+                            style: TextStyle(
+                              color: AppColors.greenDark,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.8,
+                            ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 40),
-
-                      // Queue button
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton.icon(
-                          icon: const Icon(Icons.queue_music, color: Colors.blueAccent),
-                          label: const Text('Queue',
-                              style: TextStyle(color: Colors.blueAccent)),
-                          onPressed: () {
-                            Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const QueueScreen()),
-                            );
-                          },
-                          style: OutlinedButton.styleFrom(
-                            side: const BorderSide(color: Colors.blueAccent),
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                            shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12)),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _artPlaceholder() => Container(
-        width: 260,
-        height: 260,
-        color: const Color(0xFF1A1A1A),
-        child: const Icon(Icons.music_note, size: 80, color: Colors.grey),
-      );
-
-  Widget _emptyState() => const Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.music_off, size: 64, color: Colors.grey),
-            SizedBox(height: 16),
-            Text('No track playing',
-                style: TextStyle(color: Colors.white, fontSize: 20)),
-            SizedBox(height: 8),
-            Text('Search for a song and tap to add it to your queue.',
-                style: TextStyle(color: Colors.grey),
-                textAlign: TextAlign.center),
-          ],
-        ),
-      );
-}
-
-class SmartDJBadge extends StatelessWidget {
-  final bool isSuggested;
-  const SmartDJBadge({super.key, required this.isSuggested});
-
-  @override
-  Widget build(BuildContext context) {
-    if (!isSuggested) return const SizedBox.shrink();
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.blueAccent.withOpacity(0.15),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.blueAccent.withOpacity(0.5)),
-      ),
-      child: const Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.auto_awesome, size: 14, color: Colors.blueAccent),
-          SizedBox(width: 6),
-          Text('✨ Suggested',
-              style: TextStyle(color: Colors.blueAccent, fontSize: 12, fontWeight: FontWeight.bold)),
-        ],
-      ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
 
-class _ProgressBar extends StatelessWidget {
-  final Duration position;
-  final Duration duration;
-  final ValueSetter<Duration> onSeek;
+class _ControlButton extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final bool isPrimary;
+  final Future<void> Function() onPressed;
 
-  const _ProgressBar({
-    required this.position,
-    required this.duration,
-    required this.onSeek,
+  const _ControlButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    this.isPrimary = false,
   });
 
   @override
   Widget build(BuildContext context) {
-    final double progress =
-        duration.inMilliseconds > 0
-            ? (position.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0)
-            : 0.0;
-
-    return Column(
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Text(_format(position), style: const TextStyle(color: Colors.grey, fontSize: 12)),
-            Text(_format(duration), style: const TextStyle(color: Colors.grey, fontSize: 12)),
-          ],
-        ),
-        const SizedBox(height: 8),
-        GestureDetector(
-          onHorizontalDragUpdate: (details) {
-            // Seek proportionally to drag position (simplified: use delta).
-            final delta = Duration(milliseconds: details.delta.dx.round());
-            onSeek(position + delta);
-          },
-          child: Stack(
-            children: [
-              Container(
-                height: 5,
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.2),
-                  borderRadius: BorderRadius.circular(3),
-                ),
-              ),
-              FractionallySizedBox(
-                alignment: Alignment.centerLeft,
-                widthFactor: progress,
-                child: Container(
-                  height: 5,
-                  decoration: BoxDecoration(
-                    color: Colors.blueAccent,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                ),
-              ),
-            ],
+    final size = isPrimary ? 72.0 : 54.0;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: () => unawaited(onPressed()),
+        borderRadius: BorderRadius.circular(999),
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color: isPrimary ? AppColors.green : const Color(0x22FFFFFF),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(
+            icon,
+            color: isPrimary ? Colors.black : AppColors.text,
+            size: isPrimary ? 34 : 26,
           ),
         ),
-      ],
+      ),
+    );
+  }
+}
+
+class _ProgressBar extends StatefulWidget {
+  final AudioPlayerService player;
+  final Duration fallbackDuration;
+  final Future<void> Function(Duration position) onSeek;
+
+  const _ProgressBar({
+    required this.player,
+    required this.fallbackDuration,
+    required this.onSeek,
+  });
+
+  @override
+  State<_ProgressBar> createState() => _ProgressBarState();
+}
+
+class _ProgressBarState extends State<_ProgressBar> {
+  Duration? _scrub;
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<Duration>(
+      stream: widget.player.positionStream,
+      initialData: Duration.zero,
+      builder: (context, snapshot) {
+        final duration = widget.fallbackDuration;
+        final maxMs = duration.inMilliseconds > 0
+            ? duration.inMilliseconds.toDouble()
+            : 1.0;
+        final position = _scrub ?? snapshot.data ?? Duration.zero;
+        final value = position.inMilliseconds.toDouble().clamp(0.0, maxMs);
+
+        return Column(
+          children: [
+            SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                activeTrackColor: AppColors.green,
+                inactiveTrackColor: const Color(0x55FFFFFF),
+                thumbColor: AppColors.green,
+                overlayColor: const Color(0x331DB954),
+                thumbShape:
+                    const RoundSliderThumbShape(enabledThumbRadius: 7),
+                overlayShape:
+                    const RoundSliderOverlayShape(overlayRadius: 16),
+              ),
+              child: Slider(
+                min: 0,
+                max: maxMs,
+                value: value,
+                onChanged: (v) {
+                  setState(
+                    () => _scrub = Duration(milliseconds: v.toInt()),
+                  );
+                },
+                onChangeEnd: (v) {
+                  setState(() => _scrub = null);
+                  unawaited(widget.onSeek(Duration(milliseconds: v.toInt())));
+                },
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(_format(position),
+                      style: const TextStyle(
+                          color: AppColors.muted, fontSize: 11)),
+                  Text(_format(duration),
+                      style: const TextStyle(
+                          color: AppColors.muted, fontSize: 11)),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
   String _format(Duration d) {
-    final seconds = d.inSeconds.remainder(60);
-    final minutes = d.inMinutes.remainder(60);
-    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+    final minutes = d.inMinutes;
+    final seconds = d.inSeconds % 60;
+    return '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 }

@@ -2,8 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:just_audio_background/just_audio_background.dart'
+    show MediaItem;
 
 import '../models/track.dart';
+import '../services/discord_presence_service.dart';
 import '../services/extractor_service.dart';
 import '../services/history_manager.dart';
 import '../services/temp_file_manager.dart';
@@ -27,11 +30,15 @@ class AudioPlayerService extends ChangeNotifier {
     required this.extractor,
     required this.history,
     required this.tempFiles,
-  });
+    required this.discord,
+  }) {
+    discord.bind(_snapshot);
+  }
 
   final ExtractorService extractor;
   final HistoryManager history;
   final TempFileManager tempFiles;
+  final DiscordPresenceService discord;
 
   final _player = AudioPlayer();
   final _queue = <Track>[];
@@ -57,6 +64,15 @@ class AudioPlayerService extends ChangeNotifier {
   Duration get duration => _player.duration ?? Duration.zero;
 
   bool get isAutoSkipCountdownActive => _autoSkipTimer != null && !_userIntervened;
+
+  PresenceSnapshot _snapshot() => PresenceSnapshot(
+        track: _currentTrack,
+        isPlaying: _player.playing,
+        position: _player.position,
+        duration: _player.duration ??
+            _currentTrack?.duration ??
+            Duration.zero,
+      );
 
   //--------------------------------------------------------------------------
   // Queue
@@ -87,6 +103,21 @@ class AudioPlayerService extends ChangeNotifier {
 
   void clearQueue() {
     _queue.clear();
+    notifyListeners();
+  }
+
+  /// Move a queued track to a new position (used by drag-to-reorder UI).
+  /// `newIndex` is already adjusted by Flutter's `onReorderItem` callback.
+  void moveTrackTo(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _queue.length) return;
+
+    var target = newIndex;
+    if (target < 0) target = 0;
+    if (target >= _queue.length) target = _queue.length - 1;
+    if (target == oldIndex) return;
+
+    final track = _queue.removeAt(oldIndex);
+    _queue.insert(target, track);
     notifyListeners();
   }
 
@@ -139,16 +170,28 @@ class AudioPlayerService extends ChangeNotifier {
     }
 
     try {
-      await _player.setUrl(
-        streamUrl,
-        headers: extractor.streamHeaders(track.source),
+      await _player.setAudioSource(
+        AudioSource.uri(
+          Uri.parse(streamUrl),
+          headers: extractor.streamHeaders(track.source),
+          tag: MediaItem(
+            id: track.id,
+            title: track.title,
+            artist: track.artist,
+            album: 'Kernl 2.0',
+            artUri: Uri.tryParse(track.artworkUrl ?? ''),
+            duration: track.duration.inMilliseconds > 0 ? track.duration : null,
+          ),
+        ),
         preload: false,
       );
       await _player.play();
     } catch (e, st) {
-      debugPrint('[AudioPlayerService] setUrl/play failed: $e\n$st');
+      debugPrint('[AudioPlayerService] setAudioSource/play failed: $e\n$st');
       rethrow;
     }
+
+    unawaited(discord.push());
 
     // Stream URL used ONCE — do not persist it.
     // Start listening to completion for this item (cancel previous listener first).
@@ -170,6 +213,7 @@ class AudioPlayerService extends ChangeNotifier {
       }
       _currentTrack = null;
       await _player.stop();
+      unawaited(discord.push());
       notifyListeners();
       return;
     }
@@ -191,12 +235,14 @@ class AudioPlayerService extends ChangeNotifier {
       await pause();
     } else {
       await _player.play();
+      unawaited(discord.push());
       notifyListeners();
     }
   }
 
   Future<void> pause() async {
     await _player.pause();
+    unawaited(discord.push());
     notifyListeners();
   }
 
@@ -217,6 +263,7 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> seekTo(Duration position) async {
     await _player.seek(position);
+    unawaited(discord.push());
   }
 
   //--------------------------------------------------------------------------

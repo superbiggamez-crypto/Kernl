@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../services/discord_presence_service.dart';
 import '../services/extractor_service.dart';
 import '../services/history_manager.dart';
 import '../services/temp_file_manager.dart';
+import 'app_theme.dart';
 
 /// Settings screen — real storage + quality controls.
 class SettingsScreen extends StatefulWidget {
@@ -17,10 +19,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final ExtractorService _extractor;
   late final TempFileManager _tempFiles;
   late final HistoryManager _history;
+  late final DiscordPresenceService _discord;
 
   final _clientIdController = TextEditingController();
-  // ignore: prefer_final_fields
-  bool _loadingClientId = false;
+  final _webhookController = TextEditingController();
+  final _buttonUrlController = TextEditingController(
+    text: DiscordPresenceService.defaultButtonUrl,
+  );
 
   @override
   void didChangeDependencies() {
@@ -28,153 +33,344 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _extractor = context.read<ExtractorService>();
     _tempFiles = context.read<TempFileManager>();
     _history = context.read<HistoryManager>();
+    _discord = context.read<DiscordPresenceService>();
     _clientIdController.text = _extractor.soundCloudClientId;
+    _webhookController.text = _discord.webhookUrl;
+    _buttonUrlController.text = _discord.buttonUrl;
   }
 
   @override
   void dispose() {
     _clientIdController.dispose();
+    _webhookController.dispose();
+    _buttonUrlController.dispose();
     super.dispose();
+  }
+
+  void _toast(String message, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: error ? AppColors.danger : AppColors.greenDark,
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   Future<void> _clearTempFiles() async {
     await _tempFiles.clearAllTempFiles();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Temporary files cleared')),
-    );
+    _toast('Temporary files cleared');
   }
 
   Future<void> _clearHistory() async {
     await _history.clearHistory();
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Play history cleared')),
-    );
+    _toast('Play history cleared');
   }
 
   void _saveClientId() {
     _extractor.soundCloudClientId = _clientIdController.text.trim();
     setState(() {});
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-            _extractor.soundCloudClientId.isEmpty
-                ? 'Client ID cleared'
-                : 'Client ID saved'),
-      ),
+    _toast(_extractor.soundCloudClientId.isEmpty
+        ? 'Auto-detection enabled'
+        : 'Client ID saved');
+  }
+
+  Future<void> _saveDiscord() async {
+    final webhook = _webhookController.text.trim();
+    if (webhook.isNotEmpty && !webhook.startsWith('https://')) {
+      _toast('Webhook must be an https:// URL', error: true);
+      return;
+    }
+
+    await _discord.configure(
+      webhookUrl: webhook,
+      buttonUrl: _buttonUrlController.text.trim(),
     );
+    _toast(webhook.isEmpty ? 'Discord presence off' : 'Discord presence saved');
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings'), backgroundColor: Colors.black),
-      backgroundColor: Colors.black,
+      backgroundColor: AppColors.background,
+      appBar: AppBar(title: const Text('Settings')),
       body: ListView(
+        padding: const EdgeInsets.only(bottom: 100),
         children: [
-          const SizedBox(height: 16),
-          _sectionTitle('Audio'),
-          ListTile(
-            title: const Text('Audio quality',
-                style: TextStyle(color: Colors.white)),
-            subtitle: const Text('Preferred stream format (auto = best AAC/m4a)',
-                style: TextStyle(color: Colors.grey)),
-            trailing: DropdownButton<String>(
-              dropdownColor: const Color(0xFF1A1A1A),
-              value: _qualityLabel,
-              items: const [
-                DropdownMenuItem(value: 'auto', child: Text('Auto (best AAC)')),
-                DropdownMenuItem(value: 'high', child: Text('Highest bitrate')),
-                DropdownMenuItem(value: 'saver', child: Text('Data Saver')),
-              ],
-              onChanged: (v) {
-                final q = v == 'high'
-                    ? AudioQuality.high
-                    : v == 'saver'
-                        ? AudioQuality.dataSaver
-                        : AudioQuality.auto;
-                _extractor.quality = q;
-              },
-            ),
-          ),
-          const Divider(),
-
-          _sectionTitle('SoundCloud'),
-          ListTile(
-            title: const Text('SoundCloud Client ID (optional override)',
-                style: TextStyle(color: Colors.white)),
-            subtitle: const Text('Kernl auto-detects this. Leave blank unless detection fails.',
-                style: TextStyle(color: Colors.grey)),
-            trailing: SizedBox(
-              width: 200,
-              child: TextField(
-                controller: _clientIdController,
-                style: const TextStyle(color: Colors.white, fontSize: 12),
-                decoration: const InputDecoration(
-                  hintText: 'client_id',
-                  hintStyle: TextStyle(color: Colors.grey),
-                  isDense: true,
-                ),
+          const SizedBox(height: 8),
+          _sectionTitle('AUDIO'),
+          _card(
+            child: ListTile(
+              leading: const Icon(Icons.equalizer, color: AppColors.green),
+              title: const Text(
+                'Audio quality',
+                style: TextStyle(color: AppColors.text, fontSize: 14),
+              ),
+              subtitle: const Text(
+                'Auto always picks the best AAC/m4a stream',
+                style: TextStyle(color: AppColors.muted, fontSize: 11),
+              ),
+              trailing: DropdownButton<String>(
+                dropdownColor: AppColors.surfaceLight,
+                underline: const SizedBox.shrink(),
+                value: _qualityLabel,
+                items: const [
+                  DropdownMenuItem(value: 'auto', child: Text('Auto')),
+                  DropdownMenuItem(value: 'high', child: Text('High')),
+                  DropdownMenuItem(value: 'saver', child: Text('Data Saver')),
+                ],
+                onChanged: (value) {
+                  setState(() {
+                    _extractor.quality = value == 'high'
+                        ? AudioQuality.high
+                        : value == 'saver'
+                            ? AudioQuality.dataSaver
+                            : AudioQuality.auto;
+                  });
+                },
               ),
             ),
           ),
-          ListTile(
-            title: Text(_loadingClientId ? 'Saving...' : 'Save Client ID',
-                style: const TextStyle(color: Colors.blueAccent)),
-            onTap: _loadingClientId ? null : _saveClientId,
-          ),
-          const ListTile(
-            title: Text('How to get SoundCloud Client ID',
-                style: TextStyle(color: Colors.white, fontSize: 13)),
-            subtitle: Text('1. Open soundcloud.com in browser\n2. Open any song page\n3. Open DevTools (F12) → Network\n4. Play the song\n5. Look for a request with ?client_id= in URL\n6. Copy the client_id value',
-                style: TextStyle(color: Colors.grey, fontSize: 11)),
-            onTap: null,
-          ),
-          const Divider(),
 
-          _sectionTitle('Storage'),
-          ListTile(
-            title: const Text('Clear temporary files',
-                style: TextStyle(color: Colors.redAccent)),
-            subtitle: const Text('Delete all cached playback files',
-                style: TextStyle(color: Colors.grey)),
-            onTap: _clearTempFiles,
+          _sectionTitle('SOUNDCLOUD'),
+          _card(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.cloud, color: AppColors.green, size: 20),
+                      SizedBox(width: 10),
+                      Text(
+                        'Client ID (optional override)',
+                        style: TextStyle(
+                          color: AppColors.text,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Kernl auto-detects the current ID. Leave this blank unless detection fails.',
+                    style: TextStyle(color: AppColors.muted, fontSize: 11),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _clientIdController,
+                    style: const TextStyle(
+                        color: AppColors.text, fontSize: 12),
+                    decoration: InputDecoration(
+                      hintText: 'client_id (leave blank for auto-detect)',
+                      hintStyle: const TextStyle(color: AppColors.faint),
+                      filled: true,
+                      fillColor: AppColors.surfaceLight,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 12),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: AppColors.green),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.green,
+                        foregroundColor: Colors.black,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                      onPressed: _saveClientId,
+                      child: const Text('SAVE'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
-          ListTile(
-            title: const Text('Clear play history',
-                style: TextStyle(color: Colors.redAccent)),
-            subtitle: const Text('Reset Smart DJ learning data',
-                style: TextStyle(color: Colors.grey)),
-            onTap: _clearHistory,
-          ),
-          const Divider(),
 
-          _sectionTitle('About'),
-          const ListTile(
-            title: Text('Kernl 2.0', style: TextStyle(color: Colors.white)),
-            subtitle: Text('Personal ad-free music player — YouTube Music + SoundCloud',
-                style: TextStyle(color: Colors.grey)),
-            trailing: Text('v1.0'),
+          _sectionTitle('DISCORD PRESENCE'),
+          _card(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.forum_outlined,
+                          color: AppColors.green, size: 20),
+                      SizedBox(width: 10),
+                      Text(
+                        'Show what you play in Discord',
+                        style: TextStyle(
+                          color: AppColors.text,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Kernl 2.0 posts the song artwork, title and live progress, '
+                    'plus a "made by vor" button. Add a channel webhook; leave '
+                    'blank to turn it off.',
+                    style: TextStyle(color: AppColors.muted, fontSize: 11),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _webhookController,
+                    style: const TextStyle(
+                        color: AppColors.text, fontSize: 12),
+                    decoration: InputDecoration(
+                      hintText: 'https://discord.com/api/webhooks/...',
+                      hintStyle: const TextStyle(color: AppColors.faint),
+                      filled: true,
+                      fillColor: AppColors.surfaceLight,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 12),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: AppColors.green),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _buttonUrlController,
+                    style: const TextStyle(
+                        color: AppColors.text, fontSize: 12),
+                    decoration: InputDecoration(
+                      hintText: '"made by vor" button URL',
+                      hintStyle: const TextStyle(color: AppColors.faint),
+                      filled: true,
+                      fillColor: AppColors.surfaceLight,
+                      contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 12),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: AppColors.green),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppColors.green,
+                        foregroundColor: Colors.black,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                      onPressed: _saveDiscord,
+                      child: const Text('SAVE PRESENCE'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
+
+          _sectionTitle('STORAGE'),
+          _card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.delete_sweep,
+                      color: Color(0xFFFF8A80)),
+                  title: const Text('Clear temporary files',
+                      style: TextStyle(color: AppColors.text, fontSize: 14)),
+                  subtitle: const Text('Delete cached playback files',
+                      style: TextStyle(color: AppColors.muted, fontSize: 11)),
+                  onTap: _clearTempFiles,
+                ),
+                const Divider(height: 1, color: Color(0xFF2A2A2A)),
+                ListTile(
+                  leading: const Icon(Icons.history,
+                      color: Color(0xFFFF8A80)),
+                  title: const Text('Clear play history',
+                      style: TextStyle(color: AppColors.text, fontSize: 14)),
+                  subtitle: const Text('Reset Smart DJ learning data',
+                      style: TextStyle(color: AppColors.muted, fontSize: 11)),
+                  onTap: _clearHistory,
+                ),
+              ],
+            ),
+          ),
+
+          _sectionTitle('ABOUT'),
+          _card(
+            child: const ListTile(
+              leading: Icon(Icons.graphic_eq, color: AppColors.green),
+              title: Text('Kernl 2.0',
+                  style: TextStyle(color: AppColors.text, fontSize: 14)),
+              subtitle: Text(
+                'Ad-free YouTube Music + SoundCloud player',
+                style: TextStyle(color: AppColors.muted, fontSize: 11),
+              ),
+              trailing: Text(
+                'v1.0',
+                style: TextStyle(color: AppColors.faint, fontSize: 11),
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
         ],
       ),
     );
   }
 
   String get _qualityLabel {
-    final q = _extractor.quality;
-    return q == AudioQuality.high
+    final quality = _extractor.quality;
+    return quality == AudioQuality.high
         ? 'high'
-        : q == AudioQuality.dataSaver
+        : quality == AudioQuality.dataSaver
             ? 'saver'
             : 'auto';
   }
 
   Widget _sectionTitle(String title) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-        child: Text(title,
-            style: const TextStyle(
-                color: Colors.grey, fontSize: 12, fontWeight: FontWeight.w600)),
+        padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
+        child: Text(
+          title,
+          style: const TextStyle(
+            color: AppColors.green,
+            fontSize: 11,
+            fontWeight: FontWeight.w900,
+            letterSpacing: 1.2,
+          ),
+        ),
+      );
+
+  Widget _card({required Widget child}) => Container(
+        margin: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: AppColors.surface,
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: child,
       );
 }
