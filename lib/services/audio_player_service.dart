@@ -137,9 +137,9 @@ class AudioPlayerService extends ChangeNotifier {
         .where((t) => !(t.id == track.id && t.source == track.source))
         .toList();
 
+    // The current song lives in _currentTrack; the queue is strictly UP NEXT.
     _queue
       ..clear()
-      ..add(track)
       ..addAll(remaining);
     notifyListeners();
 

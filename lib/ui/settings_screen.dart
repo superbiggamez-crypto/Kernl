@@ -87,7 +87,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       webhookUrl: webhook,
       buttonUrl: _buttonUrlController.text.trim(),
     );
+    if (!mounted) return;
+    setState(() {});
     _toast(webhook.isEmpty ? 'Discord presence off' : 'Discord presence saved');
+  }
+
+  Future<void> _testDiscord() async {
+    final error = await _discord.test();
+    _toast(error == null ? 'Test message sent to Discord' : 'Discord error: $error',
+        error: error != null);
   }
 
   @override
@@ -230,6 +238,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     'blank to turn it off.',
                     style: TextStyle(color: AppColors.muted, fontSize: 11),
                   ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Icon(
+                        _discord.isEnabled
+                            ? Icons.check_circle
+                            : Icons.info_outline,
+                        size: 15,
+                        color: _discord.isEnabled
+                            ? AppColors.green
+                            : const Color(0xFFFFB74D),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        _discord.isEnabled
+                            ? 'Presence ON'
+                            : 'Presence OFF — add a webhook below',
+                        style: TextStyle(
+                          color: _discord.isEnabled
+                              ? AppColors.green
+                              : const Color(0xFFFFB74D),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 12),
                   TextField(
                     controller: _webhookController,
@@ -275,19 +310,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.green,
-                        foregroundColor: Colors.black,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(999),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                        onPressed: _testDiscord,
+                        child: const Text(
+                          'TEST',
+                          style: TextStyle(
+                            color: AppColors.muted,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       ),
-                      onPressed: _saveDiscord,
-                      child: const Text('SAVE PRESENCE'),
-                    ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.green,
+                          foregroundColor: Colors.black,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
+                        onPressed: _saveDiscord,
+                        child: const Text('SAVE PRESENCE'),
+                      ),
+                    ],
                   ),
                 ],
               ),

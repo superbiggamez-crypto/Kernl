@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../services/audio_player_service.dart';
+import '../services/discord_presence_service.dart';
 import 'app_theme.dart';
 
 /// Full now-playing screen: large artwork, source badge, real seek slider,
@@ -35,6 +36,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   Widget build(BuildContext context) {
     return Consumer<AudioPlayerService>(
       builder: (context, player, _) {
+        final discord = context.watch<DiscordPresenceService>();
         final track = player.currentTrack;
         if (track == null) {
           return Scaffold(
@@ -190,14 +192,29 @@ class _PlayerScreenState extends State<PlayerScreen> {
                               ),
                             ),
                           ),
-                          const Text(
-                            'AD-FREE',
-                            style: TextStyle(
-                              color: AppColors.greenDark,
-                              fontSize: 10,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.8,
-                            ),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              const Text(
+                                'AD-FREE',
+                                style: TextStyle(
+                                  color: AppColors.greenDark,
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.8,
+                                ),
+                              ),
+                              Text(
+                                discord.isEnabled ? 'DISCORD ON' : 'DISCORD OFF',
+                                style: TextStyle(
+                                  color: discord.isEnabled
+                                      ? AppColors.green
+                                      : AppColors.faint,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),

@@ -137,6 +137,49 @@ class DiscordPresenceService {
     }
   }
 
+  /// Sends a one-off verification message. Returns null on success.
+  Future<String?> test() async {
+    if (!isEnabled) return 'Add a Discord webhook first';
+
+    final payload = <String, dynamic>{
+      'username': 'Kernl 2.0',
+      'embeds': [
+        {
+          'title': 'Kernl 2.0',
+          'description': 'Discord presence connected ✅',
+          'color': 0x1DB954,
+        },
+      ],
+      'components': [
+        [
+          {
+            'type': 2,
+            'style': 5,
+            'label': 'made by vor',
+            'url': _buttonUrl,
+          },
+        ],
+      ],
+      'allowed_mentions': {'parse': []},
+    };
+
+    try {
+      final response = await http
+          .post(
+            Uri.parse(_webhookUrl),
+            headers: const {'Content-Type': 'application/json'},
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode >= 200 && response.statusCode < 300) {
+        return null;
+      }
+      return 'HTTP ${response.statusCode}';
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
   Map<String, dynamic> _buildPayload(PresenceSnapshot state, Track track) {
     final total = state.duration.inMilliseconds;
     final ratio = total > 0
