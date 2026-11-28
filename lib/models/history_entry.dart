@@ -6,6 +6,8 @@ class PlayHistoryEntry {
   final String title;
   final String artist;
   final String source;        // 'youtube' or 'soundcloud'
+  String? artworkUrl;         // cached artwork for "Jump back in"
+  int durationSeconds;        // cached duration for replaying from history
   int playCount;              // incremented when user listens to >= 80%
   DateTime lastPlayed;        // mutable — updated on each play
   bool completedPlay;         // true when song finished naturally
@@ -17,6 +19,8 @@ class PlayHistoryEntry {
     required this.title,
     required this.artist,
     required this.source,
+    this.artworkUrl,
+    this.durationSeconds = 0,
     this.playCount = 0,
     required this.lastPlayed,
     this.completedPlay = false,
@@ -29,6 +33,8 @@ class PlayHistoryEntry {
         'title': title,
         'artist': artist,
         'source': source,
+        'artworkUrl': artworkUrl,
+        'durationSeconds': durationSeconds,
         'playCount': playCount,
         'lastPlayed': lastPlayed.toIso8601String(),
         'completedPlay': completedPlay,
@@ -41,6 +47,8 @@ class PlayHistoryEntry {
         title: json['title'] as String,
         artist: json['artist'] as String,
         source: json['source'] as String,
+        artworkUrl: json['artworkUrl'] as String?,
+        durationSeconds: (json['durationSeconds'] as num?)?.toInt() ?? 0,
         playCount: (json['playCount'] as num).toInt(),
         lastPlayed: DateTime.parse(json['lastPlayed'] as String),
         completedPlay: json['completedPlay'] as bool? ?? false,

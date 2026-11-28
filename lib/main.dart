@@ -10,6 +10,7 @@ import 'services/extractor_service.dart';
 import 'services/history_manager.dart';
 import 'services/temp_file_manager.dart';
 import 'ui/app_theme.dart';
+import 'ui/home_screen.dart';
 import 'ui/player_screen.dart';
 import 'ui/queue_screen.dart';
 import 'ui/search_screen.dart';
@@ -18,7 +19,7 @@ import 'ui/settings_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Enables lock-screen controls + uninterrupted playback with the screen off.
+  // Lock-screen controls + uninterrupted playback with the screen off.
   await JustAudioBackground.init(
     androidNotificationChannelId: 'com.example.kernlflutter.audio',
     androidNotificationChannelName: 'Kernl playback',
@@ -86,31 +87,25 @@ class KernlApp extends StatelessWidget {
             bodyMedium: TextStyle(color: AppColors.text),
           ),
         ),
-        home: const HomeScreen(),
+        home: const AppShell(),
       ),
     );
   }
 }
 
-/// Spotify-style shell: full-page tabs, a persistent mini-player, and a
-/// bottom navigation bar.
-class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key});
+/// New app shell: immersive pages, floating mini-player, compact bottom nav.
+class AppShell extends StatefulWidget {
+  const AppShell({super.key});
 
   @override
-  State<HomeScreen> createState() => _HomeScreenState();
+  State<AppShell> createState() => _AppShellState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _AppShellState extends State<AppShell> {
   int _index = 0;
+  String _searchSeed = '';
+  int _searchNonce = 0;
   StreamSubscription<String>? _errorSubscription;
-
-  static const _pages = [
-    SearchScreen(),
-    PlayerScreen(),
-    QueueScreen(),
-    SettingsScreen(),
-  ];
 
   @override
   void initState() {
@@ -144,11 +139,31 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  void _quickSearch(String query) {
+    setState(() {
+      _searchSeed = query;
+      _searchNonce++;
+      _index = 1;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
-      body: IndexedStack(index: _index, children: _pages),
+      body: IndexedStack(
+        index: _index,
+        children: [
+          HomeScreen(
+            onSearchTap: () => setState(() => _index = 1),
+            onQuickSearch: _quickSearch,
+          ),
+          SearchScreen(key: ValueKey(_searchNonce), seed: _searchSeed),
+          const PlayerScreen(),
+          const QueueScreen(),
+          const SettingsScreen(),
+        ],
+      ),
       bottomNavigationBar: Consumer<AudioPlayerService>(
         builder: (context, player, _) {
           return Column(
@@ -159,13 +174,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 data: Theme.of(context).copyWith(
                   navigationBarTheme: NavigationBarThemeData(
                     backgroundColor: AppColors.background,
-                    indicatorColor: const Color(0x331DB954),
+                    indicatorColor: const Color(0x331ED760),
+                    surfaceTintColor: Colors.transparent,
                     iconTheme:
                         WidgetStateProperty.resolveWith<IconThemeData>((states) {
                       final selected = states.contains(WidgetState.selected);
                       return IconThemeData(
                         color: selected ? AppColors.green : AppColors.faint,
-                        size: selected ? 23 : 22,
+                        size: selected ? 22 : 21,
                       );
                     }),
                     labelTextStyle:
@@ -175,7 +191,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         color: selected ? AppColors.green : AppColors.faint,
                         fontSize: 10,
                         fontWeight:
-                            selected ? FontWeight.w800 : FontWeight.w500,
+                            selected ? FontWeight.w800 : FontWeight.w600,
                       );
                     }),
                   ),
@@ -188,6 +204,11 @@ class _HomeScreenState extends State<HomeScreen> {
                   labelBehavior:
                       NavigationDestinationLabelBehavior.alwaysShow,
                   destinations: const [
+                    NavigationDestination(
+                      icon: Icon(Icons.home_outlined),
+                      selectedIcon: Icon(Icons.home),
+                      label: 'Home',
+                    ),
                     NavigationDestination(
                       icon: Icon(Icons.search_outlined),
                       selectedIcon: Icon(Icons.search),
@@ -220,54 +241,61 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _miniPlayer(AudioPlayerService player) {
     final track = player.currentTrack!;
-    return Container(
-      decoration: const BoxDecoration(
-        color: AppColors.surfaceLight,
-        border: Border(top: BorderSide(color: Color(0xFF2A2A2A))),
-      ),
-      child: SafeArea(
-        top: false,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+      child: KernlCard(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        onTap: () => setState(() => _index = 2),
+        color: AppColors.surfaceRaised,
         child: Column(
-          mainAxisSize: MainAxisSize.min,
           children: [
             _miniProgress(player),
-            ListTile(
-              minVerticalPadding: 8,
-              leading: TrackArtwork(url: track.artworkUrl, size: 46, radius: 6),
-              title: Text(
-                track.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: AppColors.text,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                TrackArtwork(url: track.artworkUrl, size: 42, radius: 8),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        track.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppColors.text,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        track.artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 10,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              subtitle: Text(
-                track.artist,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: AppColors.muted, fontSize: 11),
-              ),
-              onTap: () => setState(() => _index = 1),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    icon: Icon(
-                      player.isPlaying ? Icons.pause : Icons.play_arrow,
-                      color: AppColors.green,
-                      size: 28,
-                    ),
-                    onPressed: () => _run(player.togglePlayPause),
+                IconButton(
+                  icon: Icon(
+                    player.isPlaying ? Icons.pause : Icons.play_arrow,
+                    color: AppColors.green,
+                    size: 26,
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.skip_next, color: AppColors.text),
-                    onPressed: () => _run(player.skipCurrent),
-                  ),
-                ],
-              ),
+                  onPressed: () => _run(player.togglePlayPause),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.skip_next,
+                      color: AppColors.text, size: 22),
+                  onPressed: () => _run(player.skipCurrent),
+                ),
+              ],
             ),
           ],
         ),
@@ -283,12 +311,15 @@ class _HomeScreenState extends State<HomeScreen> {
         final total = player.duration.inMilliseconds;
         final played = snapshot.data?.inMilliseconds ?? 0;
         final value = total > 0 ? (played / total).clamp(0.0, 1.0) : 0.0;
-        return SizedBox(
-          height: 2,
-          child: LinearProgressIndicator(
-            value: value,
-            backgroundColor: Colors.transparent,
-            valueColor: const AlwaysStoppedAnimation(AppColors.green),
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: SizedBox(
+            height: 3,
+            child: LinearProgressIndicator(
+              value: value,
+              backgroundColor: AppColors.divider,
+              valueColor: const AlwaysStoppedAnimation(AppColors.green),
+            ),
           ),
         );
       },

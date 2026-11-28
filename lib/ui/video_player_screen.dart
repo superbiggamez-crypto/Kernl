@@ -190,24 +190,48 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
 
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(
-        backgroundColor: AppColors.background,
-        elevation: 0,
-        title: const Text(
-          'WATCH',
-          style: TextStyle(
-            color: AppColors.text,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 1.4,
-          ),
-        ),
-      ),
       body: SafeArea(
         child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              Row(
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: AppColors.text),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  const Text(
+                    'WATCH',
+                    style: TextStyle(
+                      color: AppColors.text,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 1.8,
+                    ),
+                  ),
+                  const Spacer(),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: AppColors.surfaceLight,
+                      borderRadius: BorderRadius.circular(AppRadius.pill),
+                    ),
+                    child: const Text(
+                      'AD-FREE',
+                      style: TextStyle(
+                        color: AppColors.green,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
               if (_loading)
                 const AspectRatio(
                   aspectRatio: 16 / 9,
@@ -237,8 +261,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                   child: GestureDetector(
                     onTap: _toggle,
                     child: ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: VideoPlayer(video),
+                      borderRadius: BorderRadius.circular(AppRadius.medium),
+                      child: Container(
+                        color: Colors.black,
+                        child: VideoPlayer(video),
+                      ),
                     ),
                   ),
                 ),
@@ -293,33 +320,33 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    IconButton(
-                      onPressed: () => _seek(position - const Duration(seconds: 10)),
-                      icon: const Icon(Icons.replay_10, color: AppColors.muted),
-                      iconSize: 28,
+                    _VideoControl(
+                      icon: Icons.replay_10,
+                      onPressed: () =>
+                          _seek(position - const Duration(seconds: 10)),
                     ),
-                    const SizedBox(width: 12),
-                    Container(
-                      width: 64,
-                      height: 64,
-                      decoration: const BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: AppColors.green,
-                      ),
-                      child: IconButton(
-                        onPressed: _toggle,
-                        icon: Icon(
+                    const SizedBox(width: 18),
+                    GestureDetector(
+                      onTap: _toggle,
+                      child: Container(
+                        width: 68,
+                        height: 68,
+                        decoration: const BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: AppColors.green,
+                        ),
+                        child: Icon(
                           playing ? Icons.pause : Icons.play_arrow,
                           color: Colors.black,
                           size: 34,
                         ),
                       ),
                     ),
-                    const SizedBox(width: 12),
-                    IconButton(
-                      onPressed: () => _seek(position + const Duration(seconds: 10)),
-                      icon: const Icon(Icons.forward_10, color: AppColors.muted),
-                      iconSize: 28,
+                    const SizedBox(width: 18),
+                    _VideoControl(
+                      icon: Icons.forward_10,
+                      onPressed: () =>
+                          _seek(position + const Duration(seconds: 10)),
                     ),
                   ],
                 ),
@@ -327,6 +354,30 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _VideoControl extends StatelessWidget {
+  final IconData icon;
+  final VoidCallback onPressed;
+
+  const _VideoControl({required this.icon, required this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onPressed,
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        width: 48,
+        height: 48,
+        decoration: const BoxDecoration(
+          shape: BoxShape.circle,
+          color: Color(0x33FFFFFF),
+        ),
+        child: Icon(icon, color: AppColors.text, size: 24),
       ),
     );
   }

@@ -6,7 +6,7 @@ import '../services/history_manager.dart';
 import '../services/temp_file_manager.dart';
 import 'app_theme.dart';
 
-/// Settings screen — real storage + quality controls.
+/// Settings screen — grouped, compact, and consistent with the new shell.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
@@ -69,158 +69,219 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: AppColors.background,
-      appBar: AppBar(title: const Text('Settings')),
-      body: ListView(
-        padding: const EdgeInsets.only(bottom: 100),
-        children: [
-          const SizedBox(height: 8),
-          _sectionTitle('AUDIO'),
-          _card(
-            child: ListTile(
-              leading: const Icon(Icons.equalizer, color: AppColors.green),
-              title: const Text(
-                'Audio quality',
-                style: TextStyle(color: AppColors.text, fontSize: 14),
-              ),
-              subtitle: const Text(
-                'Auto always picks the best AAC/m4a stream',
-                style: TextStyle(color: AppColors.muted, fontSize: 11),
-              ),
-              trailing: DropdownButton<String>(
-                dropdownColor: AppColors.surfaceLight,
-                underline: const SizedBox.shrink(),
-                value: _qualityLabel,
-                items: const [
-                  DropdownMenuItem(value: 'auto', child: Text('Auto')),
-                  DropdownMenuItem(value: 'high', child: Text('High')),
-                  DropdownMenuItem(value: 'saver', child: Text('Data Saver')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.only(bottom: 100),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 4),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Settings',
+                      style: TextStyle(
+                        color: AppColors.text,
+                        fontSize: 28,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -0.8,
+                      ),
+                    ),
+                  ),
+                  const BrandMark(size: 36),
                 ],
-                onChanged: (value) {
-                  setState(() {
-                    _extractor.quality = value == 'high'
-                        ? AudioQuality.high
-                        : value == 'saver'
-                            ? AudioQuality.dataSaver
-                            : AudioQuality.auto;
-                  });
-                },
               ),
             ),
-          ),
 
-          _sectionTitle('SOUNDCLOUD'),
-          _card(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Row(
-                    children: [
-                      Icon(Icons.cloud, color: AppColors.green, size: 20),
-                      SizedBox(width: 10),
-                      Text(
-                        'Client ID (optional override)',
-                        style: TextStyle(
-                          color: AppColors.text,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ],
+            const SectionHeader(title: 'AUDIO'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: KernlCard(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.equalizer, color: AppColors.green),
+                  title: const Text(
+                    'Audio quality',
+                    style: TextStyle(
+                        color: AppColors.text,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700),
                   ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Kernl auto-detects the current ID. Leave this blank unless detection fails.',
+                  subtitle: const Text(
+                    'Auto picks the best AAC / m4a stream',
                     style: TextStyle(color: AppColors.muted, fontSize: 11),
                   ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _clientIdController,
-                    style: const TextStyle(
-                        color: AppColors.text, fontSize: 12),
-                    decoration: InputDecoration(
-                      hintText: 'client_id (leave blank for auto-detect)',
-                      hintStyle: const TextStyle(color: AppColors.faint),
-                      filled: true,
-                      fillColor: AppColors.surfaceLight,
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 12),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: BorderSide.none,
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: AppColors.green),
-                      ),
-                    ),
+                  trailing: DropdownButton<String>(
+                    dropdownColor: AppColors.surfaceRaised,
+                    underline: const SizedBox.shrink(),
+                    value: _qualityLabel,
+                    items: const [
+                      DropdownMenuItem(value: 'auto', child: Text('Auto')),
+                      DropdownMenuItem(value: 'high', child: Text('High')),
+                      DropdownMenuItem(
+                          value: 'saver', child: Text('Data Saver')),
+                    ],
+                    onChanged: (value) {
+                      setState(() {
+                        _extractor.quality = value == 'high'
+                            ? AudioQuality.high
+                            : value == 'saver'
+                                ? AudioQuality.dataSaver
+                                : AudioQuality.auto;
+                      });
+                    },
                   ),
-                  const SizedBox(height: 10),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.green,
-                        foregroundColor: Colors.black,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(999),
+                ),
+              ),
+            ),
+
+            const SectionHeader(title: 'SOUNDCLOUD'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: KernlCard(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.cloud, color: AppColors.green, size: 20),
+                        SizedBox(width: 10),
+                        Text(
+                          'Client ID override',
+                          style: TextStyle(
+                            color: AppColors.text,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Leave blank to auto-detect the current public ID.',
+                      style: TextStyle(color: AppColors.muted, fontSize: 11),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: _clientIdController,
+                      style: const TextStyle(
+                          color: AppColors.text, fontSize: 12),
+                      decoration: InputDecoration(
+                        hintText: 'client_id',
+                        hintStyle: const TextStyle(color: AppColors.faint),
+                        filled: true,
+                        fillColor: AppColors.surfaceLight,
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 12),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: const BorderSide(color: AppColors.divider),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(10),
+                          borderSide: const BorderSide(color: AppColors.green),
                         ),
                       ),
-                      onPressed: _saveClientId,
-                      child: const Text('SAVE'),
                     ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          _sectionTitle('STORAGE'),
-          _card(
-            child: Column(
-              children: [
-                ListTile(
-                  leading: const Icon(Icons.delete_sweep,
-                      color: Color(0xFFFF8A80)),
-                  title: const Text('Clear temporary files',
-                      style: TextStyle(color: AppColors.text, fontSize: 14)),
-                  subtitle: const Text('Delete cached playback files',
-                      style: TextStyle(color: AppColors.muted, fontSize: 11)),
-                  onTap: _clearTempFiles,
+                    const SizedBox(height: 10),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: PillButton(
+                        label: 'SAVE',
+                        icon: Icons.check,
+                        filled: true,
+                        compact: true,
+                        onPressed: _saveClientId,
+                      ),
+                    ),
+                  ],
                 ),
-                const Divider(height: 1, color: Color(0xFF2A2A2A)),
-                ListTile(
-                  leading: const Icon(Icons.history,
-                      color: Color(0xFFFF8A80)),
-                  title: const Text('Clear play history',
-                      style: TextStyle(color: AppColors.text, fontSize: 14)),
-                  subtitle: const Text('Reset play history and learning data',
-                      style: TextStyle(color: AppColors.muted, fontSize: 11)),
-                  onTap: _clearHistory,
-                ),
-              ],
+              ),
             ),
-          ),
 
-          _sectionTitle('ABOUT'),
-          _card(
-            child: const ListTile(
-              leading: Icon(Icons.graphic_eq, color: AppColors.green),
-              title: Text('Kernl 2.0',
-                  style: TextStyle(color: AppColors.text, fontSize: 14)),
-              subtitle: Text(
-                'Ad-free YouTube Music + SoundCloud player',
-                style: TextStyle(color: AppColors.muted, fontSize: 11),
-              ),
-              trailing: Text(
-                'v1.0',
-                style: TextStyle(color: AppColors.faint, fontSize: 11),
+            const SectionHeader(title: 'STORAGE'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: KernlCard(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  children: [
+                    ListTile(
+                      leading: const Icon(Icons.delete_sweep,
+                          color: Color(0xFFFF8A80)),
+                      title: const Text('Clear temporary files',
+                          style: TextStyle(
+                              color: AppColors.text,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700)),
+                      subtitle: const Text('Delete cached playback files',
+                          style: TextStyle(
+                              color: AppColors.muted, fontSize: 11)),
+                      onTap: _clearTempFiles,
+                    ),
+                    const Divider(height: 1, color: AppColors.divider),
+                    ListTile(
+                      leading: const Icon(Icons.history,
+                          color: Color(0xFFFF8A80)),
+                      title: const Text('Clear play history',
+                          style: TextStyle(
+                              color: AppColors.text,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700)),
+                      subtitle: const Text(
+                          'Reset jump-back-in and learning data',
+                          style: TextStyle(
+                              color: AppColors.muted, fontSize: 11)),
+                      onTap: _clearHistory,
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-          const SizedBox(height: 20),
-        ],
+
+            const SectionHeader(title: 'ABOUT'),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18),
+              child: KernlCard(
+                child: Row(
+                  children: const [
+                    BrandMark(size: 44),
+                    SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Kernl 2.0',
+                            style: TextStyle(
+                              color: AppColors.text,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w900,
+                            ),
+                          ),
+                          SizedBox(height: 3),
+                          Text(
+                            'Ad-free YouTube Music + SoundCloud player',
+                            style: TextStyle(
+                              color: AppColors.muted,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      'v1.0',
+                      style: TextStyle(color: AppColors.faint, fontSize: 11),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 20),
+          ],
+        ),
       ),
     );
   }
@@ -233,26 +294,4 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ? 'saver'
             : 'auto';
   }
-
-  Widget _sectionTitle(String title) => Padding(
-        padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
-        child: Text(
-          title,
-          style: const TextStyle(
-            color: AppColors.green,
-            fontSize: 11,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 1.2,
-          ),
-        ),
-      );
-
-  Widget _card({required Widget child}) => Container(
-        margin: const EdgeInsets.symmetric(horizontal: 12),
-        decoration: BoxDecoration(
-          color: AppColors.surface,
-          borderRadius: BorderRadius.circular(14),
-        ),
-        child: child,
-      );
 }

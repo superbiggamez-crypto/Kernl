@@ -58,6 +58,8 @@ class HistoryManager {
     required String source,
     required double listenPercent,
     required bool completedPlay,
+    String? artworkUrl,
+    int durationSeconds = 0,
   }) async {
     final prefs = await _prefsAsync;
     final all = await getHistory();
@@ -77,6 +79,8 @@ class HistoryManager {
       existing.lastPlayed = DateTime.now();
       existing.completedPlay = completedPlay;
       existing.listenPercent = listenPercent;
+      if (artworkUrl != null) existing.artworkUrl = artworkUrl;
+      if (durationSeconds > 0) existing.durationSeconds = durationSeconds;
       if (skippedEarly) existing.disliked = true;
     } else {
       all.add(PlayHistoryEntry(
@@ -84,6 +88,8 @@ class HistoryManager {
         title: title,
         artist: artist,
         source: source,
+        artworkUrl: artworkUrl,
+        durationSeconds: durationSeconds,
         playCount: incremented ? 1 : 0,
         lastPlayed: DateTime.now(),
         completedPlay: completedPlay,

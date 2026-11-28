@@ -17,223 +17,243 @@ class QueueScreen extends StatelessWidget {
 
         return Scaffold(
           backgroundColor: AppColors.background,
-          appBar: AppBar(
-            title: const Text('Queue'),
-            actions: [
-              if (queue.isNotEmpty)
-                TextButton(
-                  onPressed: player.clearQueue,
-                  child: const Text(
-                    'CLEAR',
-                    style: TextStyle(
-                      color: AppColors.muted,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-          body: Column(
-            children: [
-              if (current != null)
-                Container(
-                  margin: const EdgeInsets.fromLTRB(14, 12, 14, 4),
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 12, vertical: 10),
-                  decoration: BoxDecoration(
-                    color: AppColors.surfaceLight,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
+          body: SafeArea(
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 18, 18, 0),
                   child: Row(
                     children: [
-                      TrackArtwork(
-                        url: current.artworkUrl,
-                        size: 44,
-                        radius: 7,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'NOW PLAYING',
-                              style: TextStyle(
-                                color: AppColors.green,
-                                fontSize: 9,
-                                fontWeight: FontWeight.w900,
-                                letterSpacing: 1,
-                              ),
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              current.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: AppColors.text,
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
+                      const Expanded(
+                        child: Text(
+                          'Queue',
+                          style: TextStyle(
+                            color: AppColors.text,
+                            fontSize: 28,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: -0.8,
+                          ),
                         ),
                       ),
-                      IconButton(
-                        icon: Icon(
-                          player.isPlaying ? Icons.pause : Icons.play_arrow,
-                          color: AppColors.green,
+                      if (queue.isNotEmpty)
+                        PillButton(
+                          label: 'CLEAR',
+                          icon: Icons.delete_outline,
+                          compact: true,
+                          onPressed: player.clearQueue,
                         ),
-                        onPressed: () => _toggle(context, player),
+                    ],
+                  ),
+                ),
+
+                if (current != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(18, 16, 18, 0),
+                    child: KernlCard(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      child: Row(
+                        children: [
+                          TrackArtwork(
+                            url: current.artworkUrl,
+                            size: 46,
+                            radius: 8,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'NOW PLAYING',
+                                  style: TextStyle(
+                                    color: AppColors.green,
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 1.3,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  current.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: AppColors.text,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            icon: Icon(
+                              player.isPlaying
+                                  ? Icons.pause
+                                  : Icons.play_arrow,
+                              color: AppColors.green,
+                            ),
+                            onPressed: () => _toggle(context, player),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 20, 18, 8),
+                  child: Row(
+                    children: [
+                      const Text(
+                        'UP NEXT',
+                        style: TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.3,
+                        ),
+                      ),
+                      const Spacer(),
+                      Text(
+                        '${queue.length}',
+                        style: const TextStyle(
+                          color: AppColors.faint,
+                          fontSize: 12,
+                        ),
                       ),
                     ],
                   ),
                 ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
-                child: Row(
-                  children: [
-                    const Text(
-                      'UP NEXT',
-                      style: TextStyle(
-                        color: AppColors.muted,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: 1,
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      '${queue.length}',
-                      style: const TextStyle(
-                        color: AppColors.faint,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Expanded(
-                child: queue.isEmpty
-                    ? const Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.queue_music,
-                                size: 64, color: AppColors.faint),
-                            SizedBox(height: 12),
-                            Text(
-                              'Nothing up next',
-                              style: TextStyle(
-                                color: AppColors.text,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            SizedBox(height: 6),
-                            Text(
-                              'Tap a song while music is playing to add it here.',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                  color: AppColors.faint, fontSize: 12),
-                            ),
-                          ],
-                        ),
-                      )
-                    : ReorderableListView.builder(
-                        padding: const EdgeInsets.only(bottom: 90),
-                        itemCount: queue.length,
-                        onReorderItem: (oldIndex, newIndex) =>
-                            player.moveTrackTo(oldIndex, newIndex),
-                        itemBuilder: (context, index) {
-                          final track = queue[index];
-                          final nextUp = index == 0;
 
-                          return Card(
-                            key: ValueKey('${track.source}|${track.id}'),
-                            color: nextUp
-                                ? const Color(0x331DB954)
-                                : AppColors.surface,
-                            margin: const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 4),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: ListTile(
-                              leading: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  SizedBox(
-                                    width: 20,
-                                    child: Text(
-                                      '${index + 1}',
-                                      style: TextStyle(
-                                        color: nextUp
-                                            ? AppColors.green
-                                            : AppColors.faint,
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
+                Expanded(
+                  child: queue.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(28),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: const [
+                                Icon(Icons.queue_music,
+                                    size: 62, color: AppColors.faint),
+                                SizedBox(height: 12),
+                                Text(
+                                  'Nothing up next',
+                                  style: TextStyle(
+                                    color: AppColors.text,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w800,
                                   ),
-                                  TrackArtwork(
-                                    url: track.artworkUrl,
-                                    size: 44,
-                                    radius: 7,
-                                  ),
-                                ],
-                              ),
-                              title: Text(
-                                track.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: AppColors.text,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w600,
                                 ),
-                              ),
-                              subtitle: Row(
-                                children: [
-                                  if (nextUp)
-                                    const Text(
-                                      'NEXT  ',
-                                      style: TextStyle(
-                                        color: AppColors.green,
-                                        fontSize: 9,
-                                        fontWeight: FontWeight.w900,
-                                      ),
-                                    ),
-                                  Expanded(
-                                    child: Text(
-                                      track.artist,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: AppColors.muted,
-                                        fontSize: 11,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  SourceChip(source: track.source),
-                                ],
-                              ),
-                              trailing: IconButton(
-                                icon: const Icon(Icons.close,
-                                    color: AppColors.faint, size: 18),
-                                tooltip: 'Remove',
-                                onPressed: () =>
-                                    player.removeFromQueue(track),
-                              ),
-                              onTap: () => _playFromHere(context, player, index),
+                                SizedBox(height: 6),
+                                Text(
+                                  'Tap a song while music is playing to add it here.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: AppColors.faint, fontSize: 12),
+                                ),
+                              ],
                             ),
-                          );
-                        },
-                      ),
-              ),
-            ],
+                          ),
+                        )
+                      : ReorderableListView.builder(
+                          padding: const EdgeInsets.fromLTRB(10, 0, 10, 100),
+                          itemCount: queue.length,
+                          onReorderItem: (oldIndex, newIndex) =>
+                              player.moveTrackTo(oldIndex, newIndex),
+                          itemBuilder: (context, index) {
+                            final track = queue[index];
+                            final nextUp = index == 0;
+
+                            return Card(
+                              key: ValueKey('${track.source}|${track.id}'),
+                              color: nextUp
+                                  ? const Color(0x331ED760)
+                                  : AppColors.surface,
+                              elevation: 0,
+                              margin: const EdgeInsets.symmetric(
+                                  horizontal: 2, vertical: 4),
+                              shape: RoundedRectangleBorder(
+                                borderRadius:
+                                    BorderRadius.circular(AppRadius.medium),
+                              ),
+                              child: ListTile(
+                                minVerticalPadding: 10,
+                                leading: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    SizedBox(
+                                      width: 18,
+                                      child: Text(
+                                        '${index + 1}',
+                                        style: TextStyle(
+                                          color: nextUp
+                                              ? AppColors.green
+                                              : AppColors.faint,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w800,
+                                        ),
+                                      ),
+                                    ),
+                                    TrackArtwork(
+                                      url: track.artworkUrl,
+                                      size: 44,
+                                      radius: 8,
+                                    ),
+                                  ],
+                                ),
+                                title: Text(
+                                  track.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: AppColors.text,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                subtitle: Row(
+                                  children: [
+                                    if (nextUp)
+                                      const Text(
+                                        'NEXT  ',
+                                        style: TextStyle(
+                                          color: AppColors.green,
+                                          fontSize: 9,
+                                          fontWeight: FontWeight.w900,
+                                        ),
+                                      ),
+                                    Expanded(
+                                      child: Text(
+                                        track.artist,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: AppColors.muted,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    SourceChip(source: track.source),
+                                  ],
+                                ),
+                                trailing: IconButton(
+                                  icon: const Icon(Icons.close,
+                                      color: AppColors.faint, size: 18),
+                                  tooltip: 'Remove',
+                                  onPressed: () =>
+                                      player.removeFromQueue(track),
+                                ),
+                                onTap: () =>
+                                    _playFromHere(context, player, index),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
           ),
         );
       },

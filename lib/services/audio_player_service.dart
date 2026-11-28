@@ -416,6 +416,8 @@ class AudioPlayerService extends ChangeNotifier {
       source: track.source,
       listenPercent: percent.clamp(0, 100),
       completedPlay: completedPlay,
+      artworkUrl: track.artworkUrl,
+      durationSeconds: track.duration.inSeconds,
     );
   }
 
