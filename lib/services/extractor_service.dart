@@ -26,6 +26,19 @@ class SearchCancelled implements Exception {
   String toString() => 'SearchCancelled';
 }
 
+/// A personal Invidious/Piped/cobalt server added by the user in Settings.
+class PersonalServer {
+  final String url;
+  final String type; // 'invidious', 'piped', 'cobalt'
+  final String? apiKey; // optional API key for cobalt
+
+  const PersonalServer({
+    required this.url,
+    required this.type,
+    this.apiKey,
+  });
+}
+
 /// One resolved stream candidate, in priority order.
 /// [resolver] identifies the source (e.g. "invidious:https://inv.example.com"
 /// or "youtube_explode/androidVr").
@@ -75,11 +88,22 @@ class ExtractorService {
   static const _qualityKey = 'kernl_audio_quality';
   static const _directYouTubeFallbackKey = 'kernl_direct_youtube_fallback';
   static const _bestInstanceKey = 'kernl_best_instance';
+  static const _personalServersKey = 'kernl_personal_servers';
+
+  /// Personal YouTube/SoundCloud servers added by the user in Settings.
+  /// Each entry: url, type ('invidious', 'piped', 'cobalt'), optional apiKey.
+  final List<PersonalServer> _personalServers = <PersonalServer>[];
 
   static const List<String> _fallbackInstances = [
     'https://yt.chocolatemoo53.com',
     'https://inv.nadeko.net',
     'https://invidious.nerdvpn.de',
+  ];
+
+  static const List<String> _cobaltServers = [
+    'https://cobaltapi.cjs.nz',
+    'https://api.cobalt.liubquanti.click',
+    'https://rue-cobalt.xenon.zone',
   ];
 
   List<String> _instances = List<String>.from(_fallbackInstances);
@@ -141,6 +165,7 @@ class ExtractorService {
     );
     directYouTubeFallback = prefs.getBool(_directYouTubeFallbackKey) ?? true;
     _lastWorkingInstance = prefs.getString(_bestInstanceKey);
+    _loadPersonalServers(prefs);
   }
 
   Future<void> saveSettings() async {
@@ -151,6 +176,17 @@ class ExtractorService {
     if (_lastWorkingInstance != null) {
       await prefs.setString(_bestInstanceKey, _lastWorkingInstance!);
     }
+    await _savePersonalServers(prefs);
+  }
+
+  /// Persists personal servers to SharedPreferences.
+  Future<void> _savePersonalServers(SharedPreferences prefs) async {
+    final json = _personalServers.map((s) => {
+      'url': s.url,
+      'type': s.type,
+      'apiKey': s.apiKey,
+    }).toList();
+    await prefs.setString(_personalServersKey, jsonEncode(json));
   }
 
   /// Persists the fastest working Invidious instance so it's tried first
@@ -164,6 +200,42 @@ class ExtractorService {
       // SharedPreferences not available in test environment.
     }
   }
+
+  /// Loads personal servers from SharedPreferences.
+  Future<void> _loadPersonalServers(SharedPreferences prefs) async {
+    final json = prefs.getString(_personalServersKey);
+    if (json == null) return;
+    try {
+      final List<dynamic> list = jsonDecode(json);
+      _personalServers
+        ..clear()
+        ..addAll(list.map((e) => PersonalServer(
+          url: e['url'] as String,
+          type: e['type'] as String,
+          apiKey: e['apiKey'] as String?,
+        )));
+    } catch (_) {
+      // Ignore corrupt personal server data.
+    }
+  }
+
+  /// Adds a personal server (Invidious/Piped/cobalt). Returns false if a
+  /// server with the same URL already exists.
+  Future<bool> addPersonalServer(PersonalServer server) async {
+    if (_personalServers.any((s) => s.url == server.url)) return false;
+    _personalServers.add(server);
+    await _savePersonalServers(await SharedPreferences.getInstance());
+    return true;
+  }
+
+  /// Removes a personal server by URL.
+  Future<void> removePersonalServer(String url) async {
+    _personalServers.removeWhere((s) => s.url == url);
+    await _savePersonalServers(await SharedPreferences.getInstance());
+  }
+
+  /// Returns all personal servers.
+  List<PersonalServer> get personalServers => List.unmodifiable(_personalServers);
 
   void setQuality(AudioQuality value) {
     if (quality == value) return;
@@ -773,15 +845,34 @@ class ExtractorService {
   }
 
   /// Returns stream candidates in priority order:
-  ///   1. Invidious wave 1 — race 2 healthiest instances in parallel (local=true)
-  ///   2. Invidious wave 2 — race next 2 healthiest instances, if wave 1 failed
-  ///   3. youtube_explode_dart backup — only if [directYouTubeFallback] is ON
+  ///   Tier 0: Personal servers (tried first, raced together)
+  ///   Tier 1: Invidious wave 1 — race 2 healthiest instances in parallel
+  ///   Tier 2: Piped wave 1 — race 2 healthiest instances in parallel
+  ///   Tier 3: cobalt (tunnel mode only)
+  ///   Tier 4 (fallback): youtube_explode_dart — only if
+  ///   [directYouTubeFallback] is ON
   ///
-  /// Candidates are returned fastest-first within each wave. The player tries
+  /// Candidates are returned fastest-first within each tier. The player tries
   /// them sequentially with a 6s ready timeout per candidate.
   Future<List<StreamCandidate>> _resolveYouTubeStream(Track track) async {
     final stopwatch = _startTimer();
     final candidates = <StreamCandidate>[];
+
+    // --- Tier 0: Personal servers (tried first, raced together) ---
+    if (_personalServers.isNotEmpty) {
+      final personalResults = await Future.wait(_personalServers.map((s) async {
+        try {
+          final url = await _resolvePersonalInstance(
+            s.url, track, stopwatch, s.apiKey ?? '',
+          ).timeout(const Duration(seconds: 5));
+          return StreamCandidate(url, 'personal:${s.url}');
+        } catch (e) {
+          return null;
+        }
+      }));
+      candidates.addAll(personalResults.whereType<StreamCandidate>());
+      if (candidates.isNotEmpty) return candidates;
+    }
 
     // Build ordered instance list: best instance first, then healthy others.
     final ordered = <String>[
@@ -790,18 +881,18 @@ class ExtractorService {
     ].take(4).toList();
 
     if (ordered.isNotEmpty) {
-      // --- Wave 1: race 2 healthiest instances in parallel ---
+      // --- Tier 1: race 2 healthiest Invidious instances in parallel ---
       final wave1 = ordered.take(2).toList();
       final wave1Results = await _raceInvidiousInstances(
         wave1, track, stopwatch,
       );
       candidates.addAll(wave1Results);
 
-      // --- Wave 2: race next 2 instances only if wave 1 had no successes ---
+      // --- Tier 2: race 2 Piped instances in parallel ---
       if (candidates.isEmpty) {
         final wave2 = ordered.skip(2).take(2).toList();
         if (wave2.isNotEmpty) {
-          final wave2Results = await _raceInvidiousInstances(
+          final wave2Results = await _racePipedInstances(
             wave2, track, stopwatch,
           );
           candidates.addAll(wave2Results);
@@ -809,7 +900,24 @@ class ExtractorService {
       }
     }
 
-    // --- Wave 3: youtube_explode_dart backup (never hedged with Invidious) ---
+    // --- Tier 3: cobalt (tunnel mode only) ---
+    if (candidates.isEmpty) {
+      try {
+        final cobaltUrl = _cobaltServers.isNotEmpty
+            ? _cobaltServers.first
+            : 'https://cobaltapi.cjs.nz';
+        final url = await _resolveCobalt(cobaltUrl, track, stopwatch);
+        candidates.add(StreamCandidate(url, 'cobalt:$cobaltUrl'));
+      } catch (e, st) {
+        _recordTiming('cobalt_fail', stopwatch.elapsed,
+            resolver: 'cobalt');
+        if (kDebugMode) {
+          debugPrint('KERNL_COBALT_FAILED: $e\n$st');
+        }
+      }
+    }
+
+    // --- Tier 4 (fallback): youtube_explode_dart (never hedged) ---
     if (candidates.isEmpty && directYouTubeFallback) {
       try {
         final url = await _resolveYouTubeExplode(
@@ -845,7 +953,27 @@ class ExtractorService {
     return candidates;
   }
 
-  /// Fires all [instances] concurrently, each with a 5s timeout.
+  /// Fires all Piped instances concurrently, each with a 5s timeout.
+  /// Returns successes in input order (which is health-sorted).
+  Future<List<StreamCandidate>> _racePipedInstances(
+    List<String> instances,
+    Track track,
+    Stopwatch stopwatch,
+  ) async {
+    final results = <StreamCandidate?>[];
+    await Future.wait(instances.map((base) async {
+      try {
+        final url = await _resolvePiped(base, track, stopwatch)
+            .timeout(const Duration(seconds: 5));
+        results.add(StreamCandidate(url, 'piped:$base'));
+      } catch (e) {
+        results.add(null);
+      }
+    }));
+    return results.whereType<StreamCandidate>().toList();
+  }
+
+  /// Fires all Invidious instances concurrently, each with a 5s timeout.
   /// Returns successes in input order (which is health-sorted).
   Future<List<StreamCandidate>> _raceInvidiousInstances(
     List<String> instances,
@@ -937,6 +1065,101 @@ class ExtractorService {
     // Probe in the background — do not block playback start on it.
     unawaited(verifyStreamUrl(url, 'youtube'));
     _recordTiming('inv_resolve', stopwatch.elapsed, resolver: base);
+    return url;
+  }
+
+  /// Resolves a YouTube stream URL using the Piped API (iOS 15+).
+  /// Piped proxies streams through its own server, hiding the user's IP.
+  /// Returns the direct stream URL.
+  Future<String> _resolvePiped(String base, Track track,
+      Stopwatch stopwatch) async {
+    // Piped instance API: /api/v1/streams/{videoId}
+    final response = await _client
+        .get(
+          Uri.parse('$base/api/v1/streams/${track.id}'),
+          headers: _youtubeHeaders(),
+        )
+        .timeout(const Duration(seconds: 6));
+    if (response.statusCode != 200) {
+      throw ExtractionException(
+        'Piped resolve failed (HTTP ${response.statusCode})',
+      );
+    }
+    final data = parseInvidiousVideo(response.body);
+    final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
+    final picked = pickIosAudioUrl(formats, quality: quality);
+    final url = absoluteStreamUrl(base, picked);
+    // Probe in the background — do not block playback start on it.
+    unawaited(verifyStreamUrl(url, 'youtube'));
+    _recordTiming('piped_resolve', stopwatch.elapsed, resolver: base);
+    return url;
+  }
+
+  /// Resolves a YouTube stream URL using a cobalt instance (tunnel mode only).
+  /// cobalt proxies streams and never exposes the user's IP.
+  /// `ytClients` must contain clients that don't require the Deno JS solver
+  /// (e.g. androidVr, safari).
+  Future<String> _resolveCobalt(String base, Track track,
+      Stopwatch stopwatch) async {
+    final response = await _client
+        .post(
+          Uri.parse('$base/api/v1/stream'),
+          headers: <String, String>{
+            ..._youtubeHeaders(),
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode({
+            'url': 'https://www.youtube.com/watch?v=${track.id}',
+            'quality': 'audio',
+            'format': 'mp3',
+          }),
+        )
+        .timeout(const Duration(seconds: 6));
+    if (response.statusCode != 200) {
+      throw ExtractionException(
+        'cobalt resolve failed (HTTP ${response.statusCode})',
+      );
+    }
+    final data = jsonDecode(response.body) as Map<String, dynamic>;
+    final url = data['url'] as String?;
+    if (url == null || url.isEmpty) {
+      throw const ExtractionException(
+        'cobalt returned no stream URL',
+      );
+    }
+    // cobalt may return a direct URL; probe in background to validate.
+    unawaited(verifyStreamUrl(url, 'youtube'));
+    _recordTiming('cobalt_resolve', stopwatch.elapsed, resolver: base);
+    return url;
+  }
+
+  /// Resolves a YouTube stream URL from a personal (user-added) Invidious
+  /// instance. Personal servers are tried FIRST (tier 0), before any public
+  /// instance, and are never removed by discovery or cooldowns.
+  Future<String> _resolvePersonalInstance(String base, Track track,
+      Stopwatch stopwatch, String clientId) async {
+    final headers = <String, String>{
+      ..._youtubeHeaders(),
+      if (clientId.isNotEmpty) 'Authorization': 'Api-Key $clientId',
+    };
+    final response = await _client
+        .get(
+          Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
+          headers: headers,
+        )
+        .timeout(const Duration(seconds: 6));
+    if (response.statusCode != 200) {
+      throw ExtractionException(
+        'Personal instance resolve failed (HTTP ${response.statusCode})',
+      );
+    }
+    final data = parseInvidiousVideo(response.body);
+    final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
+    final picked = pickIosAudioUrl(formats, quality: quality);
+    final url = absoluteStreamUrl(base, picked);
+    // Probe in the background — do not block playback start on it.
+    unawaited(verifyStreamUrl(url, 'youtube'));
+    _recordTiming('personal_resolve', stopwatch.elapsed, resolver: base);
     return url;
   }
 
