@@ -18,10 +18,12 @@ import 'widgets/track_tile.dart';
 
 class LibraryScreen extends StatefulWidget {
   final ImportService importService;
+  final ValueChanged<Track> onOpenArtist;
 
   const LibraryScreen({
     super.key,
     required this.importService,
+    required this.onOpenArtist,
   });
 
   @override
@@ -195,6 +197,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               onPlayNow: () => _play(track),
                               onPlayNext: () => player.queueNext(track),
                               onAddToQueue: () => player.enqueue(track),
+                              onOpenArtist: track.source == 'youtube'
+                                  ? () => widget.onOpenArtist(track)
+                                  : null,
                             );
                           },
                         );

@@ -60,8 +60,29 @@ class MiniPlayer extends StatelessWidget {
                 height: 58,
                 margin: const EdgeInsets.symmetric(horizontal: 8),
                 decoration: BoxDecoration(
-                  color: tint,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      tint,
+                      Color.alphaBlend(
+                        AppColors.highlight.withOpacity(0.55),
+                        tint,
+                      ),
+                    ],
+                  ),
                   borderRadius: BorderRadius.circular(AppRadius.card),
+                  border: Border.all(
+                    color: Colors.white.withOpacity(0.08),
+                    width: 0.5,
+                  ),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.28),
+                      blurRadius: 18,
+                      offset: const Offset(0, 8),
+                    ),
+                  ],
                 ),
                 child: Stack(
                   children: [

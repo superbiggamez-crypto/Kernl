@@ -25,6 +25,7 @@ import 'services/media_session_service.dart';
 import 'services/playlist_storage.dart';
 import 'services/temp_file_manager.dart';
 import 'ui/app_theme.dart';
+import 'ui/artist_screen.dart';
 import 'ui/home_screen.dart';
 import 'ui/library_screen.dart';
 import 'ui/player_screen.dart';
@@ -191,8 +192,8 @@ class _KernlAppState extends State<KernlApp> {
     super.initState();
     _errorSubscription = widget.player.errorStream.listen(_showError);
     widget.player.addListener(_onPlayerChangedForFeatures);
-    _quickActionSub = KernlFeatures.instance.quickActionSelected
-        .listen(_handleQuickAction);
+    _quickActionSub =
+        KernlFeatures.instance.quickActionSelected.listen(_handleQuickAction);
     _spotlightSub =
         KernlFeatures.instance.spotlightOpened.listen(_handleSpotlightOpen);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -242,7 +243,9 @@ class _KernlAppState extends State<KernlApp> {
       SnackBar(
         content: Row(
           children: [
-            Text(isUrl ? 'Open link from clipboard? ' : 'Search clipboard text? '),
+            Text(isUrl
+                ? 'Open link from clipboard? '
+                : 'Search clipboard text? '),
             TextButton(
               onPressed: () {
                 ScaffoldMessenger.of(context).hideCurrentSnackBar();
@@ -256,7 +259,8 @@ class _KernlAppState extends State<KernlApp> {
             ),
             const SizedBox(width: 8),
             TextButton(
-              onPressed: () => ScaffoldMessenger.of(context).hideCurrentSnackBar(),
+              onPressed: () =>
+                  ScaffoldMessenger.of(context).hideCurrentSnackBar(),
               child: const Text('Dismiss'),
             ),
           ],
@@ -351,7 +355,8 @@ class _KernlAppState extends State<KernlApp> {
         player.isPlaying &&
         total > Duration.zero) {
       final remaining = total - player.position;
-      if (remaining > Duration.zero && remaining <= const Duration(seconds: 30)) {
+      if (remaining > Duration.zero &&
+          remaining <= const Duration(seconds: 30)) {
         final key = '${track.source}|${track.id}|${next.source}|${next.id}';
         if (key != _notifiedKey) {
           _notifiedKey = key;
@@ -367,7 +372,8 @@ class _KernlAppState extends State<KernlApp> {
     } else if (!player.isPlaying || track == null) {
       unawaited(KernlFeatures.instance.notifications.cancelNextTrack());
     }
-    unawaited(KernlFeatures.instance.restoration.savePlayerPosition(player.position));
+    unawaited(
+        KernlFeatures.instance.restoration.savePlayerPosition(player.position));
   }
 
   void _handleQuickAction(String action) {
@@ -472,9 +478,8 @@ class _KernlAppState extends State<KernlApp> {
       label: track == null
           ? 'No track playing'
           : '${track.displayTitle} by ${track.displayArtist}',
-      onPlayPause: track == null
-          ? null
-          : () => unawaited(player.togglePlayPause()),
+      onPlayPause:
+          track == null ? null : () => unawaited(player.togglePlayPause()),
       onNext: track == null ? null : () => unawaited(player.skipCurrent()),
       onOpenQueue: track == null ? null : _openQueue,
       child: MiniPlayer(
@@ -519,6 +524,37 @@ class _KernlAppState extends State<KernlApp> {
     );
   }
 
+  Future<void> _openArtist(Track track) async {
+    if (track.source != 'youtube' || !mounted) return;
+    final navigator = _activeNavigator;
+    if (navigator == null) return;
+    var channelId = track.artistId;
+    if (channelId.isEmpty) {
+      channelId = await context.read<ExtractorService>().resolveArtistId(
+                track.displayArtist,
+              ) ??
+          '';
+    }
+    if (!mounted) return;
+    if (channelId.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Artist page is unavailable right now.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+    await navigator.push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ArtistScreen(
+          channelId: channelId,
+          initialName: track.displayArtist,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openQueue() async {
     final navigator = _activeNavigator;
     if (navigator == null) return;
@@ -548,6 +584,10 @@ class _KernlAppState extends State<KernlApp> {
               Navigator.of(sheetContext).pop();
               unawaited(_openVideo(track));
             },
+            onOpenArtist: (track) {
+              Navigator.of(sheetContext).pop();
+              unawaited(_openArtist(track));
+            },
           ),
         ),
       ),
@@ -574,10 +614,12 @@ class _KernlAppState extends State<KernlApp> {
           key: ValueKey<String>('search_$_searchNonce'),
           seed: _searchSeed,
           onOpenVideo: _openVideo,
+          onOpenArtist: _openArtist,
         );
       default:
         page = LibraryScreen(
           importService: widget.importService,
+          onOpenArtist: _openArtist,
         );
     }
     return MaterialPageRoute<dynamic>(
@@ -687,10 +729,7 @@ class _KernlAppState extends State<KernlApp> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (hasTrack)
-                _miniPlayer(player)
-              else
-                const SizedBox(height: 4),
+              if (hasTrack) _miniPlayer(player) else const SizedBox(height: 4),
               Theme(
                 data: Theme.of(context).copyWith(
                   navigationBarTheme: NavigationBarThemeData(

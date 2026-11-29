@@ -46,7 +46,7 @@ class _HomeScreenState extends State<HomeScreen> {
     ('Live', Icons.radio, Color(0xFFE8115B), 'live'),
     ('Chill', Icons.spa_outlined, Color(0xFF27856A), 'lofi chill'),
     ('Remix', Icons.graphic_eq, Color(0xFFBA5D07), 'remix'),
-    ('SoundCloud', Icons.cloud_outlined, Color(0xFFFF7700), 'soundcloud'),
+    ('Indie', Icons.album_outlined, Color(0xFFBA5D07), 'indie music'),
   ];
 
   @override

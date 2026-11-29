@@ -9,7 +9,8 @@ import 'package:kernl/services/extractor_service.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('search returns tracks from both sources', () async {
+  test('search is YouTube-only and ignores SoundCloud', () async {
+    var soundCloudRequests = 0;
     final client = MockClient((request) async {
       final url = request.url.toString();
       if (url.contains('api.invidious.io/instances.json')) {
@@ -37,6 +38,7 @@ void main() {
         );
       }
       if (url.contains('api-v2.soundcloud.com/search/tracks')) {
+        soundCloudRequests++;
         return Response(
           jsonEncode({
             'collection': [
@@ -60,8 +62,11 @@ void main() {
 
     final results = await extractor.search('test');
     expect(results, isNotEmpty);
-    expect(results.map((track) => track.source), contains('youtube'));
-    expect(results.map((track) => track.source), contains('soundcloud'));
+    expect(
+      results.map((track) => track.source).toSet(),
+      equals(<String>{'youtube'}),
+    );
+    expect(soundCloudRequests, 0);
   });
 
   test('cancelling a search session stops stale requests', () async {

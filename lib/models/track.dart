@@ -8,6 +8,9 @@ class Track {
   final String title;
   final String artist;
 
+  /// Source channel ID (Invidious `authorId`). Used for artist pages.
+  final String artistId;
+
   /// Network artwork URL. May be null when the source provides no artwork.
   final String? artworkUrl;
 
@@ -24,6 +27,7 @@ class Track {
     required this.source,
     required this.title,
     required this.artist,
+    this.artistId = '',
     this.artworkUrl,
     this.streamUrl = '',
     required this.duration,
@@ -45,6 +49,7 @@ class Track {
         'source': source,
         'title': title,
         'artist': artist,
+        'artistId': artistId,
         'artworkUrl': artworkUrl,
         'duration': duration.inSeconds,
         'isSuggested': isSuggested,
@@ -57,6 +62,7 @@ class Track {
       source: source,
       title: (json['title'] as String?) ?? 'Untitled',
       artist: (json['artist'] as String?) ?? 'Unknown artist',
+      artistId: (json['artistId'] as String?) ?? '',
       artworkUrl: json['artworkUrl'] as String?,
       streamUrl: '',
       duration: Duration(seconds: (json['duration'] as num?)?.toInt() ?? 0),

@@ -16,6 +16,7 @@ class TrackTile extends StatefulWidget {
   final VoidCallback? onPlayNow;
   final VoidCallback? onPlayNext;
   final VoidCallback? onAddToQueue;
+  final VoidCallback? onOpenArtist;
   final VoidCallback? onWatch;
 
   const TrackTile({
@@ -28,6 +29,7 @@ class TrackTile extends StatefulWidget {
     this.onPlayNow,
     this.onPlayNext,
     this.onAddToQueue,
+    this.onOpenArtist,
     this.onWatch,
   });
 
@@ -85,11 +87,23 @@ class _TrackTileState extends State<TrackTile> {
                 Text('${_sourceLabel(widget.track.source)} • ',
                     style: AppFont.caption),
                 Expanded(
-                  child: Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppFont.caption,
+                  child: GestureDetector(
+                    onTap: widget.onOpenArtist == null
+                        ? null
+                        : () {
+                            HapticFeedback.selectionClick();
+                            widget.onOpenArtist!.call();
+                          },
+                    child: Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppFont.caption.copyWith(
+                        color: widget.onOpenArtist == null
+                            ? AppColors.secondaryText
+                            : AppColors.green,
+                      ),
+                    ),
                   ),
                 ),
                 if (widget.isQueued)
@@ -123,6 +137,8 @@ class _TrackTileState extends State<TrackTile> {
                     widget.onAddToQueue?.call();
                   case 'play':
                     widget.onPlayNow?.call();
+                  case 'artist':
+                    widget.onOpenArtist?.call();
                   case 'watch':
                     widget.onWatch?.call();
                 }
@@ -132,6 +148,11 @@ class _TrackTileState extends State<TrackTile> {
                 const PopupMenuItem(
                     value: 'queue', child: Text('Add to queue')),
                 const PopupMenuItem(value: 'play', child: Text('Play now')),
+                if (widget.onOpenArtist != null)
+                  const PopupMenuItem(
+                    value: 'artist',
+                    child: Text('Go to artist'),
+                  ),
                 if (widget.track.source == 'youtube' && widget.onWatch != null)
                   const PopupMenuItem(
                     value: 'watch',

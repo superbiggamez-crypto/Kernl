@@ -94,8 +94,7 @@ void main() {
       client.close();
     });
 
-    final candidates =
-        await extractor.resolveStreamUrlCandidates(_track());
+    final candidates = await extractor.resolveStreamUrlCandidates(_track());
 
     expect(candidates, hasLength(2));
     expect(candidates.first.resolver, contains(_fastHost));
@@ -113,12 +112,59 @@ void main() {
       client.close();
     });
 
-    final candidates =
-        await extractor.resolveStreamUrlCandidates(_track());
+    final candidates = await extractor.resolveStreamUrlCandidates(_track());
 
     expect(candidates, hasLength(2));
     expect(candidates.first.resolver, contains(_slowHost));
     expect(candidates.last.resolver, contains(_fastHost));
+  });
+
+  test('AAC wins a near-tie against a cobalt MP3 stream', () async {
+    final client = MockClient((request) async {
+      final url = request.url.toString();
+      if (url.contains('api.invidious.io/instances.json')) {
+        return http.Response('[]', 200);
+      }
+      if (request.method == 'POST' && request.url.host == 'mp3.example.com') {
+        return http.Response(
+          '{"url":"https://mp3.example.com/tunnel"}',
+          200,
+          headers: <String, String>{'content-type': 'application/json'},
+        );
+      }
+      if (request.url.path == '/api/v1/videos/abc123' &&
+          request.url.host == _slowHost) {
+        return http.Response(_videoJson(_slowHost), 200);
+      }
+      if (request.url.path == '/audio/$_slowHost.m4a' ||
+          request.url.path == '/tunnel') {
+        return _streamResponse();
+      }
+      return http.Response('unexpected $url', 500);
+    });
+    final extractor = ExtractorService(
+      client: client,
+      secretStore: _FakeSecrets(),
+    );
+    addTearDown(() {
+      extractor.dispose();
+      client.close();
+    });
+    await extractor.addPersonalServer(
+      PersonalServer(url: 'https://$_slowHost', type: 'invidious'),
+      validate: false,
+    );
+    await extractor.addPersonalServer(
+      PersonalServer(url: 'https://mp3.example.com', type: 'cobalt'),
+      validate: false,
+    );
+
+    final candidates = await extractor.resolveStreamUrlCandidates(_track());
+
+    expect(candidates, hasLength(2));
+    expect(candidates.first.resolver, contains(_slowHost));
+    expect(candidates.first.prefersAac, isTrue);
+    expect(candidates.last.prefersAac, isFalse);
   });
 
   test('verifyStreamUrl honours a custom timeout', () async {

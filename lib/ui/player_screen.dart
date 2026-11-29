@@ -24,11 +24,13 @@ import 'widgets/seek_bar.dart';
 class PlayerScreen extends StatelessWidget {
   final VoidCallback onOpenQueue;
   final ValueChanged<Track> onOpenVideo;
+  final ValueChanged<Track> onOpenArtist;
 
   const PlayerScreen({
     super.key,
     required this.onOpenQueue,
     required this.onOpenVideo,
+    required this.onOpenArtist,
   });
 
   @override
@@ -65,10 +67,19 @@ class PlayerScreen extends StatelessWidget {
           future: ArtworkPalette.instance.colorFor(track.artworkUrl),
           initialData: AppColors.highlight,
           builder: (context, palette) {
-            final tint = ArtworkPalette.instance.tint(
-              palette.data ?? AppColors.highlight,
-              0.62,
-            );
+            final base = palette.data ?? AppColors.highlight;
+            final tint = ArtworkPalette.instance.tint(base, 0.62);
+            final hsl = HSLColor.fromColor(base);
+            final deep = hsl
+                .withHue((hsl.hue + 12) % 360)
+                .withSaturation(0.52)
+                .withLightness(0.16)
+                .toColor();
+            final glow = hsl
+                .withHue((hsl.hue + 34) % 360)
+                .withSaturation(0.68)
+                .withLightness(0.42)
+                .toColor();
             return AnimatedContainer(
               duration: AppMotion.normal,
               curve: AppMotion.ease,
@@ -76,90 +87,118 @@ class PlayerScreen extends StatelessWidget {
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: [tint, AppColors.background],
-                  stops: const [0, 0.92],
+                  colors: [deep, tint, AppColors.background],
+                  stops: const [0, 0.46, 1],
                 ),
               ),
-              child: Scaffold(
-                backgroundColor: Colors.transparent,
-                resizeToAvoidBottomInset: false,
-                body: GestureDetector(
-                  onVerticalDragEnd: (details) {
-                    final velocity = details.primaryVelocity ?? 0;
-                    if (velocity > 420) Navigator.of(context).pop();
-                  },
-                  child: SafeArea(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20),
-                      child: Column(
-                        children: [
-                          _topBar(context, player),
-                          Expanded(
-                            child: _artwork(context, player, track),
+              child: Stack(
+                children: [
+                  Positioned(
+                    top: -140,
+                    left: -90,
+                    right: -90,
+                    child: IgnorePointer(
+                      child: Container(
+                        height: 340,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: RadialGradient(
+                            colors: [
+                              glow.withOpacity(0.34),
+                              Colors.transparent,
+                            ],
+                            stops: const [0, 0.72],
                           ),
-                          _metadata(track),
-                          Consumer<DjController>(
-                            builder: (context, dj, _) {
-                              if (!dj.isOn) return const SizedBox.shrink();
-                              return Padding(
-                                padding: const EdgeInsets.only(top: 4),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 10,
-                                        vertical: 3,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: AppColors.green.withOpacity(0.22),
-                                        borderRadius: BorderRadius.circular(999),
-                                      ),
-                                      child: Text(
-                                        dj.reason.isEmpty
-                                            ? '· Kernl DJ'
-                                            : '· Kernl DJ · ${dj.reason}',
-                                        style: AppFont.caption.copyWith(
-                                          color: AppColors.green,
-                                          fontSize: 11,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
-                          const DjCaption(),
-                          const SizedBox(height: 6),
-                          _status(context, player),
-                          if ((player.playbackError ?? '')
-                              .toLowerCase()
-                              .contains('busy'))
-                            BusyRetryBanner(
-                              extractor: context.read<ExtractorService>(),
-                            ),
-                          SeekBar(
-                            player: player,
-                            onSeek: (position) => player.seekTo(position),
-                          ),
-                          KernlVoiceOverActions(
-                            isPlaying: player.isPlaying,
-                            label: '${track.displayTitle} playback controls',
-                            onPlayPause: () =>
-                                unawaited(player.togglePlayPause()),
-                            onNext: () => unawaited(player.skipCurrent()),
-                            onOpenQueue: onOpenQueue,
-                            child: _controls(player),
-                          ),
-                          const SizedBox(height: 28),
-                          _bottomRow(context, player, track),
-                          const SizedBox(height: 10),
-                        ],
+                        ),
                       ),
                     ),
                   ),
-                ),
+                  Scaffold(
+                    backgroundColor: Colors.transparent,
+                    resizeToAvoidBottomInset: false,
+                    body: GestureDetector(
+                      onVerticalDragEnd: (details) {
+                        final velocity = details.primaryVelocity ?? 0;
+                        if (velocity > 420) Navigator.of(context).pop();
+                      },
+                      child: SafeArea(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 20),
+                          child: Column(
+                            children: [
+                              _topBar(context, player),
+                              Expanded(
+                                child: _artwork(context, player, track),
+                              ),
+                              _metadata(context, track),
+                              Consumer<DjController>(
+                                builder: (context, dj, _) {
+                                  if (!dj.isOn) return const SizedBox.shrink();
+                                  return Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: AppColors.green
+                                                .withOpacity(0.22),
+                                            borderRadius:
+                                                BorderRadius.circular(999),
+                                          ),
+                                          child: Text(
+                                            dj.reason.isEmpty
+                                                ? '· Kernl DJ'
+                                                : '· Kernl DJ · ${dj.reason}',
+                                            style: AppFont.caption.copyWith(
+                                              color: AppColors.green,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
+                              ),
+                              const DjCaption(),
+                              const SizedBox(height: 6),
+                              _status(context, player),
+                              if ((player.playbackError ?? '')
+                                  .toLowerCase()
+                                  .contains('busy'))
+                                BusyRetryBanner(
+                                  extractor: context.read<ExtractorService>(),
+                                ),
+                              SeekBar(
+                                player: player,
+                                onSeek: (position) => player.seekTo(position),
+                              ),
+                              KernlVoiceOverActions(
+                                isPlaying: player.isPlaying,
+                                label:
+                                    '${track.displayTitle} playback controls',
+                                onPlayPause: () =>
+                                    unawaited(player.togglePlayPause()),
+                                onNext: () => unawaited(player.skipCurrent()),
+                                onOpenQueue: onOpenQueue,
+                                child: _controls(player),
+                              ),
+                              const SizedBox(height: 28),
+                              _bottomRow(context, player, track),
+                              const SizedBox(height: 10),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             );
           },
@@ -237,11 +276,23 @@ class PlayerScreen extends StatelessWidget {
             child: AnimatedSwitcher(
               duration: AppMotion.normal,
               switchInCurve: AppMotion.ease,
-              child: CachedArtwork(
-                key: ValueKey<String>('${track.source}|${track.id}'),
-                url: track.artworkUrl,
-                size: size,
-                radius: AppRadius.medium,
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(AppRadius.medium),
+                  boxShadow: <BoxShadow>[
+                    BoxShadow(
+                      color: Colors.black.withOpacity(0.45),
+                      blurRadius: 36,
+                      offset: const Offset(0, 18),
+                    ),
+                  ],
+                ),
+                child: CachedArtwork(
+                  key: ValueKey<String>('${track.source}|${track.id}'),
+                  url: track.artworkUrl,
+                  size: size,
+                  radius: AppRadius.medium,
+                ),
               ),
             ),
           ),
@@ -250,7 +301,7 @@ class PlayerScreen extends StatelessWidget {
     );
   }
 
-  Widget _metadata(Track track) {
+  Widget _metadata(BuildContext context, Track track) {
     return Row(
       children: [
         Expanded(
@@ -270,11 +321,20 @@ class PlayerScreen extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 3),
-              Text(
-                track.displayArtist,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppFont.subtitle,
+              GestureDetector(
+                onTap: track.source == 'youtube'
+                    ? () => onOpenArtist(track)
+                    : null,
+                child: Text(
+                  track.displayArtist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppFont.subtitle.copyWith(
+                    color: track.source == 'youtube'
+                        ? AppColors.green
+                        : AppColors.secondaryText,
+                  ),
+                ),
               ),
             ],
           ),

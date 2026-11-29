@@ -4,8 +4,9 @@ KERNL is **proxy-only**. Audio is never fetched directly from YouTube or
 SoundCloud CDN hosts: `assertNotDirectYouTube(Uri)` rejects direct
 `youtube.com`, `googlevideo.com`, `sndcdn.com` and similar hosts before a stream
 URL is accepted. There is no direct `youtube_explode_dart` fallback and no
-setting that enables one. SoundCloud remains available for search/metadata;
-playback uses a YouTube equivalent resolved through the proxy tiers below.
+setting that enables one. Search and DJ discovery are YouTube-only; SoundCloud
+playlist import parsing still exists, but SoundCloud is never a search source
+or a playback tier.
 
 ## Tier order
 
@@ -22,8 +23,9 @@ compare real streams instead of blindly taking the first tier that answers:
 
 Every resolved URL then gets a short parallel range probe (1.2s budget). The
 fastest working stream is placed first in the candidate list; failed or slow
-probes sink behind it. Results are cached for 8 minutes so only the first play
-of a track pays this cost. A failed personal server is skipped for **2 minutes**
+probes sink behind it. When two streams are within 120ms, AAC-LC in MP4 wins
+over a cobalt MP3 transcode. Results are cached for 8 minutes so only the first
+play of a track pays this cost. A failed personal server is skipped for **2 minutes**
 but is never removed by discovery or cooldown. cobalt servers that ask for
 authentication are excluded for the lifetime of the app session.
 
@@ -71,6 +73,19 @@ instance lists found no faster replacement for the seeds above:
 If a cobalt instance returns `error.api.header.accept`, the caller is sending a
 generic browser `Accept` value. KERNL overrides it to exactly
 `application/json`.
+
+## Discovery and artist pages
+
+- Search uses only Invidious video results. The **Songs** tab applies a strict
+  filter: official videos, VEVO uploads, live performances, karaoke, shorts,
+  trailers and spoken uploads stay out; official audio, lyrics and normal-length
+  uploads remain.
+- Tapping an artist name on a result, in the queue or in the full player opens a
+  Spotify-style artist page backed by `/api/v1/channels/{id}` and
+  `/api/v1/channels/{id}/videos`. Only the same songs-only filter is shown, so
+  you can pick a track the artist actually uploaded.
+- A channel ID is carried from search results. Older tracks without one resolve
+  it on demand via `/api/v1/search?...&type=channel`.
 
 ## Hosting notes
 

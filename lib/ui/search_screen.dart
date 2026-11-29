@@ -19,11 +19,13 @@ import 'widgets/track_tile.dart';
 class SearchScreen extends StatefulWidget {
   final String seed;
   final ValueChanged<Track> onOpenVideo;
+  final ValueChanged<Track> onOpenArtist;
 
   const SearchScreen({
     super.key,
     this.seed = '',
     required this.onOpenVideo,
+    required this.onOpenArtist,
   });
 
   @override
@@ -56,7 +58,12 @@ class _SearchScreenState extends State<SearchScreen> {
     ('Remixes', Icons.graphic_eq, Color(0xFFBA5D07), 'remix'),
     ('Rick Astley', Icons.music_note, Color(0xFFE8115B), 'Rick Astley'),
     ('Live sessions', Icons.mic_none, Color(0xFF8D67AB), 'live session'),
-    ('SoundCloud', Icons.cloud_outlined, Color(0xFFFF7700), 'soundcloud'),
+    (
+      'New releases',
+      Icons.new_releases_outlined,
+      Color(0xFF4A90E2),
+      'new music'
+    ),
   ];
 
   @override
@@ -134,7 +141,7 @@ class _SearchScreenState extends State<SearchScreen> {
         _songs = <Track>[];
         _videos = <Track>[];
         _filter = 0;
-        _pendingSearches = 3;
+        _pendingSearches = 2;
         _searchErrors.clear();
       });
     }
@@ -147,12 +154,6 @@ class _SearchScreenState extends State<SearchScreen> {
       generation,
       songs: true,
       sourceName: 'YouTube',
-    ));
-    unawaited(_collect(
-      extractor.searchSoundCloud(term),
-      generation,
-      songs: true,
-      sourceName: 'SoundCloud',
     ));
     unawaited(_collect(
       extractor.searchYouTubeMusic('$term official video'),
@@ -191,7 +192,7 @@ class _SearchScreenState extends State<SearchScreen> {
     } finally {
       if (mounted && generation == _generation) {
         setState(() {
-          _pendingSearches = (_pendingSearches - 1).clamp(0, 3);
+          _pendingSearches = (_pendingSearches - 1).clamp(0, 2);
           _searching = _pendingSearches > 0;
         });
       }
@@ -227,9 +228,7 @@ class _SearchScreenState extends State<SearchScreen> {
       case 2:
         return _videos;
       default:
-        final songIds = _songs
-            .map((t) => '${t.source}|${t.id}')
-            .toSet();
+        final songIds = _songs.map((t) => '${t.source}|${t.id}').toSet();
         return <Track>[
           ..._songs,
           ..._videos.where((v) => !songIds.contains('${v.source}|${v.id}')),
@@ -569,6 +568,9 @@ class _SearchScreenState extends State<SearchScreen> {
               onPlayNow: () => _play(track),
               onPlayNext: () => _playNext(track),
               onAddToQueue: () => _addToQueue(track),
+              onOpenArtist: track.source == 'youtube'
+                  ? () => widget.onOpenArtist(track)
+                  : null,
               onWatch: track.source == 'youtube'
                   ? () => widget.onOpenVideo(track)
                   : null,
