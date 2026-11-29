@@ -53,6 +53,17 @@ Future<void> main() async {
   await logoFile.writeAsBytes(logoData.buffer.asUint8List());
   KernlAudioHandler.logoFilePath = logoFile.path;
 
+  // Handle incoming kernl:// URLs (e.g. kernl://play?id=..., kernl://import?url=...)
+  final urlController = StreamController<String>.broadcast();
+  final urlChannel = MethodChannel('com.kernl.url_handler');
+  urlChannel.setMethodCallHandler((call) async {
+    if (call.method == 'onUrl') {
+      urlController.add(call.arguments as String);
+      return null;
+    }
+    return null;
+  });
+
   final history = HistoryManager.instance;
   final storage = PlaylistStorage.instance;
   final importService = ImportService(
@@ -95,6 +106,7 @@ Future<void> main() async {
         player: player,
         tempFiles: tempFiles,
         importService: importService,
+        urlController: urlController,
       ),
     ),
   );
@@ -106,6 +118,7 @@ class KernlApp extends StatefulWidget {
   final AudioPlayerService player;
   final TempFileManager tempFiles;
   final ImportService importService;
+  final StreamController<String> urlController;
 
   const KernlApp({
     super.key,
@@ -114,6 +127,7 @@ class KernlApp extends StatefulWidget {
     required this.player,
     required this.tempFiles,
     required this.importService,
+    required this.urlController,
   });
 
   @override

@@ -19,6 +19,37 @@ import AVFoundation
       print("Kernl: Failed to set multichannel content: \(error)")
     }
 
+    // Handle kernl:// URLs
+    let channel = FlutterMethodChannel(
+      name: "com.kernl.url_handler",
+      binaryMessenger: self.registrar(forPlugin: "KernlUrlHandler")!.messenger()
+    )
+    channel.setMethodCallHandler { (call, result) in
+      if call.method == "getInitialUrl" {
+        if let url = launchOptions?[.url] as? URL {
+          result(url.absoluteString)
+        } else {
+          result(nil)
+        }
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  // Handle incoming URLs (e.g. kernl://play?id=...)
+  override func application(
+    _ app: UIApplication,
+    open url: URL,
+    options: [UIApplication.OpenURLOptionsKey: Any] = [:]
+  ) -> Bool {
+    let channel = FlutterMethodChannel(
+      name: "com.kernl.url_handler",
+      binaryMessenger: self.registrar(forPlugin: "KernlUrlHandler")!.messenger()
+    )
+    channel.invokeMethod("onUrl", arguments: url.absoluteString)
+    return true
   }
 }
