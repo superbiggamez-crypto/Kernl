@@ -10,6 +10,7 @@ import AVFoundation
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
     registerMediaPlatformViews(with: self.registrar)
+    registerSystemMonitorChannels(with: self.registrar)
 
     // Enable spatial audio (multichannel content) on iOS 15+ so that
     // AVPlayer's spatial audio / "Spatialize Stereo" works with AirPods.
