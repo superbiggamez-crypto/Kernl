@@ -47,6 +47,7 @@ class MockAudioPlayer implements AudioPlayerLike {
   ProcessingState _processingState = ProcessingState.idle;
   Duration _position = Duration.zero;
   Duration? _duration;
+  double _volume = 1.0;
 
   @override
   Stream<PlayerState> get playerStateStream => _stateController.stream;
@@ -76,7 +77,7 @@ class MockAudioPlayer implements AudioPlayerLike {
   double get speed => 1.0;
 
   @override
-  double get volume => 1.0;
+  double get volume => _volume;
 
   @override
   Future<void> setSpeed(double speed) async {}
@@ -127,7 +128,9 @@ class MockAudioPlayer implements AudioPlayerLike {
   Future<void> seekToPrevious() async {}
 
   @override
-  Future<void> setVolume(double volume) async {}
+  Future<void> setVolume(double volume) async {
+    _volume = volume;
+  }
 
   @override
   Future<void> dispose() async {
@@ -283,5 +286,29 @@ void main() {
     await Future.delayed(Duration.zero);
     await Future.delayed(Duration.zero);
     expect(player.currentTrack, a);
+  });
+
+  test('cancelling during sleep fade prevents later volume changes', () async {
+    await player.playNow(_track('sleep'));
+    await player.startSleepTimer(const Duration(milliseconds: 10));
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await player.cancelSleepTimer();
+
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+
+    expect(mockPlayer.volume, 1.0);
+    expect(mockPlayer.playing, isTrue);
+  });
+
+  test('stopping cancels a pending sleep timer before later playback', () async {
+    await player.playNow(_track('before-stop'));
+    await player.startSleepTimer(const Duration(milliseconds: 10));
+    await player.stop();
+    await player.playNow(_track('after-stop'));
+
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+
+    expect(mockPlayer.volume, 1.0);
+    expect(mockPlayer.playing, isTrue);
   });
 }

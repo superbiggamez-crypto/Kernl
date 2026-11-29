@@ -289,6 +289,7 @@ class AudioPlayerService extends ChangeNotifier {
   Timer? _readyTimer;
   Completer<void>? _readyCompleter;
   Timer? _sleepTimer;
+  int _sleepTimerGeneration = 0;
 
   static const String _testStreamUrl =
       'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
@@ -939,34 +940,42 @@ class AudioPlayerService extends ChangeNotifier {
   /// Starts a sleep timer that fades out playback over 10 seconds and then stops.
   /// Passing Duration.zero cancels any existing sleep timer.
   Future<void> startSleepTimer(Duration duration) async {
+    final generation = ++_sleepTimerGeneration;
     _sleepTimer?.cancel();
     _sleepTimer = null;
     if (duration <= Duration.zero) return;
     _sleepTimer = Timer(duration, () async {
+      if (generation != _sleepTimerGeneration) return;
       _sleepTimer = null;
       if (_transitioning) {
         await _settleDjTransition(keepIncoming: _djMetadataSwitched);
       }
+      if (generation != _sleepTimerGeneration) return;
       // Fade out over 10 seconds, then stop.
       final steps = 20;
       final stepDuration = Duration(seconds: 10) ~/ steps;
       final startVolume = _player.volume;
       for (int i = 1; i <= steps; i++) {
         await Future.delayed(stepDuration);
+        if (generation != _sleepTimerGeneration) return;
         await _player.setVolume(startVolume * (1.0 - i / steps));
       }
+      if (generation != _sleepTimerGeneration) return;
       await _player.setVolume(0);
+      if (generation != _sleepTimerGeneration) return;
       await stop();
     });
   }
 
   /// Cancels any active sleep timer.
   Future<void> cancelSleepTimer() async {
+    _sleepTimerGeneration++;
     _sleepTimer?.cancel();
     _sleepTimer = null;
   }
 
   Future<void> stop() async {
+    await cancelSleepTimer();
     if (_transitioning) {
       await _settleDjTransition(keepIncoming: false);
     }
@@ -1725,6 +1734,7 @@ class AudioPlayerService extends ChangeNotifier {
   Future<void> dispose() async {
     _playGeneration++;
     _intentGeneration++;
+    _sleepTimerGeneration++;
     _supposedToBePlaying = false;
     _readyTimer?.cancel();
     _stopDjTimer();
