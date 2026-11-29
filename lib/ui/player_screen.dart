@@ -12,6 +12,7 @@ import '../services/audio_player_service.dart';
 import '../services/dj/dj_controller.dart';
 import '../services/extractor_service.dart';
 import '../services/features/share_service.dart';
+import '../services/playlist_storage.dart';
 import 'app_theme.dart';
 import 'widgets/busy_retry_banner.dart';
 import 'widgets/features/voiceover_actions.dart';
@@ -394,7 +395,7 @@ class PlayerScreen extends StatelessWidget {
             ],
           ),
         ),
-        const _LikeButton(),
+        _LikeButton(track: track),
       ],
     );
   }
@@ -629,27 +630,96 @@ class PlayerScreen extends StatelessWidget {
 }
 
 class _LikeButton extends StatefulWidget {
-  const _LikeButton();
+  final Track track;
+
+  const _LikeButton({required this.track});
 
   @override
   State<_LikeButton> createState() => _LikeButtonState();
 }
 
 class _LikeButtonState extends State<_LikeButton> {
-  bool _liked = false;
+  bool? _liked;
+  bool _updating = false;
+  int _loadGeneration = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadLikeStatus();
+  }
+
+  @override
+  void didUpdateWidget(covariant _LikeButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.track.source != widget.track.source ||
+        oldWidget.track.id != widget.track.id) {
+      _liked = null;
+      _loadLikeStatus();
+    }
+  }
+
+  Future<void> _loadLikeStatus() async {
+    final generation = ++_loadGeneration;
+    try {
+      final liked = await context.read<PlaylistStorage>().isLiked(widget.track);
+      if (!mounted || generation != _loadGeneration) return;
+      setState(() => _liked = liked);
+    } catch (error, stackTrace) {
+      if (!mounted || generation != _loadGeneration) return;
+      debugPrint('Could not load liked state: $error\n$stackTrace');
+      setState(() => _liked = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not load liked songs.')),
+      );
+    }
+  }
+
+  Future<void> _toggleLiked() async {
+    final wasLiked = _liked;
+    if (wasLiked == null || _updating) return;
+    final liked = !wasLiked;
+    setState(() {
+      _liked = liked;
+      _updating = true;
+    });
+
+    try {
+      await context.read<PlaylistStorage>().setLiked(widget.track, liked);
+    } catch (error, stackTrace) {
+      debugPrint('Could not update liked state: $error\n$stackTrace');
+      if (mounted) {
+        setState(() => _liked = wasLiked);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not update liked songs.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _updating = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final liked = _liked ?? false;
     return IconButton(
-      tooltip: 'Like',
-      icon: Icon(
-        _liked ? Icons.favorite : Icons.favorite_border,
-        color: _liked ? AppColors.green : AppColors.secondaryText,
-      ),
-      onPressed: () {
-        HapticFeedback.lightImpact();
-        setState(() => _liked = !_liked);
-      },
+      tooltip: liked ? 'Remove from Liked Songs' : 'Like',
+      icon: _updating || _liked == null
+          ? const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : Icon(
+              liked ? Icons.favorite : Icons.favorite_border,
+              color: liked ? AppColors.green : AppColors.secondaryText,
+            ),
+      onPressed: _liked == null || _updating
+          ? null
+          : () {
+              HapticFeedback.lightImpact();
+              unawaited(_toggleLiked());
+            },
     );
   }
 }
