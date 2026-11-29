@@ -9,8 +9,10 @@ import 'package:provider/provider.dart';
 import '../models/playback_queue.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
+import '../services/dj/dj_controller.dart';
 import 'app_theme.dart';
 import 'widgets/artwork.dart';
+import 'widgets/dj_caption.dart';
 import 'widgets/seek_bar.dart';
 
 /// Full-screen now-playing surface. Opened by tapping the mini-player, and
@@ -92,6 +94,39 @@ class PlayerScreen extends StatelessWidget {
                             child: _artwork(context, player, track),
                           ),
                           _metadata(track),
+                          Consumer<DjController>(
+                            builder: (context, dj, _) {
+                              if (!dj.isOn) return const SizedBox.shrink();
+                              return Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.green.withOpacity(0.22),
+                                        borderRadius: BorderRadius.circular(999),
+                                      ),
+                                      child: Text(
+                                        dj.reason.isEmpty
+                                            ? '· Kernl DJ'
+                                            : '· Kernl DJ · ${dj.reason}',
+                                        style: AppFont.caption.copyWith(
+                                          color: AppColors.green,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                          const DjCaption(),
                           const SizedBox(height: 6),
                           _status(context, player),
                           SeekBar(

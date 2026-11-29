@@ -12,6 +12,7 @@ import '../services/audio_player_service.dart';
 import '../services/history_manager.dart';
 import 'app_theme.dart';
 import 'widgets/artwork.dart';
+import 'widgets/dj_orb.dart';
 import 'widgets/kernl_logo.dart';
 import 'widgets/shelf.dart';
 
@@ -162,6 +163,12 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ],
                     ),
+                  ),
+                ),
+                const SliverToBoxAdapter(
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(16, 10, 16, 0),
+                    child: DjOrb(),
                   ),
                 ),
                 const SliverToBoxAdapter(

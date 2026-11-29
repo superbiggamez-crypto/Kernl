@@ -1,0 +1,538 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../../models/track.dart';
+import '../audio_player_service.dart';
+import '../extractor_service.dart';
+import '../reco/queue_curator.dart';
+import 'ai_dj_curator.dart';
+import 'dj_candidate_provider.dart';
+import 'dj_config.dart';
+import 'dj_context.dart';
+import 'dj_memory.dart';
+import 'dj_prompts.dart';
+import 'dj_secret_service.dart';
+import 'dj_scripts.dart';
+import 'dj_voice.dart';
+import 'nim_client.dart';
+import 'offline_intent_parser.dart';
+
+enum DjState { off, starting, live, thinking, speaking, offline, error }
+
+class DjPick {
+  final Track track;
+  final String reason;
+
+  const DjPick(this.track, this.reason);
+}
+
+/// State machine and scheduler for the AI DJ. Exposed through Provider.
+class DjController extends ChangeNotifier {
+  DjController({
+    required this.player,
+    required this.extractor,
+    required this.config,
+    required this.secrets,
+    required this.memory,
+    NimClient? nim,
+    DjVoice? voice,
+    DjScripts? scripts,
+    QueueCurator? fallbackCurator,
+    Future<void> Function(double)? duckMusic,
+  })  : _scripts = scripts ?? DjScripts(),
+        _voice = voice ?? DeviceDjVoice(duckMusic: duckMusic),
+        _nim = nim ?? NimClient(secrets: secrets, config: config) {
+    _curator = AiDjCurator(
+      extractor: extractor,
+      nim: _nim,
+      config: config,
+      memory: memory,
+      fallback: fallbackCurator ?? RuleBasedCurator(extractor),
+    );
+    _candidateProvider = DjCandidateProvider(extractor);
+    player.addListener(_onPlayerChanged);
+    config.addListener(_onConfigChanged);
+  }
+
+  final AudioPlayerService player;
+  final ExtractorService extractor;
+  final DjConfig config;
+  final DjSecretService secrets;
+  final DjMemory memory;
+
+  final NimClient _nim;
+  final DjVoice _voice;
+  final DjScripts _scripts;
+  late final AiDjCurator _curator;
+  late final DjCandidateProvider _candidateProvider;
+
+  DjState _state = DjState.off;
+  String _status = 'Off';
+  String _caption = '';
+  String _reason = '';
+  double _voiceProgress = 0;
+  bool _voiceMuted = false;
+  bool _introShown = false;
+  int _songsSinceTalk = 0;
+  int _consecutiveFailures = 0;
+  DateTime? _lastAutomaticCall;
+  final List<DateTime> _callTimes = [];
+  final List<DateTime> _callsToday = [];
+  final List<DjPick> _buffer = [];
+  final List<String> _diagnostics = [];
+  Track? _lastPlayerTrack;
+  StreamSubscription<double>? _voiceProgressSub;
+
+  DjState get state => _state;
+  String get status => _status;
+  String get caption => _caption;
+  String get reason => _reason;
+  double get voiceProgress => _voiceProgress;
+  bool get voiceMuted => _voiceMuted;
+  bool get isOn => _state != DjState.off;
+  bool get isLive => _state == DjState.live || _state == DjState.speaking;
+  bool get introShown => _introShown;
+  List<DjPick> get picks => List.unmodifiable(_buffer);
+  List<String> get diagnostics => List.unmodifiable(_diagnostics);
+  List<DjMessage> get messages => memory.messages;
+  String get keyStatus => secrets.keyStatus;
+  bool get hasAiKey => secrets.hasKey;
+
+  int get callsThisHour {
+    final cutoff = DateTime.now().subtract(const Duration(hours: 1));
+    _callTimes.removeWhere((t) => t.isBefore(cutoff));
+    return _callTimes.length;
+  }
+
+  int get callsToday {
+    final now = DateTime.now();
+    _callsToday.removeWhere(
+      (t) => t.day != now.day || t.month != now.month || t.year != now.year,
+    );
+    return _callsToday.length;
+  }
+
+  double get averageResponseMs {
+    if (_diagnostics.isEmpty) return 0;
+    final values = _diagnostics
+        .where((d) => d.startsWith('CALL'))
+        .map((d) => int.tryParse(RegExp(r'(\d+)ms').firstMatch(d)?.group(1) ?? ''))
+        .whereType<int>()
+        .toList();
+    if (values.isEmpty) return 0;
+    return values.reduce((a, b) => a + b) / values.length;
+  }
+
+  Future<void> init() async {
+    await config.load();
+    await secrets.load();
+    await memory.load();
+    await _nim.loadKey();
+    await _voice.init();
+    if (config.voiceName.isEmpty && _voice is DeviceDjVoice) {
+      final best = await (_voice as DeviceDjVoice).bestEnglishVoice();
+      if (best != null) await config.update(() => config.voiceName = best);
+    }
+    await _applyVoiceConfig();
+    _voiceProgressSub = _voice.progress.listen((p) {
+      _voiceProgress = p;
+      notifyListeners();
+    });
+    _setState(secrets.hasKey ? DjState.off : DjState.offline,
+        secrets.hasKey ? 'Off' : 'Offline DJ');
+  }
+
+  Future<void> toggle() async {
+    if (isOn) {
+      await stop();
+    } else {
+      await start();
+    }
+  }
+
+  Future<void> start() async {
+    if (isOn) return;
+    await config.update(() => config.enabled = true);
+    _setState(DjState.starting, 'Starting…');
+    final track = player.currentTrack;
+    if (track == null) {
+      await _refillAutomatic(force: true);
+    } else {
+      _setState(secrets.hasKey ? DjState.live : DjState.offline,
+          secrets.hasKey ? 'Live' : 'Offline DJ');
+    }
+    if (config.voiceEnabled && player.currentTrack != null) {
+      await _speak(_scripts.greeting());
+    }
+    notifyListeners();
+  }
+
+  Future<void> stop() async {
+    await config.update(() => config.enabled = false);
+    await _voice.stop();
+    _buffer.clear();
+    _caption = '';
+    _reason = '';
+    _setState(DjState.off, 'Off');
+  }
+
+  void toggleMute() {
+    _voiceMuted = !_voiceMuted;
+    config.update(() => config.voiceEnabled = !_voiceMuted);
+    notifyListeners();
+  }
+
+  Future<List<String>> voices() =>
+      _voice is DeviceDjVoice ? (_voice as DeviceDjVoice).voices() : Future.value([]);
+
+  Future<void> applySettings() => _applyVoiceConfig();
+
+  Future<void> setCustomKey(String value) async {
+    await secrets.setCustomKey(value);
+    await _nim.loadKey();
+    notifyListeners();
+  }
+
+  Future<void> clearCustomKey() async {
+    await secrets.clearCustomKey();
+    await _nim.loadKey();
+    notifyListeners();
+  }
+
+  Future<void> sendChat(String raw) async {
+    final text = raw.trim();
+    if (text.isEmpty) return;
+    memory.addUserMessage(text);
+    notifyListeners();
+
+    if (!secrets.hasKey) {
+      await _handleOfflineIntent(text);
+      return;
+    }
+
+    final ctx = await _buildContext(userMessage: text);
+    _recordCall();
+    final stopwatch = Stopwatch()..start();
+    _setState(DjState.thinking, 'Thinking…');
+    final segment = await _curator.nextSegment(ctx);
+    stopwatch.stop();
+    _logCall(stopwatch.elapsedMilliseconds, segment?.metadata ?? const {});
+
+    if (segment == null || segment.tracks.isEmpty) {
+      await _speak(_scripts.fallback());
+      _setState(DjState.offline, 'Reconnecting…');
+      await memory.save();
+      return;
+    }
+
+    await _applySegment(segment, announce: true);
+    final reply = segment.metadata['reply']?.toString();
+    final answer = AiDjCurator.cleanText(
+      reply ?? segment.introText ?? _scripts.gotIt(),
+    );
+    memory.addAssistantMessage(answer);
+    if (config.voiceEnabled) await _speak(answer, shortOnly: true);
+    await memory.save();
+    _setState(DjState.live, 'Live');
+  }
+
+  Future<void> _handleOfflineIntent(String text) async {
+    final intent = const OfflineIntentParser().parse(text);
+    String answer;
+    switch (intent.intent) {
+      case OfflineDjIntent.play:
+        final results = await extractor.search(intent.query);
+        if (results.isNotEmpty) {
+          player.queueNext(results.first);
+          answer = _scripts.queued(results.first.displayTitle);
+        } else {
+          answer = _scripts.noMatch(intent.query);
+        }
+      case OfflineDjIntent.skip:
+        await player.skipCurrent();
+        answer = _scripts.gotIt();
+      case OfflineDjIntent.moreLikeThis:
+        answer = _scripts.moreLikeThis();
+      case OfflineDjIntent.chill:
+        answer = _scripts.chill();
+      case OfflineDjIntent.hype:
+        answer = _scripts.hype();
+      case OfflineDjIntent.throwbacks:
+        answer = _scripts.throwbacks();
+      case OfflineDjIntent.surprise:
+        answer = _scripts.surprise();
+      case OfflineDjIntent.blockArtist:
+        memory.setPreference('no_artist', intent.query);
+        answer = _scripts.skipArtist(intent.query);
+      case OfflineDjIntent.unknown:
+        answer = _scripts.fallback();
+    }
+    memory.addAssistantMessage(answer);
+    if (config.voiceEnabled) await _speak(answer, shortOnly: true);
+    await memory.save();
+    _setState(DjState.offline, 'Offline DJ');
+  }
+
+  Future<void> _refillAutomatic({bool force = false}) async {
+    if (!force) {
+      if (!isOn) return;
+      if (_lastAutomaticCall != null &&
+          DateTime.now().difference(_lastAutomaticCall!) <
+              const Duration(seconds: 45)) {
+        return;
+      }
+      if (callsThisHour >= config.callsPerHour) return;
+    }
+    if (_buffer.length >= 3) return;
+
+    final seed = player.currentTrack ??
+        (player.queue.isEmpty ? null : player.queue.first);
+    if (seed == null) return;
+
+    _lastAutomaticCall = DateTime.now();
+    _recordCall();
+    _setState(DjState.thinking, 'Picking your next songs…');
+    final ctx = await _buildContext();
+    final stopwatch = Stopwatch()..start();
+    final segment = await _curator.nextSegment(ctx);
+    stopwatch.stop();
+    _logCall(stopwatch.elapsedMilliseconds, segment?.metadata ?? const {});
+
+    if (segment == null || segment.tracks.isEmpty) {
+      _consecutiveFailures++;
+      if (_consecutiveFailures >= 2) {
+        _setState(DjState.offline, 'Reconnecting…');
+      }
+      return;
+    }
+    _consecutiveFailures = 0;
+    for (final track in segment.tracks.take(3)) {
+      _buffer.add(DjPick(track, segment.reasons[track.id] ?? segment.introText ?? 'DJ pick'));
+      unawaited(_prefetch(track));
+    }
+    _setState(secrets.hasKey ? DjState.live : DjState.offline,
+        secrets.hasKey ? 'Live' : 'Offline DJ');
+  }
+
+  Future<void> _prefetch(Track track) async {
+    try {
+      await extractor.resolveStreamUrl(track);
+    } catch (_) {
+      // Prefetch is best-effort; playback resolves again when needed.
+    }
+  }
+
+  Future<void> _applySegment(CuratedSegment segment, {bool announce = false}) async {
+    for (final track in segment.tracks.reversed) {
+      player.queueNext(track);
+      _buffer.insert(
+        0,
+        DjPick(
+          track,
+          segment.reasons[track.id] ?? segment.introText ?? 'DJ pick',
+        ),
+      );
+      unawaited(_prefetch(track));
+    }
+    if (segment.tracks.isNotEmpty) {
+      _reason = 'DJ pick · ${segment.reasons[segment.tracks.first.id] ?? (segment.introText ?? 'based on your taste')}';
+    }
+    if (announce && segment.tracks.isNotEmpty && config.voiceEnabled) {
+      final first = segment.tracks.first;
+      await _speak(_scripts.upNext(first.displayTitle, first.displayArtist));
+    }
+    notifyListeners();
+  }
+
+  Future<void> _speak(String text, {bool shortOnly = false}) async {
+    final clean = AiDjCurator.cleanText(text);
+    if (clean.isEmpty) return;
+    if (shortOnly && clean.split(' ').length > 30) return;
+    _caption = clean;
+    _setState(DjState.speaking, 'Live');
+    notifyListeners();
+    if (config.voiceEnabled && !_voiceMuted) {
+      await _voice.speak(clean);
+    } else {
+      await Future<void>.delayed(Duration(seconds: 2));
+    }
+    _caption = '';
+    if (isOn) _setState(DjState.live, 'Live');
+  }
+
+  Future<DjCurationContext> _buildContext({String? userMessage}) async {
+    final current = player.currentTrack;
+    if (current == null) {
+      final any = player.queue.isEmpty
+          ? Track(
+              id: 'offline',
+              source: 'local',
+              title: 'Your library',
+              artist: 'Kernl',
+              duration: Duration.zero,
+            )
+          : player.queue.first;
+      return DjCurationContext(
+        currentTrack: any,
+        queue: player.queue,
+        recentHistory: const [],
+        now: DateTime.now(),
+        timeOfDay: DateTime.now().hour,
+        weekday: DateTime.now().weekday - 1,
+        userMessage: userMessage,
+        notes: memory.notes,
+        memorySummary: memory.summary,
+      );
+    }
+
+    final candidates = await _candidateProvider.candidatesFor(current);
+    final recent = player.history.entries.take(15).toList();
+    return DjCurationContext(
+      currentTrack: current,
+      queue: player.queue,
+      recentHistory: recent
+          .map(
+            (e) => Track(
+              id: e.id,
+              source: e.source,
+              title: e.title,
+              artist: e.artist,
+              duration: Duration(seconds: e.durationSeconds),
+            ),
+          )
+          .toList(),
+      now: DateTime.now(),
+      timeOfDay: DateTime.now().hour,
+      weekday: DateTime.now().weekday - 1,
+      userMessage: userMessage,
+      candidates: candidates,
+      recentIds: recent.map((e) => '${e.source}|${e.id}').toList(),
+      notes: memory.notes,
+      sessionVibe: memory.sessionPreferences,
+      memorySummary: memory.summary,
+    );
+  }
+
+  void _onPlayerChanged() {
+    final track = player.currentTrack;
+    if (track != null && track != _lastPlayerTrack) {
+      _lastPlayerTrack = track;
+      if (isOn && _buffer.isNotEmpty && _buffer.first.track == track) {
+        _buffer.removeAt(0);
+      }
+      _songsSinceTalk++;
+      final every = config.talkEveryNSongs;
+      if (isOn && every > 0 && _songsSinceTalk >= every) {
+        _songsSinceTalk = 0;
+        unawaited(_speak(_scripts.stationId()));
+      }
+      unawaited(_refillAutomatic());
+    }
+  }
+
+  void _onConfigChanged() {
+    unawaited(_applyVoiceConfig());
+  }
+
+  Future<void> _applyVoiceConfig() async {
+    if (_voice is DeviceDjVoice) {
+      await (_voice as DeviceDjVoice).configure(
+        rate: config.speechRate,
+        pitch: config.speechPitch,
+        voiceName: config.voiceName,
+      );
+    }
+  }
+
+  void _recordCall() {
+    final now = DateTime.now();
+    _callTimes.add(now);
+    _callsToday.add(now);
+  }
+
+  Future<String> testConnection() async {
+    if (!secrets.hasKey) return 'No key';
+    final turn = await _nim.sendTurn(
+      messages: [
+        {'role': 'system', 'content': djSystemPrompt},
+        {'role': 'user', 'content': 'Reply with the word OK.'},
+      ],
+      forcedToolNames: const ['reply'],
+    );
+    return turn == null ? 'Failed' : 'Connected';
+  }
+
+  void _logCall(int latencyMs, Map<String, dynamic> metadata) {
+    final tools = (metadata['usage'] ?? const {}) is Map
+        ? (metadata['usage'] as Map).keys.join(',')
+        : '';
+    _diagnostics.add(
+      'CALL ${DateTime.now().toIso8601String()} ${latencyMs}ms tools=[$tools] '
+      'fallback=${metadata['usedFallback'] ?? false} '
+      'picks=${metadata['accepted'] ?? 0}',
+    );
+    if (_diagnostics.length > 100) _diagnostics.removeAt(0);
+  }
+
+  void markIntroShown() {
+    _introShown = true;
+    notifyListeners();
+  }
+
+  void removePickAt(int index) {
+    if (index < 0 || index >= _buffer.length) return;
+    final pick = _buffer.removeAt(index);
+    player.removeFromQueue(pick.track);
+    notifyListeners();
+  }
+
+  void reorderPick(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _buffer.length) return;
+    var target = newIndex;
+    if (target > oldIndex) target--;
+    if (target < 0 || target >= _buffer.length || target == oldIndex) return;
+    final pick = _buffer.removeAt(oldIndex);
+    _buffer.insert(target, pick);
+    player.clearQueue();
+    for (final queued in _buffer) {
+      player.enqueue(queued.track);
+    }
+    notifyListeners();
+  }
+
+  Future<void> playPickNow(int index) async {
+    if (index < 0 || index >= _buffer.length) return;
+    final pick = _buffer.removeAt(index);
+    await player.playNow(pick.track, context: _buffer.map((p) => p.track).toList());
+    notifyListeners();
+  }
+
+  Future<void> clearChatAndMemory() async {
+    memory.clearChat();
+    await memory.save();
+    notifyListeners();
+  }
+
+  Future<void> deleteNote(String note) async {
+    memory.removeNote(note);
+    await memory.save();
+    notifyListeners();
+  }
+
+  void _setState(DjState state, String status) {
+    _state = state;
+    _status = status;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    player.removeListener(_onPlayerChanged);
+    config.removeListener(_onConfigChanged);
+    _voiceProgressSub?.cancel();
+    if (_voice is SilentDjVoice) (_voice as SilentDjVoice).dispose();
+    if (_voice is DeviceDjVoice) (_voice as DeviceDjVoice).dispose();
+    super.dispose();
+  }
+}

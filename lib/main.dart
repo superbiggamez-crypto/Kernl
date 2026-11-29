@@ -12,6 +12,10 @@ import 'package:provider/provider.dart';
 
 import 'models/track.dart';
 import 'services/audio_player_service.dart';
+import 'services/dj/dj_config.dart';
+import 'services/dj/dj_controller.dart';
+import 'services/dj/dj_memory.dart';
+import 'services/dj/dj_secret_service.dart';
 import 'services/extractor_service.dart';
 import 'services/history_manager.dart';
 import 'services/import/import_service.dart';
@@ -82,6 +86,16 @@ Future<void> main() async {
     history: history,
   );
 
+  final djConfig = DjConfig();
+  final djSecrets = DjSecretService();
+  final dj = DjController(
+    player: player,
+    extractor: extractor,
+    config: djConfig,
+    secrets: djSecrets,
+    memory: DjMemory(),
+  );
+
   await AudioService.init(
     builder: () => handler,
     config: const AudioServiceConfig(
@@ -99,6 +113,8 @@ Future<void> main() async {
         Provider<PlaylistStorage>.value(value: storage),
         Provider<ImportService>.value(value: importService),
         ChangeNotifierProvider<AudioPlayerService>.value(value: player),
+        ChangeNotifierProvider<DjConfig>.value(value: djConfig),
+        ChangeNotifierProvider<DjController>.value(value: dj),
       ],
       child: KernlApp(
         handler: handler,
@@ -111,6 +127,10 @@ Future<void> main() async {
       ),
     ),
   );
+
+  // Deferred so first frame/playback never waits on Keychain, TTS, or network.
+  WidgetsBinding.instance
+      .addPostFrameCallback((_) => unawaited(dj.init()));
 }
 
 class KernlApp extends StatefulWidget {

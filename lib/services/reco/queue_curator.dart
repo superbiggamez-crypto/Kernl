@@ -33,11 +33,13 @@ class CuratedSegment {
   final List<Track> tracks;
   final String? introText; // human-readable explanation
   final Map<String, String> reasons; // trackId -> reason
+  final Map<String, dynamic> metadata; // optional DJ tool side-effects
 
   CuratedSegment({
     required this.tracks,
     this.introText,
     this.reasons = const {},
+    this.metadata = const {},
   });
 }
 
@@ -53,6 +55,10 @@ abstract class QueueCurator {
   /// Returns null if no recommendation is available (player should stop
   /// or stay on current track).
   Future<CuratedSegment?> curateNext(CurationContext context);
+
+  /// Explicit entry point used by the AI DJ. Defaults to [curateNext] so
+  /// existing rule-based callers keep working.
+  Future<CuratedSegment?> nextSegment(CurationContext ctx) => curateNext(ctx);
 }
 
 /// Rule-based implementation of [QueueCurator].
@@ -66,6 +72,9 @@ class RuleBasedCurator implements QueueCurator {
   final http.Client _httpClient = http.Client();
 
   RuleBasedCurator(this.extractor);
+
+  @override
+  Future<CuratedSegment?> nextSegment(CurationContext ctx) => curateNext(ctx);
 
   @override
   Future<CuratedSegment?> curateNext(CurationContext context) async {

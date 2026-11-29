@@ -13,6 +13,18 @@ import AVFoundation
     registerSystemMonitorChannels(with: self.registrar)
     registerAccessibilityChannels(with: self.registrar)
 
+    let secretsChannel = FlutterMethodChannel(
+      name: "kernl/secrets",
+      binaryMessenger: self.registrar(forPlugin: "KernlSecrets")!.messenger()
+    )
+    secretsChannel.setMethodCallHandler { (call, result) in
+      if call.method == "getNimKey" {
+        result(KernlSecrets.nimKey())
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
     // Enable spatial audio (multichannel content) on iOS 15+ so that
     // AVPlayer's spatial audio / "Spatialize Stereo" works with AirPods.
     do {

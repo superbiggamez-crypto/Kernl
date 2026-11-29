@@ -1,0 +1,47 @@
+# Kernl DJ
+
+Kernl DJ is an optional personal DJ layered on top of the existing playback
+engine. It never replaces the single logical player; it only supplies track
+picks, short spoken lines, and transition parameters.
+
+## Modes
+
+- **No key/network:** Offline DJ uses the rule-based curator from Section I,
+  a local intent parser, and scripted lines.
+- **Key available:** `AiDjCurator` calls NVIDIA NIM with up to five tool loops.
+  Invalid, repeated, or unknown picks are dropped and the rule-based curator
+  tops up/falls back.
+
+## Key handling
+
+`ios/scripts/GenerateSecrets.swift` reads the Codemagic secure variable
+`NVIDIA`, generates a fresh 256-bit key each build, encrypts the value with
+AES-GCM, splits the key into three XOR shares, and writes an ignored generated
+Swift file. Dart reads it through `MethodChannel('kernl/secrets')` →
+`getNimKey`. The value is only held in memory. A custom key may be stored in
+Keychain via `flutter_secure_storage`.
+
+Settings shows only: `Key: built-in ✓`, `Custom key ••••1234`, or `No key`.
+Diagnostics redact Authorization values.
+
+## Scheduling and playback
+
+- Buffer three picks; refill below two.
+- Automatic AI calls at least 45 seconds apart and capped per hour.
+- Backoff is 5s / 15s / 60s; after two failures the status shows
+  “Reconnecting…” while rule-based picks continue.
+- `TransitionEngine` owns two players behind one API with equal-power
+  crossfades, quick blend, fade-out/in, talk-over, and cut. Metadata switches
+  at 50%; seek, pause, repeat-one, and failed loads cancel safely.
+
+## Voice and accessibility
+
+Voice uses iOS on-device TTS (`flutter_tts`) with duck/restore ramps. Reduce
+Motion disables orb breathing, and captions are shown even when muted.
+
+## Settings
+
+DJ on/off, voice on/off, voice picker, rate, pitch, talk frequency, crossfade
+length, transition style, discovery level, lock-screen credit, key status,
+custom key, test connection, usage today, DJ notes, clear chat/memory, model,
+and calls/hour are all in Settings → AI DJ.

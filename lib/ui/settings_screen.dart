@@ -14,6 +14,7 @@ import '../services/import/import_service.dart';
 import '../services/temp_file_manager.dart';
 import 'app_theme.dart';
 import 'import_screen.dart';
+import 'widgets/dj_settings.dart';
 import 'widgets/kernl_logo.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -204,6 +205,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   );
                 },
               ),
+            const DjSettingsSection(),
             _section('Storage'),
             _plainRow(
               icon: Icons.delete_sweep_outlined,

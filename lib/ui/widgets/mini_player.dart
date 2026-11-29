@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../services/audio_player_service.dart';
+import '../../services/dj/dj_controller.dart';
 import '../app_theme.dart';
 import 'artwork.dart';
 
@@ -87,14 +88,18 @@ class MiniPlayer extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(height: 2),
-                              Text(
-                                track.displayArtist,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontFamily: AppFont.family,
-                                  fontSize: 11,
-                                  color: AppColors.secondaryText,
+                              Consumer<DjController>(
+                                builder: (context, dj, _) => Text(
+                                  dj.isOn
+                                      ? '${track.displayArtist} · Kernl DJ'
+                                      : track.displayArtist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontFamily: AppFont.family,
+                                    fontSize: 11,
+                                    color: AppColors.secondaryText,
+                                  ),
                                 ),
                               ),
                             ],

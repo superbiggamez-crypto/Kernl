@@ -31,6 +31,9 @@ migrate_working_dir/
 .pub/
 /build/
 
+# Build-time generated iOS secrets
+ios/Runner/Generated/
+
 # Symbolication related
 app.*.symbols
 
