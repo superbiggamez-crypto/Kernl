@@ -1603,6 +1603,9 @@ class ExtractorService {
       http.Request('POST', target.replace(path: '/', query: null, fragment: null))
         ..headers.addAll(<String, String>{
           ..._youtubeHeaders(),
+          // cobalt rejects the generic browser Accept value with
+          // error.api.header.accept. It requires exactly application/json.
+          'Accept': 'application/json',
           'Content-Type': 'application/json',
           if (apiKey != null && apiKey.isNotEmpty)
             'Authorization': 'Api-Key $apiKey',

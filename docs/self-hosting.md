@@ -49,6 +49,29 @@ In **Settings → Proxy servers**:
 Saved servers appear in the same section with a remove button. Removing a
 server also deletes its Keychain entry.
 
+## Verified public hosts (2026-11-29)
+
+Live probes against the health-sorted Invidious registry and the public cobalt
+instance lists found no faster replacement for the seeds above:
+
+- `yt.chocolatemoo53.com` is the only official clearnet Invidious instance
+  currently advertising API/CORS access. It resolved a video in ~1.4s and
+  returned a relayed `audio/mp4` stream with a ~0.6s first byte.
+- `inv.nadeko.net` answered the API but its relayed media URL returned 403;
+  `invidious.nerdvpn.de` required auth; `invidious.tiekoetter.com`, `yewtu.be`
+  and `invidious.f5.si` were blocked or unavailable.
+- The high-scoring cobalt instances (`meowing.de`, `canine.tools`, `imput.net`,
+  `3kh0.net`, etc.) require a JWT and are skipped per the no-auth rule. All three
+  required seeds work with the exact payload when `Accept: application/json` is
+  sent. In-app live tests resolved them in ~1.8–2.9s against a warm tunnel; cold
+  standalone probes took ~8–13s. They remain slower fallbacks behind Invidious.
+- Public Piped APIs are shut down or dead; Piped is retained only for personal
+  servers.
+
+If a cobalt instance returns `error.api.header.accept`, the caller is sending a
+generic browser `Accept` value. KERNL overrides it to exactly
+`application/json`.
+
 ## Hosting notes
 
 - Serve HTTPS. iOS App Transport Security rejects plain HTTP stream URLs, so

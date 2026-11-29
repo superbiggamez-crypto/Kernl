@@ -97,6 +97,7 @@ void main() {
       final post = requests.firstWhere((r) => r.method == 'POST');
       expect(post.url.path, '/');
       expect(post.url.toString(), 'https://cobaltapi.cjs.nz/');
+      expect(post.headers['accept'], 'application/json');
       expect(jsonDecode(post.body), equals(buildCobaltPayload(
             'https://www.youtube.com/watch?v=abc123',
           )));
