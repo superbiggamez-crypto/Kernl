@@ -90,7 +90,7 @@ class DjController extends ChangeNotifier {
   String get reason => _reason;
   double get voiceProgress => _voiceProgress;
   bool get voiceMuted => _voiceMuted;
-  bool get isOn => _state != DjState.off;
+  bool get isOn => config.enabled && _state != DjState.off;
   bool get isLive => _state == DjState.live || _state == DjState.speaking;
   bool get introShown => config.introShown;
   List<DjPick> get picks => List.unmodifiable(_buffer);
@@ -118,7 +118,8 @@ class DjController extends ChangeNotifier {
     if (_diagnostics.isEmpty) return 0;
     final values = _diagnostics
         .where((d) => d.startsWith('CALL'))
-        .map((d) => int.tryParse(RegExp(r'(\d+)ms').firstMatch(d)?.group(1) ?? ''))
+        .map((d) =>
+            int.tryParse(RegExp(r'(\d+)ms').firstMatch(d)?.group(1) ?? ''))
         .whereType<int>()
         .toList();
     if (values.isEmpty) return 0;
@@ -141,8 +142,12 @@ class DjController extends ChangeNotifier {
       _voiceProgress = p;
       notifyListeners();
     });
-    _setState(secrets.hasKey ? DjState.off : DjState.offline,
-        secrets.hasKey ? 'Off' : 'Offline DJ');
+    if (config.enabled) {
+      _setState(secrets.hasKey ? DjState.live : DjState.offline,
+          secrets.hasKey ? 'Live' : 'Offline DJ');
+    } else {
+      _setState(DjState.off, 'Off');
+    }
   }
 
   Future<void> toggle() async {
@@ -156,18 +161,29 @@ class DjController extends ChangeNotifier {
   Future<void> start() async {
     if (isOn) return;
     await config.update(() => config.enabled = true);
+    final targetState = secrets.hasKey ? DjState.live : DjState.offline;
+    final targetStatus = secrets.hasKey ? 'Live' : 'Offline DJ';
     _setState(DjState.starting, 'Starting…');
-    final track = player.currentTrack;
-    if (track == null) {
-      await _refillAutomatic(force: true);
-    } else {
-      _setState(secrets.hasKey ? DjState.live : DjState.offline,
-          secrets.hasKey ? 'Live' : 'Offline DJ');
+    try {
+      if (player.currentTrack == null) {
+        // Sitting idle must not leave the orb spinning forever. _refillAutomatic
+        // seeds from the queue or recent history, then always resolves state.
+        await _refillAutomatic(force: true);
+      } else {
+        _setState(targetState, targetStatus);
+      }
+      if (config.voiceEnabled && player.currentTrack != null) {
+        await _speak(_scripts.greeting());
+      }
+    } catch (error) {
+      _logFailure('START', error);
+      _setState(DjState.offline, 'Reconnecting…');
+    } finally {
+      if (isOn && (_state == DjState.starting || _state == DjState.thinking)) {
+        _setState(targetState, targetStatus);
+      }
+      notifyListeners();
     }
-    if (config.voiceEnabled && player.currentTrack != null) {
-      await _speak(_scripts.greeting());
-    }
-    notifyListeners();
   }
 
   Future<void> stop() async {
@@ -185,8 +201,9 @@ class DjController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<List<String>> voices() =>
-      _voice is DeviceDjVoice ? (_voice as DeviceDjVoice).voices() : Future.value([]);
+  Future<List<String>> voices() => _voice is DeviceDjVoice
+      ? (_voice as DeviceDjVoice).voices()
+      : Future.value([]);
 
   Future<void> applySettings() => _applyVoiceConfig();
 
@@ -288,7 +305,8 @@ class DjController extends ChangeNotifier {
               ? '${_scripts.moreLikeThis()} I added $added track${added == 1 ? '' : 's'}.'
               : _scripts.moreLikeThis();
         case OfflineDjIntent.chill:
-          final added = await _queueOfflineMatches('chill study ambient mellow');
+          final added =
+              await _queueOfflineMatches('chill study ambient mellow');
           answer = added > 0
               ? '${_scripts.chill()} I added $added chilled track${added == 1 ? '' : 's'}.'
               : _scripts.chill();
@@ -298,12 +316,14 @@ class DjController extends ChangeNotifier {
               ? '${_scripts.hype()} I added $added high-energy track${added == 1 ? '' : 's'}.'
               : _scripts.hype();
         case OfflineDjIntent.throwbacks:
-          final added = await _queueOfflineMatches('classic throwback 2000s hits');
+          final added =
+              await _queueOfflineMatches('classic throwback 2000s hits');
           answer = added > 0
               ? '${_scripts.throwbacks()} I added $added classic${added == 1 ? '' : 's'}.'
               : _scripts.throwbacks();
         case OfflineDjIntent.surprise:
-          final added = await _queueOfflineMatches('indie discovery hidden gems');
+          final added =
+              await _queueOfflineMatches('indie discovery hidden gems');
           answer = added > 0
               ? '${_scripts.surprise()} I added $added surprise${added == 1 ? '' : 's'}.'
               : _scripts.surprise();
@@ -339,7 +359,8 @@ class DjController extends ChangeNotifier {
     for (final track in results) {
       if (added >= limit) break;
       if (recent.contains('${track.source}|${track.id}')) continue;
-      if (blocked != null && blocked.isNotEmpty &&
+      if (blocked != null &&
+          blocked.isNotEmpty &&
           track.displayArtist.toLowerCase().contains(blocked)) {
         continue;
       }
@@ -355,6 +376,30 @@ class DjController extends ChangeNotifier {
       .map((e) => '${e.source}|${e.id}')
       .toList();
 
+  /// Best available curation seed. The DJ can start before anything plays by
+  /// falling back to the queue and then to the most recent track.
+  Track? _seedTrack() {
+    final current = player.currentTrack;
+    if (current != null) return current;
+    if (player.queue.isNotEmpty) return player.queue.first;
+    final entries = player.history.entries;
+    if (entries.isEmpty) return null;
+    final recent = entries.first;
+    return Track(
+      id: recent.id,
+      source: recent.source,
+      title: recent.title,
+      artist: recent.artist,
+      duration: Duration(seconds: recent.durationSeconds),
+    );
+  }
+
+  void _logFailure(String tag, Object error) {
+    final safe = DjSecretService.redact(error.toString());
+    _diagnostics.add('$tag ${DateTime.now().toIso8601String()} $safe');
+    if (_diagnostics.length > 100) _diagnostics.removeAt(0);
+  }
+
   Future<void> _refillAutomatic({bool force = false}) async {
     if (!force) {
       if (!isOn) return;
@@ -367,33 +412,44 @@ class DjController extends ChangeNotifier {
     }
     if (_buffer.length >= 3) return;
 
-    final seed = player.currentTrack ??
-        (player.queue.isEmpty ? null : player.queue.first);
-    if (seed == null) return;
-
     _lastAutomaticCall = DateTime.now();
     _recordCall();
     _setState(DjState.thinking, 'Picking your next songs…');
-    final ctx = await _buildContext();
-    final stopwatch = Stopwatch()..start();
-    final segment = await _curator.nextSegment(ctx);
-    stopwatch.stop();
-    _logCall(stopwatch.elapsedMilliseconds, segment?.metadata ?? const {});
+    try {
+      final seed = _seedTrack();
+      if (seed == null) return;
 
-    if (segment == null || segment.tracks.isEmpty) {
+      final ctx = await _buildContext();
+      final stopwatch = Stopwatch()..start();
+      final segment = await _curator.nextSegment(ctx);
+      stopwatch.stop();
+      _logCall(stopwatch.elapsedMilliseconds, segment?.metadata ?? const {});
+
+      if (segment == null || segment.tracks.isEmpty) {
+        _consecutiveFailures++;
+        if (_consecutiveFailures >= 2) {
+          _setState(DjState.offline, 'Reconnecting…');
+        }
+        return;
+      }
+      _consecutiveFailures = 0;
+      await _applySegment(segment);
+      _setState(secrets.hasKey ? DjState.live : DjState.offline,
+          secrets.hasKey ? 'Live' : 'Offline DJ');
+    } catch (error) {
       _consecutiveFailures++;
+      _logFailure('REFILL', error);
       if (_consecutiveFailures >= 2) {
         _setState(DjState.offline, 'Reconnecting…');
       }
-      return;
+    } finally {
+      // Never strand the UI in "Starting…" or "Picking…" when there is no seed,
+      // no network, or the model fails.
+      if (isOn && (_state == DjState.starting || _state == DjState.thinking)) {
+        _setState(secrets.hasKey ? DjState.live : DjState.offline,
+            secrets.hasKey ? 'Live' : 'Offline DJ');
+      }
     }
-    _consecutiveFailures = 0;
-    for (final track in segment.tracks.take(3)) {
-      _buffer.add(DjPick(track, segment.reasons[track.id] ?? segment.introText ?? 'DJ pick'));
-      unawaited(_prefetch(track));
-    }
-    _setState(secrets.hasKey ? DjState.live : DjState.offline,
-        secrets.hasKey ? 'Live' : 'Offline DJ');
   }
 
   Future<void> _prefetch(Track track) async {
@@ -404,7 +460,35 @@ class DjController extends ChangeNotifier {
     }
   }
 
-  Future<void> _applySegment(CuratedSegment segment, {bool announce = false}) async {
+  /// The model may name a transition in its tool call. Apply it as a one-shot
+  /// override for the next change, while keeping the user's settings as the
+  /// default for everything else.
+  void _applyRequestedTransition(CuratedSegment segment) {
+    final raw = segment.metadata['transitions'];
+    if (raw is! List || raw.isEmpty) return;
+    var type = switch (raw.first.toString()) {
+      'crossfade' => DjTransitionType.crossfade,
+      'quick_blend' => DjTransitionType.quickBlend,
+      'fade_out_in' => DjTransitionType.fadeOutIn,
+      'talk_over' => DjTransitionType.talkOver,
+      'cut' => DjTransitionType.cut,
+      _ => null,
+    };
+    if (type == null) return;
+    if (config.transitionStyle == DjTransitionStyle.smoothOnly &&
+        type == DjTransitionType.crossfade) {
+      type = DjTransitionType.quickBlend;
+    }
+    player.requestDjTransition(
+      type,
+      seconds:
+          type == DjTransitionType.crossfade ? config.crossfadeSeconds : null,
+    );
+  }
+
+  Future<void> _applySegment(CuratedSegment segment,
+      {bool announce = false}) async {
+    _applyRequestedTransition(segment);
     for (final track in segment.tracks.reversed) {
       player.queueNext(track);
       _buffer.insert(
@@ -417,7 +501,8 @@ class DjController extends ChangeNotifier {
       unawaited(_prefetch(track));
     }
     if (segment.tracks.isNotEmpty) {
-      _reason = 'DJ pick · ${segment.reasons[segment.tracks.first.id] ?? (segment.introText ?? 'based on your taste')}';
+      _reason =
+          'DJ pick · ${segment.reasons[segment.tracks.first.id] ?? (segment.introText ?? 'based on your taste')}';
     }
     if (announce && segment.tracks.isNotEmpty && config.voiceEnabled) {
       final first = segment.tracks.first;
@@ -433,8 +518,8 @@ class DjController extends ChangeNotifier {
     _caption = clean;
     _setState(DjState.speaking, 'Live');
     notifyListeners();
-    final lowPower = config.respectLowPower &&
-        BatteryMonitor.instance.isLowPowerMode;
+    final lowPower =
+        config.respectLowPower && BatteryMonitor.instance.isLowPowerMode;
     if (config.voiceEnabled && !_voiceMuted && !lowPower) {
       await _voice.speak(clean);
     } else {
@@ -445,35 +530,19 @@ class DjController extends ChangeNotifier {
   }
 
   Future<DjCurationContext> _buildContext({String? userMessage}) async {
-    final current = player.currentTrack;
-    if (current == null) {
-      final any = player.queue.isEmpty
-          ? Track(
-              id: 'offline',
-              source: 'local',
-              title: 'Your library',
-              artist: 'Kernl',
-              duration: Duration.zero,
-            )
-          : player.queue.first;
-      return DjCurationContext(
-        currentTrack: any,
-        queue: player.queue,
-        recentHistory: const [],
-        now: DateTime.now(),
-        timeOfDay: DateTime.now().hour,
-        weekday: DateTime.now().weekday - 1,
-        userMessage: userMessage,
-        notes: memory.notes,
-        memorySummary: memory.summary,
-      );
-    }
-
-    final candidates = await _candidateProvider.candidatesFor(current);
+    final seed = _seedTrack() ??
+        Track(
+          id: 'discovery',
+          source: 'local',
+          title: 'Discover',
+          artist: 'chill indie electronic',
+          duration: Duration.zero,
+        );
+    final candidates = await _candidateProvider.candidatesFor(seed);
     final recent = player.history.entries.take(15).toList();
     final recentIds = _recentKeys();
     return DjCurationContext(
-      currentTrack: current,
+      currentTrack: seed,
       queue: player.queue,
       recentHistory: recent
           .map(
@@ -589,7 +658,8 @@ class DjController extends ChangeNotifier {
   Future<void> playPickNow(int index) async {
     if (index < 0 || index >= _buffer.length) return;
     final pick = _buffer.removeAt(index);
-    await player.playNow(pick.track, context: _buffer.map((p) => p.track).toList());
+    await player.playNow(pick.track,
+        context: _buffer.map((p) => p.track).toList());
     notifyListeners();
   }
 

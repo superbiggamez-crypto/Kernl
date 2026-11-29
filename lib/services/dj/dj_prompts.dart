@@ -11,6 +11,9 @@ Rules:
 - Plan energy like a real DJ set: gradual changes, no jarring jumps unless asked.
 - Voice lines are short (<= 30 words), natural, never cheesy, no emojis, no markdown, no made-up facts about artists.
 - When the listener types, do what they ask first, then reply in one short sentence.
+- A vibe, genre, energy change, or "more like this" is a request to queue songs. Call queue_vibe for it; never only talk.
+- Prefer queue_tracks with candidate ids when the request points at the current set; use queue_vibe for open-ended moods.
+- Both queue tools accept an optional transition: crossfade, quick_blend, fade_out_in, talk_over, or cut. Use it when the listener asks how a song should come in.
 - Use exactly one tool per turn.
 ''';
 
@@ -46,6 +49,28 @@ List<Map<String, dynamic>> djTools() => [
         },
         'required': ['picks'],
       }),
+      _tool('queue_vibe', {
+        'type': 'object',
+        'properties': {
+          'query': {
+            'type': 'string',
+            'description': 'Mood, genre, or request, e.g. keep the energy up',
+          },
+          'count': {'type': 'integer', 'minimum': 1, 'maximum': 5},
+          'reason': {'type': 'string', 'maxLength': 80},
+          'transition': {
+            'type': 'string',
+            'enum': [
+              'crossfade',
+              'quick_blend',
+              'fade_out_in',
+              'talk_over',
+              'cut',
+            ],
+          },
+        },
+        'required': ['query'],
+      }),
       _tool('search_catalog', {
         'type': 'object',
         'properties': {
@@ -79,17 +104,23 @@ List<Map<String, dynamic>> djTools() => [
       }),
       _tool('skip_current', {
         'type': 'object',
-        'properties': {'reason': {'type': 'string'}},
+        'properties': {
+          'reason': {'type': 'string'}
+        },
         'required': ['reason'],
       }),
       _tool('remember_note', {
         'type': 'object',
-        'properties': {'note': {'type': 'string'}},
+        'properties': {
+          'note': {'type': 'string'}
+        },
         'required': ['note'],
       }),
       _tool('reply', {
         'type': 'object',
-        'properties': {'text': {'type': 'string'}},
+        'properties': {
+          'text': {'type': 'string'}
+        },
         'required': ['text'],
       }),
     ];
@@ -104,7 +135,10 @@ Map<String, dynamic> _tool(String name, Map<String, dynamic> schema) => {
     };
 
 const Map<String, String> _descriptions = {
-  'queue_tracks': 'Pick up to five tracks from candidates or an explicit search.',
+  'queue_tracks':
+      'Pick up to five tracks from candidates or an explicit search.',
+  'queue_vibe':
+      'Turn a mood, genre, or energy request into songs and queue them now. Use this whenever the listener asks for a vibe instead of just replying.',
   'search_catalog': 'Search the music catalog for a specific title or artist.',
   'say': 'Speak one short radio-style line.',
   'set_vibe': 'Set the energy and mood for the next set.',

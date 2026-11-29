@@ -62,7 +62,7 @@ void main() {
     expect(request.json['temperature'], 1.0);
     expect(request.json['top_p'], 0.95);
     expect(request.json['max_tokens'], 700);
-    expect(request.json['tools'], hasLength(7));
+    expect(request.json['tools'], hasLength(8));
   });
 
   test('tool loop executes one tool per turn and stops at final reply',

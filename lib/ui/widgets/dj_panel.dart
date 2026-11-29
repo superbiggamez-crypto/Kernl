@@ -19,9 +19,19 @@ class DjPanel extends StatefulWidget {
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (_) => const Padding(
-        padding: EdgeInsets.only(bottom: 16),
-        child: DjPanel(),
+      builder: (sheetContext) => AnimatedPadding(
+        // Modal sheets do not move for the keyboard on their own. Lift the
+        // whole sheet, not just the input row, or the field ends up covered
+        // and typing feels stuck.
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.of(sheetContext).viewInsets.bottom,
+        ),
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.decelerate,
+        child: const Padding(
+          padding: EdgeInsets.only(bottom: 16),
+          child: DjPanel(),
+        ),
       ),
     );
   }
@@ -43,9 +53,12 @@ class _DjPanelState extends State<DjPanel> {
   Widget build(BuildContext context) {
     return Consumer<DjController>(
       builder: (context, dj, _) {
+        final keyboardHeight = MediaQuery.of(context).viewInsets.bottom;
+        final sheetHeight =
+            (MediaQuery.of(context).size.height - keyboardHeight) * 0.82;
         return SafeArea(
           child: SizedBox(
-            height: MediaQuery.of(context).size.height * 0.82,
+            height: sheetHeight,
             child: Column(
               children: [
                 _header(dj),
@@ -69,7 +82,8 @@ class _DjPanelState extends State<DjPanel> {
                           itemBuilder: (context, index) {
                             final pick = dj.picks[index];
                             return Dismissible(
-                              key: ValueKey('${pick.track.source}|${pick.track.id}'),
+                              key: ValueKey(
+                                  '${pick.track.source}|${pick.track.id}'),
                               direction: DismissDirection.endToStart,
                               onDismissed: (_) => dj.removePickAt(index),
                               background: Container(
@@ -98,11 +112,7 @@ class _DjPanelState extends State<DjPanel> {
                 ),
                 _quickChips(dj),
                 Padding(
-                  padding: EdgeInsets.only(
-                    left: 12,
-                    right: 12,
-                    bottom: MediaQuery.of(context).viewInsets.bottom,
-                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: Row(
                     children: [
                       Expanded(
@@ -175,7 +185,8 @@ class _DjPanelState extends State<DjPanel> {
           ),
           child: Text(
             message.text,
-            style: AppFont.caption.copyWith(color: AppColors.text, fontSize: 13),
+            style:
+                AppFont.caption.copyWith(color: AppColors.text, fontSize: 13),
           ),
         ),
       );
@@ -208,6 +219,7 @@ class _DjPanelState extends State<DjPanel> {
     final text = _controller.text;
     if (text.trim().isEmpty) return;
     _controller.clear();
+    FocusScope.of(context).unfocus();
     unawaited(dj.sendChat(text));
   }
 }

@@ -41,7 +41,8 @@ class _FakeNim extends NimClient {
   @override
   Future<NimToolLoopResult> runToolLoop({
     required List<Map<String, dynamic>> messages,
-    required Future<Map<String, dynamic>> Function(NimToolCall call) executeTool,
+    required Future<Map<String, dynamic>> Function(NimToolCall call)
+        executeTool,
     int maxRounds = 5,
   }) async {
     calls++;
@@ -54,8 +55,7 @@ class _FakeNim extends NimClient {
 
 class _FakeFallback implements QueueCurator {
   @override
-  Future<CuratedSegment?> curateNext(CurationContext context) async =>
-      _segment;
+  Future<CuratedSegment?> curateNext(CurationContext context) async => _segment;
 
   @override
   Future<CuratedSegment?> nextSegment(CurationContext ctx) async => _segment;
@@ -75,6 +75,20 @@ class _FakeFallback implements QueueCurator {
   );
 }
 
+class _SearchExtractor extends ExtractorService {
+  _SearchExtractor(this.results) : super(client: http.Client());
+
+  final List<Track> results;
+
+  @override
+  Future<List<Track>> search(
+    String query, {
+    String source = 'all',
+    SearchSession? session,
+  }) async =>
+      results;
+}
+
 Track _track(String id, String artist) => Track(
       id: id,
       source: 'local',
@@ -87,6 +101,16 @@ NimToolCall _queueCall(List<Map<String, dynamic>> picks) => NimToolCall(
       id: 'call_queue',
       name: 'queue_tracks',
       arguments: {'picks': picks},
+    );
+
+NimToolCall _vibeCall(String query, {String? transition}) => NimToolCall(
+      id: 'call_vibe',
+      name: 'queue_vibe',
+      arguments: {
+        'query': query,
+        'count': 2,
+        if (transition != null) 'transition': transition,
+      },
     );
 
 DjCurationContext _context({
@@ -111,8 +135,10 @@ DjCurationContext _context({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  AiDjCurator curatorFor(NimClient nim) => AiDjCurator(
-        extractor: ExtractorService(client: FakeHttpClient(const [])),
+  AiDjCurator curatorFor(NimClient nim, {ExtractorService? extractor}) =>
+      AiDjCurator(
+        extractor:
+            extractor ?? ExtractorService(client: FakeHttpClient(const [])),
         nim: nim,
         config: DjConfig(),
         memory: DjMemory(),
@@ -210,8 +236,7 @@ void main() {
     final segment = await curatorFor(
       _FakeNim(NimToolLoopResult(toolCalls: [
         _queueCall([
-          for (final c in candidates)
-            {'candidate_id': 'local|${c.track.id}'},
+          for (final c in candidates) {'candidate_id': 'local|${c.track.id}'},
         ])
       ])),
     ).nextSegment(_context(candidates: candidates));
@@ -219,10 +244,33 @@ void main() {
     expect(segment!.tracks, hasLength(2));
   });
 
+  test('queue_vibe tool turns a mood into queued songs', () async {
+    final nim = _FakeNim(
+      NimToolLoopResult(
+        toolCalls: [
+          _vibeCall('keep that energy up', transition: 'quick_blend'),
+        ],
+      ),
+    );
+    final segment = await curatorFor(
+      nim,
+      extractor: _SearchExtractor([
+        _track('v1', 'Vibe Artist'),
+        _track('v2', 'Other Artist'),
+      ]),
+    ).nextSegment(_context(candidates: const []));
+
+    expect(segment, isNotNull);
+    expect(segment!.tracks.map((t) => t.id), ['v1', 'v2']);
+    expect(segment.metadata['usedFallback'], isFalse);
+    expect(segment.tracks, hasLength(2));
+    expect(segment.metadata['transitions'], contains('quick_blend'));
+  });
+
   test('uses rule-based fallback when NIM fails', () async {
     final nim = _FakeNim(NimToolLoopResult(fellBack: true));
-    final segment = await curatorFor(nim)
-        .nextSegment(_context(candidates: const []));
+    final segment =
+        await curatorFor(nim).nextSegment(_context(candidates: const []));
 
     expect(segment?.tracks.single.id, 'fallback');
     expect(segment?.metadata['usedFallback'], isTrue);

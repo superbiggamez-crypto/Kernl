@@ -89,13 +89,15 @@ class _RealAudioPlayer implements AudioPlayerLike {
   Stream<PlayerState> get playerStateStream => _delegate.playerStateStream;
 
   @override
-  Stream<PlaybackEvent> get playbackEventStream => _delegate.playbackEventStream;
+  Stream<PlaybackEvent> get playbackEventStream =>
+      _delegate.playbackEventStream;
 
   @override
   Stream<Duration> get positionStream => _delegate.positionStream;
 
   @override
-  Stream<SequenceState?> get sequenceStateStream => _delegate.sequenceStateStream;
+  Stream<SequenceState?> get sequenceStateStream =>
+      _delegate.sequenceStateStream;
 
   @override
   bool get playing => _delegate.playing;
@@ -252,6 +254,13 @@ class AudioPlayerService extends ChangeNotifier {
   /// runs unchanged, with no second player and no per-position work.
   double _crossfadeSeconds = 0;
   DjTransitionType _transitionStyle = DjTransitionType.crossfade;
+
+  /// One-shot override requested by the DJ for the next track change. It is
+  /// consumed when the transition starts so later manual skips keep the user's
+  /// configured style.
+  DjTransitionType? _nextTransitionOverride;
+  double? _nextTransitionSeconds;
+  DjTransitionType _djTransitionType = DjTransitionType.crossfade;
   String _playbackSurface = 'player';
 
   Timer? _djRampTimer;
@@ -324,7 +333,8 @@ class AudioPlayerService extends ChangeNotifier {
   bool get isPlaying => _player.playing;
   double get speed => _player.speed;
 
-  Future<void> setSpeed(double speed) => _player.setSpeed(speed.clamp(0.5, 2.0));
+  Future<void> setSpeed(double speed) =>
+      _player.setSpeed(speed.clamp(0.5, 2.0));
 
   Track? get currentTrack => _currentTrack;
   List<Track> get queue => _queue.items;
@@ -338,7 +348,12 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   ProcessingState get processingState => _player.processingState;
-  Track? get nextTrack => _queue.next;
+
+  /// The track that will actually play next. When a native playlist is active
+  /// this is its upcoming child, not just the logical queue head: autoplay can
+  /// append candidates after the playlist was synced, and notification text
+  /// must never name a different song than the one AVPlayer starts.
+  Track? get nextTrack => _upcomingTrack();
   RepeatMode get repeatMode => _repeatMode;
   bool get shuffleOn => _shuffle;
 
@@ -354,8 +369,13 @@ class AudioPlayerService extends ChangeNotifier {
 
   double get crossfadeSeconds => _crossfadeSeconds;
   DjTransitionType get transitionStyle => _transitionStyle;
+  DjTransitionType get _activeTransitionType =>
+      _nextTransitionOverride ?? _transitionStyle;
+  double get _activeCrossfadeSeconds =>
+      _nextTransitionSeconds ?? _crossfadeSeconds;
   bool get djTransitionsEnabled =>
-      _crossfadeSeconds > 0 && _transitionStyle != DjTransitionType.cut;
+      _activeCrossfadeSeconds > 0 &&
+      _activeTransitionType != DjTransitionType.cut;
 
   /// Surface written to [ListeningLog] with the next completed play/skip.
   /// Home and discovery surfaces can set this before starting playback.
@@ -367,13 +387,28 @@ class AudioPlayerService extends ChangeNotifier {
     _playbackSurface = next;
   }
 
+  /// One-shot transition requested by the AI DJ for the next track change.
+  /// Manual playback and later DJ picks return to the configured style.
+  void requestDjTransition(DjTransitionType type, {double? seconds}) {
+    _nextTransitionOverride = type;
+    _nextTransitionSeconds = seconds == null
+        ? null
+        : (seconds.isFinite && seconds > 0 ? seconds.clamp(0.0, 30.0) : 0.0);
+    notifyListeners();
+  }
+
+  void _consumeDjTransitionOverride() {
+    _nextTransitionOverride = null;
+    _nextTransitionSeconds = null;
+  }
+
   /// Configures A/B transitions. `seconds <= 0` (or [DjTransitionType.cut])
   /// restores the original, immediate single-player behaviour.
   void setCrossfade(double seconds, DjTransitionType style) {
-    final safe = seconds.isFinite && seconds > 0
-        ? seconds.clamp(0.0, 30.0)
-        : 0.0;
+    final safe =
+        seconds.isFinite && seconds > 0 ? seconds.clamp(0.0, 30.0) : 0.0;
     final wasEnabled = djTransitionsEnabled;
+    _consumeDjTransitionOverride();
     _crossfadeSeconds = safe;
     _transitionStyle = style;
     if (wasEnabled && !djTransitionsEnabled && _transitioning) {
@@ -544,7 +579,8 @@ class AudioPlayerService extends ChangeNotifier {
           );
           notifyListeners();
         } else {
-          _fail('"${track.displayTitle}" could not be loaded. Tap retry.', e, st);
+          _fail(
+              '"${track.displayTitle}" could not be loaded. Tap retry.', e, st);
         }
       } else {
         _releaseStaleTransition(generation, intent);
@@ -971,10 +1007,10 @@ class AudioPlayerService extends ChangeNotifier {
   // A/B DJ transitions. Inactive until setCrossfade() supplies a duration.
   //--------------------------------------------------------------------------
 
-  Duration _effectiveDjDuration() {
-    switch (_transitionStyle) {
+  Duration _durationFor(DjTransitionType type, double seconds) {
+    switch (type) {
       case DjTransitionType.crossfade:
-        return Duration(milliseconds: (_crossfadeSeconds * 1000).round());
+        return Duration(milliseconds: (seconds * 1000).round());
       case DjTransitionType.quickBlend:
         return const Duration(seconds: 2);
       case DjTransitionType.fadeOutIn:
@@ -984,6 +1020,11 @@ class AudioPlayerService extends ChangeNotifier {
         return Duration.zero;
     }
   }
+
+  Duration _effectiveDjDuration() => _durationFor(
+        _activeTransitionType,
+        _activeCrossfadeSeconds,
+      );
 
   Track? _upcomingTrack() {
     if (_playlist != null && _playlistIndex + 1 < _playlistTracks.length) {
@@ -1053,9 +1094,12 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> _startDjTransition(Track next) async {
-    if (_transitioning || !djTransitionsEnabled || _currentTrack == null) return;
+    if (_transitioning || !djTransitionsEnabled || _currentTrack == null)
+      return;
     final generation = _playGeneration;
     final intent = _intentGeneration;
+    final transitionType = _activeTransitionType;
+    final transitionSeconds = _activeCrossfadeSeconds;
     _transitioning = true;
     _djGeneration = generation;
     _djIntent = intent;
@@ -1066,7 +1110,9 @@ class AudioPlayerService extends ChangeNotifier {
     _djPausedDuringTransition = false;
     _djRampProgress = 0;
     _djRampElapsed = Duration.zero;
-    _djDuration = _effectiveDjDuration();
+    _djTransitionType = transitionType;
+    _djDuration = _durationFor(transitionType, transitionSeconds);
+    _consumeDjTransitionOverride();
 
     // Consume the upcoming track now. A failed load puts it back at the front
     // so the ordinary natural-end path can still try it.
@@ -1162,7 +1208,7 @@ class AudioPlayerService extends ChangeNotifier {
     final t = progress.clamp(0.0, 1.0);
     _djRampProgress = t;
     final volumes = DjTransitionCurve.volumes(
-      type: _transitionStyle,
+      type: _djTransitionType,
       progress: t,
     );
     unawaited(_playerAt(_djOutgoingSlot).setVolume(volumes.outgoing));
@@ -1388,9 +1434,8 @@ class AudioPlayerService extends ChangeNotifier {
           .curateNext(context)
           .timeout(const Duration(seconds: 6));
       if (!_stillValid(generation, intent) || !_queue.isEmpty) return;
-      final songs = _songsFromSegment(segment)
-          .where(extractor.isSongTrack)
-          .toList();
+      final songs =
+          _songsFromSegment(segment).where(extractor.isSongTrack).toList();
       if (songs.isEmpty) return;
       _queue.addAllUnique(songs, excluding: track);
       _onQueueChanged();
@@ -1411,7 +1456,9 @@ class AudioPlayerService extends ChangeNotifier {
     return songs;
   }
 
-  List<Track> _recentTracksForCuration() => history.entries.take(10).map(
+  List<Track> _recentTracksForCuration() => history.entries
+      .take(10)
+      .map(
         (entry) => Track(
           id: entry.id,
           source: entry.source,
@@ -1420,7 +1467,8 @@ class AudioPlayerService extends ChangeNotifier {
           artworkUrl: entry.artworkUrl,
           duration: Duration(seconds: entry.durationSeconds),
         ),
-      ).toList();
+      )
+      .toList();
 
   Future<void> _prefetchMore() async {
     if (_queue.isEmpty) unawaited(_ensureAutoplayCandidates());

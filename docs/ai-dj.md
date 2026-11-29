@@ -12,7 +12,8 @@ picks, short spoken lines, and transition parameters.
   “who is this?”, and store “remember …” notes locally.
 - **Key available:** `AiDjCurator` calls NVIDIA NIM with up to five tool loops.
   Invalid, repeated, or unknown picks are dropped and the rule-based curator
-  tops up/falls back.
+  tops up/falls back. `queue_vibe` turns an open-ended mood into real queued
+  songs, so "keep the energy up" acts instead of only talking.
 
 ## Key handling
 
@@ -35,6 +36,9 @@ Diagnostics redact Authorization values.
 - `TransitionEngine` owns two players behind one API with equal-power
   crossfades, quick blend, fade-out/in, talk-over, and cut. Metadata switches
   at 50%; seek, pause, repeat-one, and failed loads cancel safely.
+- The DJ may name a transition in `queue_tracks` or `queue_vibe`. It is applied
+  as a one-shot override for the next song; later manual skips keep the style
+  chosen in Settings.
 
 ## Voice and accessibility
 

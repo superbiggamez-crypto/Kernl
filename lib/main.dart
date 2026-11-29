@@ -186,6 +186,7 @@ class _KernlAppState extends State<KernlApp> {
   bool _clipboardShown = false;
   String? _handoffKey;
   String? _notifiedKey;
+  String? _notifiedTrackKey;
 
   @override
   void initState() {
@@ -350,6 +351,12 @@ class _KernlAppState extends State<KernlApp> {
     final track = player.currentTrack;
     final next = player.nextTrack;
     final total = player.duration;
+    final trackKey = track == null ? '' : '${track.source}|${track.id}';
+    if (trackKey != _notifiedTrackKey) {
+      _notifiedTrackKey = trackKey;
+      _notifiedKey = null;
+      unawaited(KernlFeatures.instance.notifications.cancelNextTrack());
+    }
     if (track != null &&
         next != null &&
         player.isPlaying &&

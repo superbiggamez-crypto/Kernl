@@ -47,8 +47,8 @@ class AiDjCurator implements QueueCurator {
     final selected = <Track>[];
     final reasons = <String, String>{};
     final transitions = <String>[];
-    final explicitRequest = ctx.userMessage != null &&
-        ctx.userMessage!.trim().isNotEmpty;
+    final explicitRequest =
+        ctx.userMessage != null && ctx.userMessage!.trim().isNotEmpty;
 
     final loop = await nim.runToolLoop(
       messages: messages,
@@ -91,6 +91,49 @@ class AiDjCurator implements QueueCurator {
               'message': selected.isEmpty
                   ? 'No valid picks. Try search_catalog.'
                   : 'Queued ${selected.length} track(s).',
+            };
+
+          case 'queue_vibe':
+            final rawQuery = call.arguments['query']?.toString().trim() ?? '';
+            final query = cleanText(rawQuery, maxWords: 12, maxChars: 80);
+            final rawCount = call.arguments['count'];
+            final count = rawCount is num ? rawCount.toInt().clamp(1, 5) : 3;
+            final reason = cleanText(
+              call.arguments['reason']?.toString() ?? 'For this vibe',
+              maxWords: 12,
+              maxChars: 80,
+            );
+            final transition = call.arguments['transition']?.toString();
+            if (transition != null &&
+                const {
+                  'crossfade',
+                  'quick_blend',
+                  'fade_out_in',
+                  'talk_over',
+                  'cut',
+                }.contains(transition)) {
+              transitions.add(transition);
+            }
+            if (query.isEmpty) {
+              return {'ok': false, 'queued': 0, 'error': 'empty_query'};
+            }
+            final results = await extractor.search(query);
+            for (final track in results) {
+              if (selected.length >= count) break;
+              if (!explicitRequest && ctx.recentIds.contains(_key(track))) {
+                continue;
+              }
+              if (_sameArtistCount(selected, track) >= 2) continue;
+              if (selected.contains(track)) continue;
+              selected.add(track);
+              reasons[track.id] = reason;
+            }
+            return {
+              'ok': selected.isNotEmpty,
+              'queued': selected.length,
+              'message': selected.isEmpty
+                  ? 'No songs found for "$query".'
+                  : 'Queued ${selected.length} song(s) for "$query".',
             };
 
           case 'search_catalog':
@@ -199,7 +242,8 @@ class AiDjCurator implements QueueCurator {
     final now = ctx.now;
     return buildDjContextMessage(
       now: {
-        'local_time': '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}',
+        'local_time':
+            '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}',
         'weekday': now.weekday,
         'part_of_day': now.hour < 12
             ? 'morning'
@@ -279,7 +323,8 @@ class AiDjCurator implements QueueCurator {
       RegExp(r'([*_`~>#\[\]])'),
       (_) => '',
     );
-    text = text.replaceAll(RegExp(r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]', unicode: true), '');
+    text = text.replaceAll(
+        RegExp(r'[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]', unicode: true), '');
     text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (text.isEmpty) return '';
 
