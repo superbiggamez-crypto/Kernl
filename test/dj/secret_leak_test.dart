@@ -38,6 +38,18 @@ void main() {
 
     expect(offenders, isEmpty, reason: 'Found secret prefix in $offenders');
   });
+
+  test('iOS generates secrets without the Swift interpreter', () {
+    final project =
+        File('ios/Runner.xcodeproj/project.pbxproj').readAsStringSync();
+    expect(project.contains('xcrun swift'), isFalse);
+    expect(
+      project.contains(
+        r'/usr/bin/python3 \"$SRCROOT/scripts/generate_secrets.py\"',
+      ),
+      isTrue,
+    );
+  });
 }
 
 bool _contains(File file, String needle) {

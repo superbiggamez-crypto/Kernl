@@ -1,13 +1,15 @@
 # iOS secrets generation
 
-`GenerateSecrets.swift` runs in the Runner target's **Generate Secrets** build phase, before sources are compiled.
+`generate_secrets.py` runs in the Runner target's **Generate Secrets** build phase, before sources are compiled.
 
 In Codemagic, store the NIM API key as a secure environment variable named `NVIDIA` in the `main` variable group. That group is referenced by `workflows.kernl-ios.environment.groups` in `codemagic.yaml`. The script reads `NVIDIA` directly.
 
 The build phase invokes:
 
 ```sh
-xcrun swift "$SRCROOT/scripts/GenerateSecrets.swift"
+/usr/bin/python3 "$SRCROOT/scripts/generate_secrets.py"
 ```
 
-Every build creates a fresh 256-bit AES-GCM key, encrypts the API key, and writes `ios/Runner/Generated/KernlSecrets.swift` with only ciphertext, nonce, tag, and three scattered XOR shares. The generated file is gitignored and must never be committed. If `NVIDIA` is not set, the generated `KernlSecrets.nimKey()` returns `nil`.
+Python is used deliberately: the previous `xcrun swift` invocation could fail on Codemagic with `unable to load standard library for target arm64-apple-macosx...` when the selected Xcode/Command Line Tools SDKs disagreed.
+
+Every build creates a fresh random mask, splits it into three XOR shares, and writes `ios/Runner/Generated/KernlSecrets.swift` with only the masked bytes and shares. The generated file is gitignored and must never be committed. If `NVIDIA` is not set, the generated `KernlSecrets.nimKey()` returns `nil`.

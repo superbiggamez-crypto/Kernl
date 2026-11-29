@@ -16,12 +16,12 @@ picks, short spoken lines, and transition parameters.
 
 ## Key handling
 
-`ios/scripts/GenerateSecrets.swift` reads the Codemagic secure variable
-`NVIDIA`, generates a fresh 256-bit key each build, encrypts the value with
-AES-GCM, splits the key into three XOR shares, and writes an ignored generated
-Swift file. Dart reads it through `MethodChannel('kernl/secrets')` →
-`getNimKey`. The value is only held in memory. A custom key may be stored in
-Keychain via `flutter_secure_storage`.
+`ios/scripts/generate_secrets.py` reads the Codemagic secure variable `NVIDIA`,
+generates a fresh random mask each build, splits it into three XOR shares, and
+writes an ignored generated Swift file. Dart reads it through
+`MethodChannel('kernl/secrets')` → `getNimKey`. The value is only held in memory.
+Python is used in the Xcode build phase to avoid a Swift toolchain/SDK mismatch
+on CI. A custom key may be stored in Keychain via `flutter_secure_storage`.
 
 Settings shows only: `Key: built-in ✓`, `Custom key ••••1234`, or `No key`.
 Diagnostics redact Authorization values.

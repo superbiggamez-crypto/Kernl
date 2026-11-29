@@ -34,6 +34,10 @@ migrate_working_dir/
 # Build-time generated iOS secrets
 ios/Runner/Generated/
 
+# Swift Package Manager build directories
+.swiftpm/
+ios/.build/
+
 # Symbolication related
 app.*.symbols
 
