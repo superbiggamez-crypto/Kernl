@@ -107,6 +107,7 @@ Future<void> main() async {
         tempFiles: tempFiles,
         importService: importService,
         urlController: urlController,
+        history: history,
       ),
     ),
   );
@@ -119,6 +120,7 @@ class KernlApp extends StatefulWidget {
   final TempFileManager tempFiles;
   final ImportService importService;
   final StreamController<String> urlController;
+  final HistoryManager history;
 
   const KernlApp({
     super.key,
@@ -128,6 +130,7 @@ class KernlApp extends StatefulWidget {
     required this.tempFiles,
     required this.importService,
     required this.urlController,
+    required this.history,
   });
 
   @override
@@ -356,18 +359,64 @@ class _KernlAppState extends State<KernlApp> {
       theme: buildAppTheme(),
       home: Scaffold(
         backgroundColor: AppColors.background,
-        body: IndexedStack(
-          index: _tab,
-          children: [
-            for (var i = 0; i < _navigatorKeys.length; i++)
-              Navigator(
-                key: _navigatorKeys[i],
-                onGenerateRoute: (settings) => _tabRoute(i, settings),
-              ),
-          ],
+        body: RawKeyboardListener(
+          focusNode: FocusNode(),
+          onKey: (event) {
+            final player = widget.player;
+            if (event.logicalKey == LogicalKeyboardKey.space) {
+              _togglePlayPause(player);
+            } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+              player.seekTo(player.position - const Duration(seconds: 10));
+            } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+              final target = player.position + const Duration(seconds: 10);
+              final total = player.duration;
+              player.seekTo(target > total ? total : target);
+            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+              player.playPrevious();
+            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.arrowRight) {
+              player.skipCurrent();
+            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.keyF) {
+              _selectTab(1);
+            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.keyL) {
+              _toggleLikeCurrent(player);
+            }
+          },
+          child: IndexedStack(
+            index: _tab,
+            children: [
+              for (var i = 0; i < _navigatorKeys.length; i++)
+                Navigator(
+                  key: _navigatorKeys[i],
+                  onGenerateRoute: (settings) => _tabRoute(i, settings),
+                ),
+            ],
+          ),
         ),
         bottomNavigationBar: _bottomBar(),
       ),
+    );
+  }
+
+  Future<void> _togglePlayPause(AudioPlayerService player) async {
+    if (player.isPlaying) {
+      await player.pause();
+    } else {
+      await player.resume();
+    }
+  }
+
+  Future<void> _toggleLikeCurrent(AudioPlayerService player) async {
+    final track = player.currentTrack;
+    if (track == null) return;
+    await widget.history.recordPlay(
+      trackId: track.id,
+      title: track.displayTitle,
+      artist: track.displayArtist,
+      source: track.source,
+      listenPercent: 100.0,
+      completedPlay: true,
+      artworkUrl: track.artworkUrl,
+      durationSeconds: track.duration.inSeconds,
     );
   }
 
