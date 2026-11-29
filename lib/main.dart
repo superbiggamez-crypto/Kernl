@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show ImageFilter;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:path_provider/path_provider.dart';
@@ -55,15 +56,20 @@ Future<void> main() async {
   );
 
   final extractor = ExtractorService();
-  await extractor.loadSettings();
 
-  // Copy the bundled Kernl logo to app documents so it can be used as
-  // lock-screen artwork when a track has no artwork.
-  final logoData = await rootBundle.load('assets/branding/kernl_logo.png');
-  final logoDir = await getApplicationDocumentsDirectory();
-  final logoFile = File('${logoDir.path}/kernl_logo.png');
-  await logoFile.writeAsBytes(logoData.buffer.asUint8List());
-  KernlAudioHandler.logoFilePath = logoFile.path;
+  // These independent startup tasks are both required before audio service
+  // initialization, so run them concurrently instead of serially.
+  await Future.wait<void>([
+    extractor.loadSettings(),
+    () async {
+      // Copy the bundled logo for lock-screen artwork when a track has none.
+      final logoData = await rootBundle.load('assets/branding/kernl_logo.png');
+      final logoDir = await getApplicationDocumentsDirectory();
+      final logoFile = File('${logoDir.path}/kernl_logo.png');
+      await logoFile.writeAsBytes(logoData.buffer.asUint8List());
+      KernlAudioHandler.logoFilePath = logoFile.path;
+    }(),
+  ]);
 
   // Handle incoming kernl:// URLs (e.g. kernl://play?id=..., kernl://import?url=...)
   final urlController = StreamController<String>.broadcast();
@@ -179,6 +185,7 @@ class _KernlAppState extends State<KernlApp> {
   StreamSubscription<String>? _quickActionSub;
   StreamSubscription<String>? _spotlightSub;
   Timer? _featureTimer;
+  final FocusNode _keyboardFocusNode = FocusNode();
   int _tab = 0;
   String _searchSeed = '';
   int _searchNonce = 0;
@@ -291,6 +298,7 @@ class _KernlAppState extends State<KernlApp> {
     _quickActionSub?.cancel();
     _spotlightSub?.cancel();
     _featureTimer?.cancel();
+    _keyboardFocusNode.dispose();
     if (mounted) context.read<DjConfig>().removeListener(_onDjConfigChanged);
     widget.player.removeListener(_onPlayerChangedForFeatures);
     unawaited(widget.handler.close());
@@ -656,7 +664,7 @@ class _KernlAppState extends State<KernlApp> {
             child: KernlLogo(size: 24, rounded: false),
           ),
           child: RawKeyboardListener(
-            focusNode: FocusNode(),
+            focusNode: _keyboardFocusNode,
             onKey: (event) {
               final player = widget.player;
               if (event.logicalKey == LogicalKeyboardKey.space) {
@@ -708,90 +716,118 @@ class _KernlAppState extends State<KernlApp> {
   Future<void> _toggleLikeCurrent(AudioPlayerService player) async {
     final track = player.currentTrack;
     if (track == null) return;
-    await widget.history.recordPlay(
-      trackId: track.id,
-      title: track.displayTitle,
-      artist: track.displayArtist,
-      source: track.source,
-      listenPercent: 100.0,
-      completedPlay: true,
-      artworkUrl: track.artworkUrl,
-      durationSeconds: track.duration.inSeconds,
-    );
+    try {
+      final storage = context.read<PlaylistStorage>();
+      final liked = await storage.isLiked(track);
+      await storage.setLiked(track, !liked);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            liked ? 'Removed from Liked Songs.' : 'Added to Liked Songs.',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (error, stackTrace) {
+      debugPrint(
+          'Could not toggle current track favorite: $error\n$stackTrace');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not update Liked Songs.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
   }
 
   Widget _bottomBar() {
     return Consumer<AudioPlayerService>(
       builder: (context, player, _) {
         final hasTrack = player.currentTrack != null;
-        return Container(
-          decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Colors.transparent, AppColors.background],
-              stops: [0, 0.35],
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (hasTrack) _miniPlayer(player) else const SizedBox(height: 4),
-              Theme(
-                data: Theme.of(context).copyWith(
-                  navigationBarTheme: NavigationBarThemeData(
-                    backgroundColor: Colors.transparent,
-                    surfaceTintColor: Colors.transparent,
-                    indicatorColor: Colors.transparent,
-                    shadowColor: Colors.transparent,
-                    labelTextStyle: WidgetStateProperty.resolveWith<TextStyle>(
-                      (states) => TextStyle(
-                        fontFamily: AppFont.family,
-                        fontSize: 10,
-                        fontWeight: states.contains(WidgetState.selected)
-                            ? FontWeight.w700
-                            : FontWeight.w500,
-                        color: states.contains(WidgetState.selected)
-                            ? AppColors.text
-                            : AppColors.tertiaryText,
-                      ),
-                    ),
-                    iconTheme: WidgetStateProperty.resolveWith<IconThemeData>(
-                      (states) => IconThemeData(
-                        color: states.contains(WidgetState.selected)
-                            ? AppColors.text
-                            : AppColors.tertiaryText,
-                        size: 22,
-                      ),
-                    ),
+        return ClipRect(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              decoration: BoxDecoration(
+                color: AppColors.background.withOpacity(0.78),
+                border: Border(
+                  top: BorderSide(
+                    color: Colors.white.withOpacity(0.10),
+                    width: 0.5,
                   ),
                 ),
-                child: NavigationBar(
-                  height: 62,
-                  elevation: 0,
-                  selectedIndex: _tab,
-                  onDestinationSelected: (index) => _selectTab(index),
-                  destinations: const [
-                    NavigationDestination(
-                      icon: Icon(Icons.home_outlined),
-                      selectedIcon: Icon(Icons.home),
-                      label: 'Home',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.search_outlined),
-                      selectedIcon: Icon(Icons.search),
-                      label: 'Search',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.library_music_outlined),
-                      selectedIcon: Icon(Icons.library_music),
-                      label: 'Your Library',
-                    ),
-                  ],
-                ),
               ),
-              const SizedBox(height: 4),
-            ],
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (hasTrack)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: _miniPlayer(player),
+                    )
+                  else
+                    const SizedBox(height: 4),
+                  Theme(
+                    data: Theme.of(context).copyWith(
+                      navigationBarTheme: NavigationBarThemeData(
+                        backgroundColor: Colors.transparent,
+                        surfaceTintColor: Colors.transparent,
+                        indicatorColor: Colors.transparent,
+                        shadowColor: Colors.transparent,
+                        labelTextStyle:
+                            WidgetStateProperty.resolveWith<TextStyle>(
+                          (states) => TextStyle(
+                            fontFamily: AppFont.family,
+                            fontSize: 10,
+                            fontWeight: states.contains(WidgetState.selected)
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: states.contains(WidgetState.selected)
+                                ? AppColors.text
+                                : AppColors.tertiaryText,
+                          ),
+                        ),
+                        iconTheme:
+                            WidgetStateProperty.resolveWith<IconThemeData>(
+                          (states) => IconThemeData(
+                            color: states.contains(WidgetState.selected)
+                                ? AppColors.text
+                                : AppColors.tertiaryText,
+                            size: 22,
+                          ),
+                        ),
+                      ),
+                    ),
+                    child: NavigationBar(
+                      height: 62,
+                      elevation: 0,
+                      selectedIndex: _tab,
+                      onDestinationSelected: (index) => _selectTab(index),
+                      destinations: const [
+                        NavigationDestination(
+                          icon: Icon(Icons.home_outlined),
+                          selectedIcon: Icon(Icons.home),
+                          label: 'Home',
+                        ),
+                        NavigationDestination(
+                          icon: Icon(Icons.search_outlined),
+                          selectedIcon: Icon(Icons.search),
+                          label: 'Search',
+                        ),
+                        NavigationDestination(
+                          icon: Icon(Icons.library_music_outlined),
+                          selectedIcon: Icon(Icons.library_music),
+                          label: 'Your Library',
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                ],
+              ),
+            ),
           ),
         );
       },

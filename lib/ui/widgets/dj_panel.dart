@@ -118,6 +118,7 @@ class _DjPanelState extends State<DjPanel> {
                       Expanded(
                         child: TextField(
                           controller: _controller,
+                          enabled: !dj.isProcessingChat,
                           textInputAction: TextInputAction.send,
                           onSubmitted: (_) => _send(dj),
                           decoration: const InputDecoration(
@@ -127,7 +128,8 @@ class _DjPanelState extends State<DjPanel> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.send),
-                        onPressed: () => _send(dj),
+                        onPressed:
+                            dj.isProcessingChat ? null : () => _send(dj),
                       ),
                     ],
                   ),
@@ -208,7 +210,9 @@ class _DjPanelState extends State<DjPanel> {
                 padding: const EdgeInsets.only(right: 8),
                 child: ActionChip(
                   label: Text(chip, style: AppFont.caption),
-                  onPressed: () => unawaited(dj.sendChat(chip)),
+                  onPressed: dj.isProcessingChat
+                      ? null
+                      : () => unawaited(dj.sendChat(chip)),
                 ),
               ),
           ],
@@ -217,7 +221,7 @@ class _DjPanelState extends State<DjPanel> {
 
   void _send(DjController dj) {
     final text = _controller.text;
-    if (text.trim().isEmpty) return;
+    if (text.trim().isEmpty || dj.isProcessingChat) return;
     _controller.clear();
     FocusScope.of(context).unfocus();
     unawaited(dj.sendChat(text));

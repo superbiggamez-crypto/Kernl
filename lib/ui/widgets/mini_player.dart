@@ -129,7 +129,11 @@ class MiniPlayer extends StatelessWidget {
                             ],
                           ),
                         ),
-                        _MiniControl(player: player, onToggle: onToggle),
+                        _MiniControl(
+                          player: player,
+                          onToggle: onToggle,
+                          onNext: onNext,
+                        ),
                         const SizedBox(width: 2),
                       ],
                     ),
@@ -153,8 +157,13 @@ class MiniPlayer extends StatelessWidget {
 class _MiniControl extends StatelessWidget {
   final AudioPlayerService player;
   final Future<void> Function() onToggle;
+  final Future<void> Function() onNext;
 
-  const _MiniControl({required this.player, required this.onToggle});
+  const _MiniControl({
+    required this.player,
+    required this.onToggle,
+    required this.onNext,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -186,16 +195,30 @@ class _MiniControl extends StatelessWidget {
         },
       );
     }
-    return IconButton(
-      icon: Icon(
-        player.isPlaying ? Icons.pause : Icons.play_arrow,
-        color: AppColors.text,
-        size: 26,
-      ),
-      onPressed: () {
-        HapticFeedback.lightImpact();
-        unawaited(onToggle());
-      },
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          icon: Icon(
+            player.isPlaying ? Icons.pause : Icons.play_arrow,
+            color: AppColors.text,
+            size: 26,
+          ),
+          tooltip: player.isPlaying ? 'Pause' : 'Play',
+          onPressed: () {
+            HapticFeedback.lightImpact();
+            unawaited(onToggle());
+          },
+        ),
+        IconButton(
+          icon: const Icon(Icons.skip_next, color: AppColors.text, size: 24),
+          tooltip: 'Skip to next track',
+          onPressed: () {
+            HapticFeedback.lightImpact();
+            unawaited(onNext());
+          },
+        ),
+      ],
     );
   }
 }

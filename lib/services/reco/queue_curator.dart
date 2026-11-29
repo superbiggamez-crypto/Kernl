@@ -1,7 +1,5 @@
 import 'dart:math';
 
-import 'package:http/http.dart' as http;
-
 import '../../models/track.dart';
 import '../extractor_service.dart';
 import 'candidate_source.dart';
@@ -72,19 +70,16 @@ class RuleBasedCurator implements QueueCurator {
     StreamRanker? ranker,
     TasteProfile? taste,
     List<CandidateSource>? sources,
-    http.Client? httpClient,
   })  : config = config ?? const RecoConfig(),
         _taste = taste ?? TasteProfile.instance,
         _ranker = ranker ?? StreamRanker(taste: taste, config: config),
-        _sources = sources,
-        _httpClient = httpClient ?? http.Client();
+        _sources = sources;
 
   final ExtractorService extractor;
   final RecoConfig config;
   final TasteProfile _taste;
   final StreamRanker _ranker;
   final List<CandidateSource>? _sources;
-  final http.Client _httpClient;
 
   @override
   Future<CuratedSegment?> nextSegment(CurationContext ctx) => curateNext(ctx);
@@ -135,9 +130,9 @@ class RuleBasedCurator implements QueueCurator {
   }
 
   Future<List<CandidateTrack>> _candidates(CurationContext context) async {
+    // Deezer currently returns metadata IDs with no playable stream mapping.
     final sources = _sources ?? <CandidateSource>[
       YouTubeCandidateSource(extractor),
-      DeezerCandidateSource(client: _httpClient),
     ];
     final all = <CandidateTrack>[];
     for (final source in sources) {

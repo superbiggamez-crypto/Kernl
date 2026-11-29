@@ -83,6 +83,7 @@ class DjController extends ChangeNotifier {
   final List<String> _diagnostics = [];
   Track? _lastPlayerTrack;
   StreamSubscription<double>? _voiceProgressSub;
+  bool _chatInFlight = false;
 
   DjState get state => _state;
   String get status => _status;
@@ -90,6 +91,7 @@ class DjController extends ChangeNotifier {
   String get reason => _reason;
   double get voiceProgress => _voiceProgress;
   bool get voiceMuted => _voiceMuted;
+  bool get isProcessingChat => _chatInFlight;
   bool get isOn => config.enabled && _state != DjState.off;
   bool get isLive => _state == DjState.live || _state == DjState.speaking;
   bool get introShown => config.introShown;
@@ -221,7 +223,27 @@ class DjController extends ChangeNotifier {
 
   Future<void> sendChat(String raw) async {
     final text = raw.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty || _chatInFlight) return;
+    _chatInFlight = true;
+    notifyListeners();
+    try {
+      await _sendChatMessage(text);
+    } catch (error) {
+      _logFailure('CHAT', error);
+      memory.addAssistantMessage('I couldn’t reach the DJ just now. Try again.');
+      _setState(DjState.offline, 'Offline DJ');
+      try {
+        await memory.save();
+      } catch (saveError) {
+        _logFailure('CHAT_SAVE', saveError);
+      }
+    } finally {
+      _chatInFlight = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _sendChatMessage(String text) async {
     memory.addUserMessage(text);
     notifyListeners();
 
@@ -238,17 +260,36 @@ class DjController extends ChangeNotifier {
     stopwatch.stop();
     _logCall(stopwatch.elapsedMilliseconds, segment?.metadata ?? const {});
 
-    if (segment == null || segment.tracks.isEmpty) {
+    final skipRequested = segment?.metadata['skip'] == true;
+    var skipFailed = false;
+    if (skipRequested) {
+      try {
+        await player.skipCurrent();
+      } catch (error) {
+        skipFailed = true;
+        _logFailure('CHAT_SKIP', error);
+      }
+    }
+
+    if (segment == null ||
+        (segment.tracks.isEmpty && !skipRequested)) {
       await _speak(_scripts.fallback());
       _setState(DjState.offline, 'Reconnecting…');
       await memory.save();
       return;
     }
 
-    await _applySegment(segment, announce: true);
+    if (segment.tracks.isNotEmpty) {
+      await _applySegment(segment, announce: true);
+    }
     final reply = segment.metadata['reply']?.toString();
     final answer = AiDjCurator.cleanText(
-      reply ?? segment.introText ?? _scripts.gotIt(),
+      reply ??
+          (skipFailed
+              ? 'I couldn’t skip that track just now.'
+              : skipRequested
+                  ? _scripts.gotIt()
+                  : segment.introText ?? _scripts.gotIt()),
     );
     memory.addAssistantMessage(answer);
     if (config.voiceEnabled) await _speak(answer, shortOnly: true);
