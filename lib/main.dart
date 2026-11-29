@@ -55,15 +55,20 @@ Future<void> main() async {
   );
 
   final extractor = ExtractorService();
-  await extractor.loadSettings();
 
-  // Copy the bundled Kernl logo to app documents so it can be used as
-  // lock-screen artwork when a track has no artwork.
-  final logoData = await rootBundle.load('assets/branding/kernl_logo.png');
-  final logoDir = await getApplicationDocumentsDirectory();
-  final logoFile = File('${logoDir.path}/kernl_logo.png');
-  await logoFile.writeAsBytes(logoData.buffer.asUint8List());
-  KernlAudioHandler.logoFilePath = logoFile.path;
+  // These independent startup tasks are both required before audio service
+  // initialization, so run them concurrently instead of serially.
+  await Future.wait<void>([
+    extractor.loadSettings(),
+    () async {
+      // Copy the bundled logo for lock-screen artwork when a track has none.
+      final logoData = await rootBundle.load('assets/branding/kernl_logo.png');
+      final logoDir = await getApplicationDocumentsDirectory();
+      final logoFile = File('${logoDir.path}/kernl_logo.png');
+      await logoFile.writeAsBytes(logoData.buffer.asUint8List());
+      KernlAudioHandler.logoFilePath = logoFile.path;
+    }(),
+  ]);
 
   // Handle incoming kernl:// URLs (e.g. kernl://play?id=..., kernl://import?url=...)
   final urlController = StreamController<String>.broadcast();
@@ -179,6 +184,7 @@ class _KernlAppState extends State<KernlApp> {
   StreamSubscription<String>? _quickActionSub;
   StreamSubscription<String>? _spotlightSub;
   Timer? _featureTimer;
+  final FocusNode _keyboardFocusNode = FocusNode();
   int _tab = 0;
   String _searchSeed = '';
   int _searchNonce = 0;
@@ -291,6 +297,7 @@ class _KernlAppState extends State<KernlApp> {
     _quickActionSub?.cancel();
     _spotlightSub?.cancel();
     _featureTimer?.cancel();
+    _keyboardFocusNode.dispose();
     if (mounted) context.read<DjConfig>().removeListener(_onDjConfigChanged);
     widget.player.removeListener(_onPlayerChangedForFeatures);
     unawaited(widget.handler.close());
@@ -656,7 +663,7 @@ class _KernlAppState extends State<KernlApp> {
             child: KernlLogo(size: 24, rounded: false),
           ),
           child: RawKeyboardListener(
-            focusNode: FocusNode(),
+            focusNode: _keyboardFocusNode,
             onKey: (event) {
               final player = widget.player;
               if (event.logicalKey == LogicalKeyboardKey.space) {

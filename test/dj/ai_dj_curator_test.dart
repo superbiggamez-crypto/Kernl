@@ -113,6 +113,12 @@ NimToolCall _vibeCall(String query, {String? transition}) => NimToolCall(
       },
     );
 
+NimToolCall _skipCall() => const NimToolCall(
+      id: 'call_skip',
+      name: 'skip_current',
+      arguments: {'reason': 'The listener asked to skip.'},
+    );
+
 DjCurationContext _context({
   required List<CandidateTrack> candidates,
   List<String> recentIds = const [],
@@ -274,6 +280,19 @@ void main() {
 
     expect(segment?.tracks.single.id, 'fallback');
     expect(segment?.metadata['usedFallback'], isTrue);
+  });
+
+  test('preserves an authorized skip action when using fallback tracks',
+      () async {
+    final segment = await curatorFor(
+      _FakeNim(NimToolLoopResult(toolCalls: [_skipCall()])),
+    ).nextSegment(
+      _context(candidates: const [], userMessage: 'skip this song'),
+    );
+
+    expect(segment, isNotNull);
+    expect(segment!.metadata['skip'], isTrue);
+    expect(segment.metadata['usedFallback'], isTrue);
   });
 
   test('cleanText caps two sentences and thirty words', () {

@@ -67,9 +67,10 @@ class DjCandidateProvider {
     Track seed, {
     int limit = 40,
   }) async {
+    // Keep recommendation IDs aligned with sources the playback resolver can
+    // play; Deezer results are metadata-only in this app.
     final sources = <CandidateSource>[
       YouTubeCandidateSource(extractor),
-      DeezerCandidateSource(),
     ];
     final results = await Future.wait(
       sources.map(

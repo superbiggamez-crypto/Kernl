@@ -199,15 +199,32 @@ class AiDjCurator implements QueueCurator {
 
     if (loop.fellBack || selected.isEmpty) {
       final fallbackSegment = await _fallback.nextSegment(ctx);
-      if (fallbackSegment == null) return null;
+      if (fallbackSegment == null) {
+        if (effects.isEmpty) return null;
+        return CuratedSegment(
+          tracks: const <Track>[],
+          introText: effects['reply']?.toString() ??
+              effects['say']?.toString() ??
+              '',
+          reasons: const <String, String>{},
+          metadata: Map.unmodifiable({
+            ...effects,
+            'usedFallback': true,
+            'usage': loop.usage,
+          }),
+        );
+      }
       return CuratedSegment(
         tracks: fallbackSegment.tracks,
-        introText: fallbackSegment.introText,
+        introText: effects['reply']?.toString() ??
+            effects['say']?.toString() ??
+            fallbackSegment.introText,
         reasons: fallbackSegment.reasons,
         metadata: {
           ...fallbackSegment.metadata,
+          ...effects,
           'usedFallback': true,
-          if (effects['reply'] != null) 'reply': effects['reply'],
+          'usage': loop.usage,
         },
       );
     }
