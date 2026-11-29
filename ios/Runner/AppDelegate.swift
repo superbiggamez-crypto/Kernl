@@ -9,10 +9,15 @@ import AVFoundation
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     GeneratedPluginRegistrant.register(with: self)
-    registerMediaPlatformViews(with: self.registrar)
-    registerSystemMonitorChannels(with: self.registrar)
-    registerAccessibilityChannels(with: self.registrar)
-    registerKernlFeaturesChannels(with: self.registrar)
+
+    // `registrar` is a method on FlutterPluginRegistry. Passing the bare
+    // method reference used to send `(String) -> FlutterPluginRegistrar?`
+    // into APIs that expect the registrar itself.
+    let registrar = self.registrar(forPlugin: "KernlPlugins")!
+    registerMediaPlatformViews(with: registrar)
+    registerSystemMonitorChannels(with: registrar)
+    registerAccessibilityChannels(with: registrar)
+    registerKernlFeaturesChannels(with: registrar)
 
     // Cache a cold-launch shortcut until Dart installs its listener.
     if let shortcut = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
@@ -21,7 +26,7 @@ import AVFoundation
 
     let secretsChannel = FlutterMethodChannel(
       name: "kernl/secrets",
-      binaryMessenger: self.registrar(forPlugin: "KernlSecrets")!.messenger()
+      binaryMessenger: registrar.messenger()
     )
     secretsChannel.setMethodCallHandler { (call, result) in
       if call.method == "getNimKey" {
@@ -42,7 +47,7 @@ import AVFoundation
     // Handle kernl:// URLs
     let channel = FlutterMethodChannel(
       name: "com.kernl.url_handler",
-      binaryMessenger: self.registrar(forPlugin: "KernlUrlHandler")!.messenger()
+      binaryMessenger: registrar.messenger()
     )
     channel.setMethodCallHandler { (call, result) in
       if call.method == "getInitialUrl" {
@@ -65,9 +70,10 @@ import AVFoundation
     open url: URL,
     options: [UIApplication.OpenURLOptionsKey: Any] = [:]
   ) -> Bool {
+    let registrar = self.registrar(forPlugin: "KernlUrlHandler")!
     let channel = FlutterMethodChannel(
       name: "com.kernl.url_handler",
-      binaryMessenger: self.registrar(forPlugin: "KernlUrlHandler")!.messenger()
+      binaryMessenger: registrar.messenger()
     )
     channel.invokeMethod("onUrl", arguments: url.absoluteString)
     return true

@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Flutter
 import UIKit
 
@@ -9,6 +10,7 @@ import UIKit
 /// safely no-ops otherwise.
 @available(iOS 15.0, *)
 final class PiPHandler: NSObject, AVPictureInPictureControllerDelegate {
+  static var shared: PiPHandler?
   private let channel: FlutterMethodChannel
   private let player = AVPlayer()
   private var playerLayer: AVPlayerLayer?
@@ -39,7 +41,7 @@ final class PiPHandler: NSObject, AVPictureInPictureControllerDelegate {
       }
       return
     }
-    _ = PiPHandler(messenger: messenger)
+    shared = PiPHandler(messenger: messenger)
   }
 
   private func setup() {

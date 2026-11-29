@@ -8,6 +8,7 @@ import UserNotifications
 /// Authorization is requested from the first `scheduleNextTrack` call, never at
 /// launch. Later calls reuse the existing permission state.
 final class KernlNotificationHandler: NSObject, UNUserNotificationCenterDelegate {
+  static var shared: KernlNotificationHandler?
   private let channel: FlutterMethodChannel
   private let center = UNUserNotificationCenter.current()
   private let notificationID = "com.kernl.next_track"
@@ -28,7 +29,7 @@ final class KernlNotificationHandler: NSObject, UNUserNotificationCenterDelegate
   }
 
   static func register(messenger: FlutterBinaryMessenger) {
-    _ = KernlNotificationHandler(messenger: messenger)
+    shared = KernlNotificationHandler(messenger: messenger)
   }
 
   private func handle(_ call: FlutterMethodCall,

@@ -1,6 +1,7 @@
+import AVKit
 import Flutter
-import UIKit
 import MediaPlayer
+import UIKit
 
 /// A Flutter platform view that wraps AVRoutePickerView.
 /// Shows the system route picker (AirPlay, Bluetooth, etc.) when tapped.
@@ -27,7 +28,9 @@ class AVRoutePickerViewFactory: NSObject, FlutterPlatformViewFactory {
 }
 
 class AVRoutePickerViewPlatformView: NSObject, FlutterPlatformView {
-  private let view: AVRoutePickerView
+  // `view` is the FlutterPlatformView method, so the stored view needs a
+  // different name.
+  private let routePicker: AVRoutePickerView
 
   init(
     frame: CGRect,
@@ -35,13 +38,13 @@ class AVRoutePickerViewPlatformView: NSObject, FlutterPlatformView {
     arguments args: Any?,
     messenger: FlutterBinaryMessenger
   ) {
-    self.view = AVRoutePickerView(frame: frame)
-    self.view.tintColor = UIColor.white
+    self.routePicker = AVRoutePickerView(frame: frame)
+    self.routePicker.tintColor = UIColor.white
     super.init()
   }
 
   func view() -> UIView {
-    return view
+    return routePicker
   }
 }
 
@@ -70,7 +73,7 @@ class MPVolumeViewFactory: NSObject, FlutterPlatformViewFactory {
 }
 
 class MPVolumeViewPlatformView: NSObject, FlutterPlatformView {
-  private let view: MPVolumeView
+  private let volumeView: MPVolumeView
 
   init(
     frame: CGRect,
@@ -78,13 +81,13 @@ class MPVolumeViewPlatformView: NSObject, FlutterPlatformView {
     arguments args: Any?,
     messenger: FlutterBinaryMessenger
   ) {
-    self.view = MPVolumeView(frame: frame)
-    self.view.tintColor = UIColor.white
+    self.volumeView = MPVolumeView(frame: frame)
+    self.volumeView.tintColor = UIColor.white
     super.init()
   }
 
   func view() -> UIView {
-    return view
+    return volumeView
   }
 }
 

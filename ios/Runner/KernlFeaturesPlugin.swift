@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Flutter
 import Foundation
 import UIKit
@@ -37,6 +38,7 @@ func registerKernlFeaturesChannels(with registrar: FlutterPluginRegistrar) {
 /// Reports OS version and device shape so Dart can gate features without
 /// guessing. iOS 15 is the baseline for PiP and detent sheets.
 final class KernlVersionHandler: NSObject {
+  static var shared: KernlVersionHandler?
   private let channel: FlutterMethodChannel
 
   init(messenger: FlutterBinaryMessenger) {
@@ -55,6 +57,10 @@ final class KernlVersionHandler: NSObject {
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  static func register(messenger: FlutterBinaryMessenger) {
+    shared = KernlVersionHandler(messenger: messenger)
   }
 
   private var isSimulator: Bool {

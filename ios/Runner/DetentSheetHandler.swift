@@ -7,6 +7,7 @@ import UIKit
 @available(iOS 15.0, *)
 final class KernlDetentSheetHandler: NSObject,
                                      UISheetPresentationControllerDelegate {
+  static var shared: KernlDetentSheetHandler?
   private let channel: FlutterMethodChannel
   private var pendingResult: FlutterResult?
 
@@ -28,7 +29,7 @@ final class KernlDetentSheetHandler: NSObject,
   }
 
   static func register(messenger: FlutterBinaryMessenger) {
-    _ = KernlDetentSheetHandler(messenger: messenger)
+    shared = KernlDetentSheetHandler(messenger: messenger)
   }
 
   private func present(_ call: FlutterMethodCall,

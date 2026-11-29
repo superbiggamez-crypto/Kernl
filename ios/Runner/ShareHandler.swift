@@ -4,6 +4,7 @@ import UIKit
 /// Presents UIActivityViewController from the Flutter app's top view controller.
 /// No share extension or extra dependency is required.
 final class KernlShareHandler: NSObject {
+  static var shared: KernlShareHandler?
   private let channel: FlutterMethodChannel
 
   init(messenger: FlutterBinaryMessenger) {
@@ -29,7 +30,7 @@ final class KernlShareHandler: NSObject {
   }
 
   static func register(messenger: FlutterBinaryMessenger) {
-    _ = KernlShareHandler(messenger: messenger)
+    shared = KernlShareHandler(messenger: messenger)
   }
 
   private func share(text: String, result: @escaping FlutterResult) {

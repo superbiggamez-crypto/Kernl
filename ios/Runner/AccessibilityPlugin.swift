@@ -5,10 +5,13 @@ import UIKit
 ///
 /// Reports:
 /// - Reduce Transparency (UIAccessibility.isReduceTransparencyEnabled)
-/// - Increase Contrast (UIAccessibility.isIncreaseContrastEnabled)
+/// - Increase Contrast (UIAccessibility.isDarkerSystemColorsEnabled)
 /// - Bold Text (UIAccessibility.isBoldTextEnabled)
 /// - Reduce Motion (UIAccessibility.isReduceMotionEnabled)
 class AccessibilityHandler: NSObject {
+  // NotificationCenter does not retain selector observers, so the bridge must
+  // own the handler for the lifetime of the engine.
+  static var shared: AccessibilityHandler?
   private let channel: FlutterMethodChannel
 
   init(messenger: FlutterBinaryMessenger) {
@@ -22,7 +25,7 @@ class AccessibilityHandler: NSObject {
     // Report initial state
     channel.invokeMethod("onAccessibilitySettingsChanged", arguments: [
       "reduceTransparency": UIAccessibility.isReduceTransparencyEnabled,
-      "increaseContrast": UIAccessibility.isIncreaseContrastEnabled,
+      "increaseContrast": UIAccessibility.isDarkerSystemColorsEnabled,
       "boldText": UIAccessibility.isBoldTextEnabled,
       "reduceMotion": UIAccessibility.isReduceMotionEnabled,
     ])
@@ -34,7 +37,7 @@ class AccessibilityHandler: NSObject {
       object: nil)
     NotificationCenter.default.addObserver(self,
       selector: #selector(accessibilitySettingsDidChange),
-      name: UIAccessibility.increaseContrastStatusDidChangeNotification,
+      name: UIAccessibility.darkerSystemColorsStatusDidChangeNotification,
       object: nil)
     NotificationCenter.default.addObserver(self,
       selector: #selector(accessibilitySettingsDidChange),
@@ -53,7 +56,7 @@ class AccessibilityHandler: NSObject {
   @objc private func accessibilitySettingsDidChange() {
     channel.invokeMethod("onAccessibilitySettingsChanged", arguments: [
       "reduceTransparency": UIAccessibility.isReduceTransparencyEnabled,
-      "increaseContrast": UIAccessibility.isIncreaseContrastEnabled,
+      "increaseContrast": UIAccessibility.isDarkerSystemColorsEnabled,
       "boldText": UIAccessibility.isBoldTextEnabled,
       "reduceMotion": UIAccessibility.isReduceMotionEnabled,
     ])
@@ -62,5 +65,5 @@ class AccessibilityHandler: NSObject {
 
 /// Registers accessibility platform channel.
 func registerAccessibilityChannels(with registrar: FlutterPluginRegistrar) {
-  AccessibilityHandler(messenger: registrar.messenger())
+  AccessibilityHandler.shared = AccessibilityHandler(messenger: registrar.messenger())
 }

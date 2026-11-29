@@ -7,6 +7,7 @@ import Foundation
 /// Reports connection status, interface type (cellular vs Wi-Fi),
 /// and cost constraints (low data mode).
 class NetworkMonitorHandler: NSObject {
+  static var shared: NetworkMonitorHandler?
   private let monitor = NWPathMonitor()
   private let channel: FlutterMethodChannel
 
@@ -46,6 +47,7 @@ class NetworkMonitorHandler: NSObject {
 /// Monitors battery and thermal state using ProcessInfo (iOS 11+).
 /// Reports low power mode status and thermal state changes.
 class BatteryMonitorHandler: NSObject {
+  static var shared: BatteryMonitorHandler?
   private let channel: FlutterMethodChannel
   private var thermalStateTimer: Timer?
 
@@ -68,7 +70,7 @@ class BatteryMonitorHandler: NSObject {
     // Monitor for changes
     NotificationCenter.default.addObserver(self,
       selector: #selector(didChangeLowPowerMode),
-      name: NSProcessInfo.isLowPowerModeEnabledDidChangeNotification,
+      name: Notification.Name.NSProcessInfoPowerStateDidChange,
       object: nil)
 
     // Poll thermal state every 5 seconds
@@ -94,6 +96,6 @@ class BatteryMonitorHandler: NSObject {
 
 /// Registers system monitor platform channels.
 func registerSystemMonitorChannels(with registrar: FlutterPluginRegistrar) {
-  NetworkMonitorHandler(messenger: registrar.messenger())
-  BatteryMonitorHandler(messenger: registrar.messenger())
+  NetworkMonitorHandler.shared = NetworkMonitorHandler(messenger: registrar.messenger())
+  BatteryMonitorHandler.shared = BatteryMonitorHandler(messenger: registrar.messenger())
 }
