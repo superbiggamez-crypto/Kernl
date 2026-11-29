@@ -153,8 +153,8 @@ class PlayerScreen extends StatelessWidget {
                                           ),
                                           child: Text(
                                             dj.reason.isEmpty
-                                                ? '· Kernl DJ'
-                                                : '· Kernl DJ · ${dj.reason}',
+                                                ? 'DJ'
+                                                : 'DJ · ${dj.reason}',
                                             style: AppFont.caption.copyWith(
                                               color: AppColors.green,
                                               fontSize: 11,

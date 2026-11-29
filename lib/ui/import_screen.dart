@@ -2,12 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
 
+import '../models/playlist.dart';
+import '../services/audio_player_service.dart';
 import '../services/import/import_models.dart';
 import '../services/import/import_service.dart';
 import '../services/import/playlist_fetcher.dart';
 import '../services/import/track_matcher.dart';
+import '../services/playlist_storage.dart';
 import 'app_theme.dart';
+import 'playlist_screen.dart';
 import 'widgets/artwork.dart';
 
 class ImportScreen extends StatefulWidget {
@@ -28,6 +33,7 @@ class _ImportScreenState extends State<ImportScreen> {
   int _step = 0;
   String? _stepError;
   ImportedPlaylist? _imported;
+  Playlist? _savedPlaylist;
   List<MatchResult> _matches = <MatchResult>[];
   bool _loading = false;
   bool _disposed = false;
@@ -217,18 +223,30 @@ class _ImportScreenState extends State<ImportScreen> {
     });
 
     try {
-      await widget.importService.savePlaylist(
+      final saved = await widget.importService.savePlaylist(
         imported: _imported!,
         matches: _matches,
         playlistName: _nameController.text.trim().isNotEmpty
             ? _nameController.text.trim()
             : _imported!.name,
       );
+      _savedPlaylist = saved;
+
+      // Make the import immediately useful: put matched songs in Up Next.
+      if (mounted) {
+        final tracks = _matches
+            .where((m) => m.match != null)
+            .map((m) => m.match!)
+            .toList();
+        if (tracks.isNotEmpty) {
+          context.read<AudioPlayerService>().queueAll(tracks);
+        }
+      }
 
       if (!_disposed && mounted) {
         setState(() {
           _loading = false;
-          _step = 3;
+          _step = 4; // 3 is Review; completion is the default case.
         });
       }
     } catch (e) {
@@ -873,6 +891,27 @@ class _ImportScreenState extends State<ImportScreen> {
             style: AppFont.caption,
           ),
           const SizedBox(height: 24),
+          if (_savedPlaylist != null)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: GreenButton(
+                label: 'Open playlist',
+                icon: Icons.playlist_play,
+                onPressed: () {
+                  final playlist = _savedPlaylist;
+                  if (playlist == null) return;
+                  Navigator.of(context).push<void>(
+                    MaterialPageRoute<void>(
+                      builder: (_) => PlaylistScreen(
+                        playlistId: playlist.id,
+                        importService: widget.importService,
+                        storage: context.read<PlaylistStorage>(),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
           GreenButton(
             label: 'Done',
             icon: Icons.done,

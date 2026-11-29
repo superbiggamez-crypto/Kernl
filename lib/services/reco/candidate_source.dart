@@ -89,7 +89,9 @@ class YouTubeCandidateSource extends CandidateSource {
     const notSongs = [
       'trailer', 'teaser', 'tutorial', 'podcast', 'interview', 'reaction',
       'review', 'shorts', 'vlog', 'commentary', 'behind the scenes',
-      'making of',
+      'making of', 'compilation', 'full album', 'complete album',
+      'greatest hits', 'best of', 'nonstop', 'continuous', '1 hour',
+      '2 hour', 'hour mix', 'playlist', 'livestream', 'mixed by',
     ];
     if (notSongs.any(title.contains)) return false;
     return track.duration >= const Duration(seconds: 45) &&

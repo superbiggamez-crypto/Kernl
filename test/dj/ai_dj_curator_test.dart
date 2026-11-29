@@ -85,6 +85,7 @@ class _SearchExtractor extends ExtractorService {
     String query, {
     String source = 'all',
     SearchSession? session,
+    bool songsOnly = false,
   }) async =>
       results;
 }

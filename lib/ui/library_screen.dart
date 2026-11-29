@@ -7,12 +7,15 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/history_entry.dart';
+import '../models/playlist.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../services/history_manager.dart';
 import '../services/import/import_service.dart';
+import '../services/playlist_storage.dart';
 import 'app_theme.dart';
 import 'import_screen.dart';
+import 'playlist_screen.dart';
 import 'widgets/kernl_logo.dart';
 import 'widgets/track_tile.dart';
 
@@ -33,6 +36,7 @@ class LibraryScreen extends StatefulWidget {
 class _LibraryScreenState extends State<LibraryScreen> {
   final _history = HistoryManager.instance;
   List<PlayHistoryEntry> _entries = <PlayHistoryEntry>[];
+  List<Playlist> _playlists = <Playlist>[];
   bool _loaded = false;
   bool _recentOnly = true;
   bool _showPlaylists = false;
@@ -68,10 +72,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _load() async {
+    final storage = context.read<PlaylistStorage>();
     final entries = await _history.getHistory();
+    await storage.ensureLoaded();
     if (!mounted) return;
     setState(() {
       _entries = entries;
+      _playlists = storage.playlists;
       _loaded = true;
     });
   }
@@ -173,6 +180,43 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ],
               ),
             ),
+            const SizedBox(height: 8),
+            if (_playlists.isNotEmpty)
+              SizedBox(
+                height: 56,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: _playlists.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 8),
+                  itemBuilder: (context, index) {
+                    final playlist = _playlists[index];
+                    return ActionChip(
+                      avatar: const Icon(Icons.playlist_play, size: 18),
+                      label: Text(
+                        playlist.name,
+                        style: const TextStyle(
+                          fontFamily: AppFont.family,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      backgroundColor: AppColors.highlight,
+                      side: BorderSide.none,
+                      onPressed: () {
+                        Navigator.of(context).push<void>(
+                          MaterialPageRoute<void>(
+                            builder: (_) => PlaylistScreen(
+                              playlistId: playlist.id,
+                              importService: widget.importService,
+                              storage: context.read<PlaylistStorage>(),
+                            ),
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
             const SizedBox(height: 8),
             Expanded(
               child: !_loaded || shown.isEmpty

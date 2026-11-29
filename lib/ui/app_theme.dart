@@ -185,6 +185,44 @@ ThemeData buildAppTheme() {
     ),
     iconTheme: const IconThemeData(color: AppColors.text),
     dividerColor: AppColors.divider,
+    // Solid, quiet chrome. Translucent nav/input surfaces looked noisy over
+    // artwork and made text hard to read.
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: AppColors.highlight,
+      contentPadding:
+          const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      hintStyle: AppFont.caption.copyWith(color: AppColors.tertiaryText),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(28),
+        borderSide: BorderSide.none,
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(28),
+        borderSide: BorderSide.none,
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(28),
+        borderSide: const BorderSide(color: AppColors.green, width: 1),
+      ),
+    ),
+    chipTheme: ChipThemeData(
+      backgroundColor: AppColors.highlight,
+      selectedColor: AppColors.green.withOpacity(0.24),
+      side: BorderSide.none,
+      labelStyle: AppFont.caption.copyWith(color: AppColors.text),
+      secondaryLabelStyle: AppFont.caption.copyWith(color: AppColors.text),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadius.pill),
+      ),
+    ),
+    navigationBarTheme: NavigationBarThemeData(
+      backgroundColor: AppColors.background,
+      surfaceTintColor: Colors.transparent,
+      indicatorColor: Colors.transparent,
+      shadowColor: Colors.transparent,
+      elevation: 0,
+    ),
     sliderTheme: const SliderThemeData(
       activeTrackColor: AppColors.text,
       inactiveTrackColor: Color(0xFF4D4D4D),

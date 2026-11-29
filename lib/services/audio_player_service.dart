@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:audio_session/audio_session.dart';
@@ -8,6 +9,7 @@ import 'package:just_audio/just_audio.dart';
 import '../models/playback_queue.dart';
 import '../models/track.dart';
 import 'dj/transition_engine.dart' show DjTransitionCurve, DjTransitionType;
+import 'download_service.dart';
 import 'extractor_service.dart';
 import 'history_manager.dart';
 import 'reco/listening_log.dart' show ListeningLog;
@@ -278,7 +280,7 @@ class AudioPlayerService extends ChangeNotifier {
   String? _djIncomingUrl;
   ConcatenatingAudioSource? _djIncomingPlaylist;
 
-  static const Duration _kDjPreloadLead = Duration(seconds: 20);
+  static const Duration _kDjPreloadLead = Duration(seconds: 30);
   static const Duration _kDjRampTick = Duration(milliseconds: 40);
   Track? _preloadedTrack;
   String? _preloadedUrl;
@@ -373,9 +375,11 @@ class AudioPlayerService extends ChangeNotifier {
       _nextTransitionOverride ?? _transitionStyle;
   double get _activeCrossfadeSeconds =>
       _nextTransitionSeconds ?? _crossfadeSeconds;
+  /// Enablement is based on the configured style, not a one-shot override.
+  /// Fixed-length styles (quick blend, fade out/in, talk over) work even when
+  /// the crossfade slider is zero.
   bool get djTransitionsEnabled =>
-      _activeCrossfadeSeconds > 0 &&
-      _activeTransitionType != DjTransitionType.cut;
+      _durationFor(_transitionStyle, _crossfadeSeconds) > Duration.zero;
 
   /// Surface written to [ListeningLog] with the next completed play/skip.
   /// Home and discovery surfaces can set this before starting playback.
@@ -391,9 +395,9 @@ class AudioPlayerService extends ChangeNotifier {
   /// Manual playback and later DJ picks return to the configured style.
   void requestDjTransition(DjTransitionType type, {double? seconds}) {
     _nextTransitionOverride = type;
-    _nextTransitionSeconds = seconds == null
-        ? null
-        : (seconds.isFinite && seconds > 0 ? seconds.clamp(0.0, 30.0) : 0.0);
+    _nextTransitionSeconds = seconds != null && seconds.isFinite && seconds > 0
+        ? seconds.clamp(0.0, 30.0)
+        : null;
     notifyListeners();
   }
 
@@ -408,14 +412,18 @@ class AudioPlayerService extends ChangeNotifier {
     final safe =
         seconds.isFinite && seconds > 0 ? seconds.clamp(0.0, 30.0) : 0.0;
     final wasEnabled = djTransitionsEnabled;
-    _consumeDjTransitionOverride();
+    final changed = safe != _crossfadeSeconds || style != _transitionStyle;
+    // A settings tick must not eat a DJ transition that is waiting for the
+    // next track change.
     _crossfadeSeconds = safe;
     _transitionStyle = style;
     if (wasEnabled && !djTransitionsEnabled && _transitioning) {
       unawaited(_settleDjTransition(keepIncoming: _djMetadataSwitched));
     }
-    _preloadedTrack = null;
-    _preloadedUrl = null;
+    if (changed) {
+      _preloadedTrack = null;
+      _preloadedUrl = null;
+    }
     notifyListeners();
   }
 
@@ -548,10 +556,20 @@ class AudioPlayerService extends ChangeNotifier {
     _playlistTracks = <Track>[track];
     notifyListeners();
 
+    final localPath = await DownloadService.instance.localPathFor(track);
+    final localUrl = localPath != null && File(localPath).existsSync()
+        ? Uri.file(localPath).toString()
+        : null;
+    final effectiveDirect = directUrl ?? localUrl;
     List<StreamCandidate> candidates;
     try {
-      candidates = directUrl != null
-          ? <StreamCandidate>[StreamCandidate(directUrl, 'direct')]
+      candidates = effectiveDirect != null
+          ? <StreamCandidate>[
+              StreamCandidate(
+                effectiveDirect,
+                localUrl != null ? 'local' : 'direct',
+              )
+            ]
           : await _resolveForPlay(
               track,
               generation,
@@ -719,10 +737,18 @@ class AudioPlayerService extends ChangeNotifier {
     unawaited(_debugInspectUrl(track, candidate.url));
 
     await _player.stop();
-    if (!_stillValid(generation, intent)) return;
+    if (!_stillValid(generation, intent)) {
+      _transitioning = false;
+      _setPreparing(false);
+      return;
+    }
 
     await _player.setAudioSource(playlist, initialIndex: 0, preload: false);
-    if (!_stillValid(generation, intent)) return;
+    if (!_stillValid(generation, intent)) {
+      _transitioning = false;
+      _setPreparing(false);
+      return;
+    }
 
     _startReadyWatchdog(generation, intent);
 
@@ -771,7 +797,35 @@ class AudioPlayerService extends ChangeNotifier {
     }
 
     _setPreparing(false);
-    if (shouldPlay) unawaited(_prefetchMore());
+    if (shouldPlay) {
+      unawaited(_prefetchMore());
+      unawaited(_cacheTrackWhilePlaying(track, candidate.url));
+    }
+  }
+
+  /// Downloads the current song while it is already playing, then attaches
+  /// the local path to the track so pause/unpause and replays stay offline.
+  Future<void> _cacheTrackWhilePlaying(Track track, String url) async {
+    if (url.startsWith('file:')) return;
+    final generation = _playGeneration;
+    final intent = _intentGeneration;
+    final path = await DownloadService.instance.downloadTrack(track, url);
+    if (path == null || !_stillValid(generation, intent)) return;
+    if (isCurrent(track) && _currentTrack?.localPath == null) {
+      _currentTrack = _currentTrack!.copyWith(localPath: path);
+      notifyListeners();
+    }
+    final index = _playlistTracks.indexOf(track);
+    if (index >= 0 && _playlistTracks[index].localPath == null) {
+      _playlistTracks[index] = _playlistTracks[index].copyWith(localPath: path);
+    }
+    final queueIndex = _queue.items.indexOf(track);
+    if (queueIndex >= 0 && _queue.items[queueIndex].localPath == null) {
+      _queue.replaceAt(
+        queueIndex,
+        _queue.items[queueIndex].copyWith(localPath: path),
+      );
+    }
   }
 
   Future<void> playNext() async {
@@ -900,7 +954,11 @@ class AudioPlayerService extends ChangeNotifier {
     final track = _currentTrack;
     if (track == null) return;
     _playbackError = null;
-    await _startPlaylist(track, replaceQueue: false, forceRefresh: true);
+    await _startPlaylist(
+      track,
+      replaceQueue: false,
+      forceRefresh: track.localPath == null,
+    );
   }
 
   /// Debug-only: a known-good HTTPS MP3 pushed through the exact same player
@@ -1081,10 +1139,13 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
     final lead = _effectiveDjDuration();
-    final total = duration;
-    if (lead <= Duration.zero || total <= lead || position < total - lead) {
+    if (_activeTransitionType == DjTransitionType.cut || lead <= Duration.zero) {
+      // A cut or disabled one-shot must not latch forever.
+      _consumeDjTransitionOverride();
       return;
     }
+    final total = duration;
+    if (total <= lead || position < total - lead) return;
     final next = _upcomingTrack();
     if (next == null) {
       unawaited(_ensureAutoplayCandidates());
@@ -1127,17 +1188,27 @@ class AudioPlayerService extends ChangeNotifier {
           ? _preloadedUrl!
           : await extractor
               .resolveStreamUrl(next)
-              .timeout(const Duration(seconds: 6));
-      if (!_stillValid(generation, intent)) return;
+              .timeout(const Duration(seconds: 10));
+      if (!_stillValid(generation, intent)) {
+        await _settleDjTransition(keepIncoming: false);
+        return;
+      }
       _djIncomingUrl = url;
       if (reuse) {
         await incoming.setVolume(0);
       } else {
         await _prepareIncomingSource(next, url);
       }
-      if (!_stillValid(generation, intent)) return;
+      if (!_stillValid(generation, intent)) {
+        await _settleDjTransition(keepIncoming: false);
+        return;
+      }
       await incoming.seek(Duration.zero);
       await incoming.play();
+      if (!_stillValid(generation, intent)) {
+        await _settleDjTransition(keepIncoming: false);
+        return;
+      }
     } catch (e, st) {
       _logError('DJ_TRANSITION', e, st);
       // Keep the current song audible; do not turn a bad pick into an error.
@@ -1146,10 +1217,16 @@ class AudioPlayerService extends ChangeNotifier {
       }
       return;
     }
-    if (!_stillValid(generation, intent)) return;
+    if (!_stillValid(generation, intent)) {
+      await _settleDjTransition(keepIncoming: false);
+      return;
+    }
 
     final url = _djIncomingUrl;
-    if (url == null) return;
+    if (url == null) {
+      await _settleDjTransition(keepIncoming: false);
+      return;
+    }
     _djIncomingPlaylist = ConcatenatingAudioSource(children: [
       _source(next, url),
     ]);

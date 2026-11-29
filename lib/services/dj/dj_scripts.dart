@@ -4,20 +4,20 @@ import 'dart:math';
 /// consecutively within the same category.
 class DjScripts {
   static const _greetings = [
-    'Good morning. Let’s ease into it.',
-    'Good afternoon. Time for a good run.',
-    'Good evening. Let’s unwind with some music.',
-    'Late night? Let’s keep it smooth.',
+    'Starting your queue.',
+    'Playing something familiar.',
+    'Picking up where you left off.',
+    'Starting quiet.',
   ];
   static const _intros = [
-    'Kernl DJ online. I’ll take it from here.',
-    'Kernl DJ here. Let’s find your groove.',
-    'Alright, let’s build a set around what you love.',
+    'I’ll handle the queue.',
+    'Picking tracks from your history.',
+    'Starting your set.',
   ];
   static const _stationIds = [
-    'You’re listening to Kernl DJ. Your music, your way.',
-    'This is Kernl DJ. No ads, just the music.',
-    'Kernl DJ on the mix.',
+    'Here’s the next one.',
+    'Your next tracks are ready.',
+    'Continuing your queue.',
   ];
   static const _fallbacks = [
     'I need the AI connection for that one.',
@@ -42,37 +42,37 @@ class DjScripts {
   String fallback() => _pick('fallback', _fallbacks);
 
   String upNext(String title, String artist) => _pick('upNext', [
-        'Up next: $title by $artist.',
-        'Coming up next: $title by $artist.',
-        'Next on Kernl DJ: $title, $artist.',
+        'Next: $title by $artist.',
+        'After this: $title — $artist.',
+        'Up next: $title.',
       ]);
 
   String playingNow(String title, String artist) =>
       'Now playing: $title by $artist.';
 
   String moreLikeThis() => _pick('more', [
-        'Got it. More like this coming up.',
-        'On it. More of that sound.',
+        'Adding similar tracks.',
+        'More like this queued.',
       ]);
 
   String chill() => _pick('chill', [
-        'Got it. Let’s chill things down.',
-        'Chill mode. Smooth sailing ahead.',
+        'Adding slower tracks.',
+        'Chill tracks queued.',
       ]);
 
   String hype() => _pick('hype', [
-        'Let’s turn it up.',
-        'Higher energy coming right up.',
+        'Adding higher-energy tracks.',
+        'Energy increased.',
       ]);
 
   String throwbacks() => _pick('throwbacks', [
-        'Throwbacks it is. Let’s go back in time.',
-        'Classics coming up.',
+        'Adding older tracks.',
+        'Classics queued.',
       ]);
 
   String surprise() => _pick('surprise', [
-        'Surprise me. I like that.',
-        'Let’s try something unexpected.',
+        'Adding something different.',
+        'Trying a new track.',
       ]);
 
   String skipArtist(String artist) =>

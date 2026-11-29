@@ -17,6 +17,9 @@ class Track {
   /// Last resolved stream URL. Kept in memory only; may be empty.
   final String streamUrl;
 
+  /// Absolute path of a completed offline download, when available.
+  final String? localPath;
+
   final Duration duration;
 
   /// True when injected by Smart DJ (shown as a suggested song in the queue).
@@ -30,6 +33,7 @@ class Track {
     this.artistId = '',
     this.artworkUrl,
     this.streamUrl = '',
+    this.localPath,
     required this.duration,
     this.isSuggested = false,
   });
@@ -53,6 +57,7 @@ class Track {
         'artworkUrl': artworkUrl,
         'duration': duration.inSeconds,
         'isSuggested': isSuggested,
+        if (localPath != null) 'localPath': localPath,
       };
 
   factory Track.fromJson(Map<String, dynamic> json) {
@@ -67,8 +72,34 @@ class Track {
       streamUrl: '',
       duration: Duration(seconds: (json['duration'] as num?)?.toInt() ?? 0),
       isSuggested: json['isSuggested'] as bool? ?? false,
+      localPath: json['localPath'] as String?,
     );
   }
+
+  Track copyWith({
+    String? id,
+    String? source,
+    String? title,
+    String? artist,
+    String? artistId,
+    String? artworkUrl,
+    String? streamUrl,
+    String? localPath,
+    Duration? duration,
+    bool? isSuggested,
+  }) =>
+      Track(
+        id: id ?? this.id,
+        source: source ?? this.source,
+        title: title ?? this.title,
+        artist: artist ?? this.artist,
+        artistId: artistId ?? this.artistId,
+        artworkUrl: artworkUrl ?? this.artworkUrl,
+        streamUrl: streamUrl ?? this.streamUrl,
+        localPath: localPath ?? this.localPath,
+        duration: duration ?? this.duration,
+        isSuggested: isSuggested ?? this.isSuggested,
+      );
 
   @override
   String toString() =>

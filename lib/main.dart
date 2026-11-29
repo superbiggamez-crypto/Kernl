@@ -95,6 +95,9 @@ Future<void> main() async {
   );
 
   final djConfig = DjConfig();
+  // Load before the player/UI exist so crossfade and voice settings apply to
+  // the very first song instead of a late post-frame configuration tick.
+  await djConfig.load();
   final djSecrets = DjSecretService();
   final dj = DjController(
     player: player,
@@ -178,6 +181,7 @@ class _KernlAppState extends State<KernlApp> {
   StreamSubscription<String>? _errorSubscription;
   StreamSubscription<String>? _quickActionSub;
   StreamSubscription<String>? _spotlightSub;
+  StreamSubscription<String>? _urlSub;
   Timer? _featureTimer;
   int _tab = 0;
   String _searchSeed = '';
@@ -197,6 +201,11 @@ class _KernlAppState extends State<KernlApp> {
         KernlFeatures.instance.quickActionSelected.listen(_handleQuickAction);
     _spotlightSub =
         KernlFeatures.instance.spotlightOpened.listen(_handleSpotlightOpen);
+    _urlSub = widget.urlController.stream.listen(_handleIncomingUrl);
+    // Attach before any playback starts; otherwise the player keeps its zero
+    // crossfade default for the first song.
+    context.read<DjConfig>().addListener(_onDjConfigChanged);
+    _onDjConfigChanged();
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       widget.tempFiles.startCleanup();
       unawaited(context.read<HistoryManager>().getHistory());
@@ -213,9 +222,11 @@ class _KernlAppState extends State<KernlApp> {
           restored.position < widget.player.duration) {
         unawaited(widget.player.seekTo(restored.position));
       }
-      final djConfig = context.read<DjConfig>();
-      djConfig.addListener(_onDjConfigChanged);
-      _onDjConfigChanged();
+      try {
+        const urlChannel = MethodChannel('com.kernl.url_handler');
+        final initialUrl = await urlChannel.invokeMethod<String>('getInitialUrl');
+        if (initialUrl != null && mounted) _handleIncomingUrl(initialUrl);
+      } catch (_) {}
       unawaited(_checkClipboard());
       _featureTimer = Timer.periodic(
         const Duration(seconds: 5),
@@ -273,6 +284,15 @@ class _KernlAppState extends State<KernlApp> {
     );
   }
 
+  void _handleIncomingUrl(String raw) {
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !mounted) return;
+    if (uri.scheme != 'kernl' || uri.host != 'import') return;
+    final encoded = uri.queryParameters['url'] ?? uri.queryParameters['u'];
+    if (encoded == null || encoded.trim().isEmpty) return;
+    unawaited(_navigateToImport(encoded));
+  }
+
   Future<void> _navigateToImport(String url) async {
     setState(() => _clipboardMatch = null);
     await Navigator.of(context).push<void>(
@@ -290,6 +310,7 @@ class _KernlAppState extends State<KernlApp> {
     _errorSubscription?.cancel();
     _quickActionSub?.cancel();
     _spotlightSub?.cancel();
+    _urlSub?.cancel();
     _featureTimer?.cancel();
     if (mounted) context.read<DjConfig>().removeListener(_onDjConfigChanged);
     widget.player.removeListener(_onPlayerChangedForFeatures);
@@ -579,22 +600,25 @@ class _KernlAppState extends State<KernlApp> {
       isScrollControlled: true,
       useSafeArea: false,
       backgroundColor: Colors.transparent,
-      builder: (sheetContext) => SizedBox(
-        height: MediaQuery.of(sheetContext).size.height * 0.97,
-        child: KernlStatusBarStyle.light(
-          child: PlayerScreen(
-            onOpenQueue: () {
-              Navigator.of(sheetContext).pop();
-              unawaited(_openQueue());
-            },
-            onOpenVideo: (track) {
-              Navigator.of(sheetContext).pop();
-              unawaited(_openVideo(track));
-            },
-            onOpenArtist: (track) {
-              Navigator.of(sheetContext).pop();
-              unawaited(_openArtist(track));
-            },
+      builder: (sheetContext) => ClipRRect(
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        child: SizedBox(
+          height: MediaQuery.of(sheetContext).size.height * 0.97,
+          child: KernlStatusBarStyle.light(
+            child: PlayerScreen(
+              onOpenQueue: () {
+                Navigator.of(sheetContext).pop();
+                unawaited(_openQueue());
+              },
+              onOpenVideo: (track) {
+                Navigator.of(sheetContext).pop();
+                unawaited(_openVideo(track));
+              },
+              onOpenArtist: (track) {
+                Navigator.of(sheetContext).pop();
+                unawaited(_openArtist(track));
+              },
+            ),
           ),
         ),
       ),
@@ -726,11 +750,9 @@ class _KernlAppState extends State<KernlApp> {
         final hasTrack = player.currentTrack != null;
         return Container(
           decoration: const BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Colors.transparent, AppColors.background],
-              stops: [0, 0.35],
+            color: AppColors.background,
+            border: Border(
+              top: BorderSide(color: AppColors.divider, width: 0.5),
             ),
           ),
           child: Column(
@@ -740,7 +762,7 @@ class _KernlAppState extends State<KernlApp> {
               Theme(
                 data: Theme.of(context).copyWith(
                   navigationBarTheme: NavigationBarThemeData(
-                    backgroundColor: Colors.transparent,
+                    backgroundColor: AppColors.background,
                     surfaceTintColor: Colors.transparent,
                     indicatorColor: Colors.transparent,
                     shadowColor: Colors.transparent,

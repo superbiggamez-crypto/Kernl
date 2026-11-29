@@ -62,8 +62,8 @@ class DeviceDjVoice implements DjVoice {
 
   bool _speaking = false;
   bool _initialized = false;
-  double _rate = 0.92;
-  double _pitch = 1.02;
+  double _rate = 0.50;
+  double _pitch = 1.0;
   String? _voiceName;
   int _duckGeneration = 0;
   static const _duckDown = Duration(milliseconds: 250);
@@ -91,8 +91,9 @@ class DeviceDjVoice implements DjVoice {
     required double pitch,
     required String voiceName,
   }) async {
-    _rate = rate;
-    _pitch = pitch;
+    // AVFoundation accepts 0.0-1.0; 0.5 is its normal speaking rate.
+    _rate = rate.clamp(0.35, 0.8);
+    _pitch = pitch.clamp(0.9, 1.1);
     _voiceName = voiceName.trim().isEmpty ? null : voiceName.trim();
     if (!_initialized) return;
     await _tts.setSpeechRate(_rate);
@@ -179,12 +180,13 @@ class DeviceDjVoice implements DjVoice {
   Future<void> previewVoice(String voiceName) async {
     await init();
     await _tts.setVoice({'name': voiceName, 'locale': 'en-US'});
-    await _tts.speak('This is the Kernl DJ voice.');
+    await _tts.speak('This is the voice preview.');
   }
 
   int estimateSpeechMs(String text) {
     final words = text.trim().split(RegExp(r'\s+')).length;
-    return ((words / 2.7) * 1000).clamp(1200, 12000).round();
+    final wordsPerSecond = 2.1 * (_rate / 0.5);
+    return ((words / wordsPerSecond) * 1000).clamp(1500, 15000).round();
   }
 
   void dispose() {

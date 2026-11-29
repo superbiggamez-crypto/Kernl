@@ -63,16 +63,16 @@ class _DjSettingsSectionState extends State<DjSettingsSection> {
             _slider(
               label: 'Speech rate',
               value: config.speechRate,
-              min: 0.7,
-              max: 1.3,
+              min: 0.35,
+              max: 0.80,
               onChanged: (v) =>
                   unawaited(config.update(() => config.speechRate = v)),
             ),
             _slider(
               label: 'Pitch',
               value: config.speechPitch,
-              min: 0.7,
-              max: 1.4,
+              min: 0.9,
+              max: 1.1,
               onChanged: (v) =>
                   unawaited(config.update(() => config.speechPitch = v)),
             ),

@@ -107,6 +107,7 @@ class DjCandidateProvider {
 
     final recent = TasteProfile.instance.recentTrackIds.toSet();
     return ranked
+        .where((c) => extractor.isSongTrack(c.track))
         .where((c) => !recent.contains('${c.track.source}|${c.track.id}'))
         .take(limit)
         .toList();

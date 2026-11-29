@@ -70,6 +70,11 @@ class PlaybackQueue {
 
   void remove(Track track) => _tracks.removeWhere((item) => _same(item, track));
 
+  void replaceAt(int index, Track track) {
+    if (index < 0 || index >= _tracks.length) return;
+    _tracks[index] = track;
+  }
+
   void clear() => _tracks.clear();
 
   /// Reorder with safe boundaries. [newIndex] is the final requested position.

@@ -37,7 +37,7 @@ class PlaylistStorage {
     return File(path.join(dir.path, _tracksFile));
   }
 
-  Future<void> _ensureLoaded() async {
+  Future<void> ensureLoaded() async {
     if (_loaded) return;
     _loaded = true;
 
@@ -93,7 +93,7 @@ class PlaylistStorage {
   }
 
   Future<void> savePlaylist(Playlist playlist) async {
-    await _ensureLoaded();
+    await ensureLoaded();
     final existing = _playlists.indexWhere((p) => p.id == playlist.id);
     if (existing >= 0) {
       _playlists[existing] = playlist;
@@ -104,7 +104,7 @@ class PlaylistStorage {
   }
 
   Future<void> deletePlaylist(String id) async {
-    await _ensureLoaded();
+    await ensureLoaded();
     _playlists.removeWhere((p) => p.id == id);
     _tracks.removeWhere((t) => t.playlistId == id);
     await _savePlaylists();
@@ -125,7 +125,7 @@ class PlaylistStorage {
 
   Future<void> savePlaylistTracks(String playlistId,
       List<PlaylistTrack> tracks) async {
-    await _ensureLoaded();
+    await ensureLoaded();
     _tracks.removeWhere((t) => t.playlistId == playlistId);
     _tracks.addAll(tracks);
     await _saveTracks();
@@ -133,7 +133,7 @@ class PlaylistStorage {
 
   Future<void> appendPlaylistTracks(String playlistId,
       List<PlaylistTrack> tracks) async {
-    await _ensureLoaded();
+    await ensureLoaded();
     final existing = tracksForPlaylist(playlistId);
     final nextPos = existing.isEmpty ? 0 : existing.last.position + 1;
     final withPos = <PlaylistTrack>[];
@@ -148,7 +148,7 @@ class PlaylistStorage {
   }
 
   Future<void> removePlaylistTrack(String playlistId, int position) async {
-    await _ensureLoaded();
+    await ensureLoaded();
     _tracks.removeWhere((t) =>
         t.playlistId == playlistId && t.position == position);
     final remaining = tracksForPlaylist(playlistId);

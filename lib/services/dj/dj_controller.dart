@@ -82,6 +82,7 @@ class DjController extends ChangeNotifier {
   final List<DjPick> _buffer = [];
   final List<String> _diagnostics = [];
   Track? _lastPlayerTrack;
+  String? _pendingSpeech;
   StreamSubscription<double>? _voiceProgressSub;
 
   DjState get state => _state;
@@ -127,7 +128,7 @@ class DjController extends ChangeNotifier {
   }
 
   Future<void> init() async {
-    await config.load();
+    // Config is loaded in main() before the player is created.
     _voiceMuted = !config.voiceEnabled;
     await secrets.load();
     await memory.load();
@@ -165,13 +166,9 @@ class DjController extends ChangeNotifier {
     final targetStatus = secrets.hasKey ? 'Live' : 'Offline DJ';
     _setState(DjState.starting, 'Starting…');
     try {
-      if (player.currentTrack == null) {
-        // Sitting idle must not leave the orb spinning forever. _refillAutomatic
-        // seeds from the queue or recent history, then always resolves state.
-        await _refillAutomatic(force: true);
-      } else {
-        _setState(targetState, targetStatus);
-      }
+      // Curate immediately even while a song is already playing. Otherwise the
+      // orb just says "Live" until the next unrelated track change.
+      await _refillAutomatic(force: true);
       if (config.voiceEnabled && player.currentTrack != null) {
         await _speak(_scripts.greeting());
       }
@@ -245,13 +242,21 @@ class DjController extends ChangeNotifier {
       return;
     }
 
-    await _applySegment(segment, announce: true);
+    // The reply is spoken once below; _applySegment must not also announce.
+    await _applySegment(segment);
     final reply = segment.metadata['reply']?.toString();
     final answer = AiDjCurator.cleanText(
       reply ?? segment.introText ?? _scripts.gotIt(),
+      maxWords: 14,
+      maxChars: 90,
     );
     memory.addAssistantMessage(answer);
-    if (config.voiceEnabled) await _speak(answer, shortOnly: true);
+    final transitions = segment.metadata['transitions'];
+    final allowTalkOver = transitions is List &&
+        transitions.contains('talk_over');
+    if (config.voiceEnabled) {
+      await _speak(answer, shortOnly: true, allowOverMusic: allowTalkOver);
+    }
     await memory.save();
     _setState(DjState.live, 'Live');
   }
@@ -285,7 +290,8 @@ class DjController extends ChangeNotifier {
       final intent = const OfflineIntentParser().parse(text);
       switch (intent.intent) {
         case OfflineDjIntent.play:
-          final results = await extractor.search(intent.query);
+          final results =
+              await extractor.search(intent.query, songsOnly: true);
           if (results.isNotEmpty) {
             player.queueNext(results.first);
             answer = _scripts.queued(results.first.displayTitle);
@@ -352,7 +358,7 @@ class DjController extends ChangeNotifier {
   /// Queues up to [limit] locally searched matches, respecting the session's
   /// blocked artist and the last-50 repeat guard. Returns the number queued.
   Future<int> _queueOfflineMatches(String query, {int limit = 3}) async {
-    final results = await extractor.search(query);
+    final results = await extractor.search(query, songsOnly: true);
     final blocked = memory.sessionPreferences['no_artist']?.toLowerCase();
     final recent = _recentKeys();
     var added = 0;
@@ -481,8 +487,9 @@ class DjController extends ChangeNotifier {
     }
     player.requestDjTransition(
       type,
-      seconds:
-          type == DjTransitionType.crossfade ? config.crossfadeSeconds : null,
+      seconds: type == DjTransitionType.crossfade
+          ? (config.crossfadeSeconds > 0 ? config.crossfadeSeconds : 4.0)
+          : null,
     );
   }
 
@@ -511,10 +518,24 @@ class DjController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _speak(String text, {bool shortOnly = false}) async {
-    final clean = AiDjCurator.cleanText(text);
+  Future<void> _speak(
+    String text, {
+    bool shortOnly = false,
+    bool allowOverMusic = false,
+  }) async {
+    final clean = AiDjCurator.cleanText(
+      text,
+      maxWords: 14,
+      maxChars: 90,
+    );
     if (clean.isEmpty) return;
-    if (shortOnly && clean.split(' ').length > 30) return;
+    if (shortOnly && clean.split(' ').length > 14) return;
+    if (!allowOverMusic && player.isPlaying) {
+      // Captions still show, but do not talk over a playing song unless the
+      // model explicitly requested talk_over.
+      _pendingSpeech = clean;
+      return;
+    }
     _caption = clean;
     _setState(DjState.speaking, 'Live');
     notifyListeners();
@@ -569,6 +590,11 @@ class DjController extends ChangeNotifier {
 
   void _onPlayerChanged() {
     final track = player.currentTrack;
+    final pending = _pendingSpeech;
+    if (pending != null && !player.isPlaying) {
+      _pendingSpeech = null;
+      unawaited(_speak(pending, allowOverMusic: true));
+    }
     if (track != null && track != _lastPlayerTrack) {
       _lastPlayerTrack = track;
       if (isOn && _buffer.isNotEmpty && _buffer.first.track == track) {
@@ -578,7 +604,10 @@ class DjController extends ChangeNotifier {
       final every = config.talkEveryNSongs;
       if (isOn && every > 0 && _songsSinceTalk >= every) {
         _songsSinceTalk = 0;
-        unawaited(_speak(_scripts.stationId()));
+        unawaited(_speak(_scripts.playingNow(
+          track.displayTitle,
+          track.displayArtist,
+        )));
       }
       unawaited(_refillAutomatic());
     }
@@ -623,7 +652,8 @@ class DjController extends ChangeNotifier {
     _diagnostics.add(
       'CALL ${DateTime.now().toIso8601String()} ${latencyMs}ms tools=[$tools] '
       'fallback=${metadata['usedFallback'] ?? false} '
-      'picks=${metadata['accepted'] ?? 0}',
+      'picks=${metadata['accepted'] ?? metadata['queued'] ?? metadata['found'] ?? 0} '
+      'transition=${metadata['transitions'] ?? const []}',
     );
     if (_diagnostics.length > 100) _diagnostics.removeAt(0);
   }

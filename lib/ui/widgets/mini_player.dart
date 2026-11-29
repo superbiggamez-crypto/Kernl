@@ -115,7 +115,7 @@ class MiniPlayer extends StatelessWidget {
                               Consumer<DjController>(
                                 builder: (context, dj, _) => Text(
                                   dj.isOn
-                                      ? '${track.displayArtist} · Kernl DJ'
+                                      ? '${track.displayArtist} · DJ'
                                       : track.displayArtist,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,

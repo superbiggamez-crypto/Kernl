@@ -971,6 +971,7 @@ class ExtractorService {
     String query, {
     String source = 'all',
     SearchSession? session,
+    bool songsOnly = false,
   }) async {
     final term = query.trim();
     if (term.isEmpty) return const <Track>[];
@@ -987,7 +988,8 @@ class ExtractorService {
 
     final lists = await Future.wait(futures.map(_emptyOnFailure));
     if (session?.isCancelled ?? false) throw const SearchCancelled();
-    return _dedupe(lists.expand((list) => list).toList());
+    final results = _dedupe(lists.expand((list) => list).toList());
+    return songsOnly ? results.where(isSongTrack).toList() : results;
   }
 
   Future<List<Track>> _emptyOnFailure(Future<List<Track>> request) async {
@@ -1292,19 +1294,26 @@ class ExtractorService {
       'making of',
       'storytime',
       'clip',
+      // Long-form uploads that pretend to be songs.
+      'compilation',
+      'full album',
+      'complete album',
+      'greatest hits',
+      'best of',
+      'nonstop',
+      'continuous',
+      '1 hour',
+      '2 hour',
+      'hour mix',
+      'playlist',
+      'livestream',
+      'mixed by',
     ];
     if (videoMarkers.any(title.contains)) return false;
-    const audioHints = [
-      'official audio',
-      'audio',
-      'lyrics',
-      'lyric',
-      'full song',
-      'single',
-    ];
-    if (audioHints.any(title.contains)) return true;
+    // Duration is a hard constraint. An "official audio" compilation must not
+    // bypass it just because its title contains the word audio.
     return track.duration >= const Duration(seconds: 45) &&
-        track.duration <= const Duration(minutes: 15);
+        track.duration <= const Duration(minutes: 12);
   }
 
   /// Artist page data from Invidious channel endpoints.

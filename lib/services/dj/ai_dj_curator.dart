@@ -81,15 +81,17 @@ class AiDjCurator implements QueueCurator {
                     'quick_blend',
                     'fade_out_in',
                     'talk_over',
+                    'cut',
                   ].contains(transition)) {
                 transitions.add(transition);
               }
             }
+            effects['accepted'] = selected.length;
             return {
               'ok': true,
               'accepted': selected.length,
               'message': selected.isEmpty
-                  ? 'No valid picks. Try search_catalog.'
+                  ? 'No valid picks. Try queue_tracks with search_query.'
                   : 'Queued ${selected.length} track(s).',
             };
 
@@ -117,7 +119,7 @@ class AiDjCurator implements QueueCurator {
             if (query.isEmpty) {
               return {'ok': false, 'queued': 0, 'error': 'empty_query'};
             }
-            final results = await extractor.search(query);
+            final results = await extractor.search(query, songsOnly: true);
             for (final track in results) {
               if (selected.length >= count) break;
               if (!explicitRequest && ctx.recentIds.contains(_key(track))) {
@@ -128,6 +130,7 @@ class AiDjCurator implements QueueCurator {
               selected.add(track);
               reasons[track.id] = reason;
             }
+            effects['queued'] = selected.length;
             return {
               'ok': selected.isNotEmpty,
               'queued': selected.length,
@@ -140,9 +143,22 @@ class AiDjCurator implements QueueCurator {
             final query = call.arguments['query']?.toString().trim() ?? '';
             final limit = (call.arguments['limit'] as num?)?.toInt() ?? 5;
             if (query.isEmpty) return {'ok': false, 'results': []};
-            final results = await extractor.search(query);
+            final results = await extractor.search(query, songsOnly: true);
+            var added = 0;
+            for (final track in results.take(limit.clamp(1, 10))) {
+              if (!explicitRequest && ctx.recentIds.contains(_key(track))) {
+                continue;
+              }
+              if (selected.contains(track)) continue;
+              if (_sameArtistCount(selected, track) >= 2) continue;
+              selected.add(track);
+              reasons.putIfAbsent(track.id, () => 'Found for "$query"');
+              added++;
+            }
+            effects['found'] = added;
             return {
-              'ok': results.isNotEmpty,
+              'ok': added > 0,
+              'queued': added,
               'results': results
                   .take(limit.clamp(1, 10))
                   .map((t) => {
@@ -197,7 +213,9 @@ class AiDjCurator implements QueueCurator {
       },
     );
 
-    if (loop.fellBack || selected.isEmpty) {
+    // A later loop failure must not discard tracks already resolved by a
+    // successful queue tool call.
+    if (selected.isEmpty) {
       final fallbackSegment = await _fallback.nextSegment(ctx);
       if (fallbackSegment == null) return null;
       return CuratedSegment(
@@ -207,6 +225,7 @@ class AiDjCurator implements QueueCurator {
         metadata: {
           ...fallbackSegment.metadata,
           'usedFallback': true,
+          'transitions': transitions,
           if (effects['reply'] != null) 'reply': effects['reply'],
         },
       );
@@ -302,7 +321,7 @@ class AiDjCurator implements QueueCurator {
 
     final query = pick['search_query']?.toString().trim() ?? '';
     if (query.isEmpty) return null;
-    final results = await extractor.search(query);
+    final results = await extractor.search(query, songsOnly: true);
     return results.isEmpty ? null : results.first;
   }
 
