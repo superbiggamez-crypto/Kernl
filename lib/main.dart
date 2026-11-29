@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import 'models/history_entry.dart';
 import 'models/track.dart';
 import 'services/audio_player_service.dart';
 import 'services/dj/dj_config.dart';
@@ -17,6 +18,7 @@ import 'services/dj/dj_controller.dart';
 import 'services/dj/dj_memory.dart';
 import 'services/dj/dj_secret_service.dart';
 import 'services/extractor_service.dart';
+import 'services/features/features.dart';
 import 'services/history_manager.dart';
 import 'services/import/import_service.dart';
 import 'services/media_session_service.dart';
@@ -31,6 +33,11 @@ import 'ui/search_screen.dart';
 import 'ui/settings_screen.dart';
 import 'ui/video_player_screen.dart';
 import 'ui/widgets/mini_player.dart';
+import 'ui/widgets/features/detent_sheet.dart';
+import 'ui/widgets/features/responsive_layout.dart';
+import 'ui/widgets/features/status_bar_style.dart';
+import 'ui/widgets/features/voiceover_actions.dart';
+import 'ui/widgets/kernl_logo.dart';
 import 'ui/import_screen.dart';
 
 Future<void> main() async {
@@ -94,6 +101,7 @@ Future<void> main() async {
     config: djConfig,
     secrets: djSecrets,
     memory: DjMemory(),
+    duckMusic: (volume) => player.setVolume(volume),
   );
 
   await AudioService.init(
@@ -129,8 +137,10 @@ Future<void> main() async {
   );
 
   // Deferred so first frame/playback never waits on Keychain, TTS, or network.
-  WidgetsBinding.instance
-      .addPostFrameCallback((_) => unawaited(dj.init()));
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(dj.init());
+    unawaited(KernlFeatures.instance.init());
+  });
 }
 
 class KernlApp extends StatefulWidget {
@@ -165,22 +175,50 @@ class _KernlAppState extends State<KernlApp> {
   ];
 
   StreamSubscription<String>? _errorSubscription;
+  StreamSubscription<String>? _quickActionSub;
+  StreamSubscription<String>? _spotlightSub;
+  Timer? _featureTimer;
   int _tab = 0;
   String _searchSeed = '';
   int _searchNonce = 0;
-  String? _clipboardImportUrl;
+  KernlClipboardMatch? _clipboardMatch;
   bool _clipboardShown = false;
+  String? _handoffKey;
+  String? _notifiedKey;
 
   @override
   void initState() {
     super.initState();
     _errorSubscription = widget.player.errorStream.listen(_showError);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+    widget.player.addListener(_onPlayerChangedForFeatures);
+    _quickActionSub = KernlFeatures.instance.quickActionSelected
+        .listen(_handleQuickAction);
+    _spotlightSub =
+        KernlFeatures.instance.spotlightOpened.listen(_handleSpotlightOpen);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
       widget.tempFiles.startCleanup();
       unawaited(context.read<HistoryManager>().getHistory());
       widget.extractor.startInstanceDiscovery();
-      _checkClipboard();
-      _showClipboardBanner();
+      await KernlFeatures.instance.init();
+      if (!mounted) return;
+      final restored = await KernlFeatures.instance.restoration.restore();
+      if (!mounted) return;
+      if (restored.tab >= 0 && restored.tab < _navigatorKeys.length) {
+        setState(() => _tab = restored.tab);
+      }
+      if (restored.position > Duration.zero &&
+          widget.player.currentTrack != null &&
+          restored.position < widget.player.duration) {
+        unawaited(widget.player.seekTo(restored.position));
+      }
+      final djConfig = context.read<DjConfig>();
+      djConfig.addListener(_onDjConfigChanged);
+      _onDjConfigChanged();
+      unawaited(_checkClipboard());
+      _featureTimer = Timer.periodic(
+        const Duration(seconds: 5),
+        (_) => _tickFeatures(),
+      );
     });
   }
 
@@ -188,47 +226,33 @@ class _KernlAppState extends State<KernlApp> {
     if (_clipboardShown) return;
     try {
       final clipboard = await Clipboard.getData('text/plain');
-      final text = clipboard?.text?.trim();
-      if (text == null || text.isEmpty) return;
-      final uri = Uri.tryParse(text);
-      if (uri == null) return;
-      // Check if any registered fetcher can handle this URL
-      final hasHandler = _anyFetcherHandles(uri);
-      if (hasHandler) {
-        setState(() => _clipboardImportUrl = text);
-      }
+      final match = KernlFeatures.instance.clipboard.detect(clipboard?.text);
+      if (!match.isKnown || !mounted) return;
+      setState(() => _clipboardMatch = match);
+      _showClipboardBanner();
     } catch (_) {}
   }
 
-  bool _anyFetcherHandles(Uri uri) {
-    // YouTube
-    final ytHosts = <String>['www.youtube.com', 'youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
-    if (ytHosts.contains(uri.host.toLowerCase())) {
-      final hasList = uri.queryParameters.containsKey('list');
-      if (hasList) return true;
-    }
-    // SoundCloud
-    final scHosts = <String>['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com'];
-    if (scHosts.contains(uri.host.toLowerCase())) return true;
-    return false;
-  }
-
-  String textFromUri(Uri uri) => uri.toString();
-
   void _showClipboardBanner() {
-    if (_clipboardImportUrl == null || _clipboardShown) return;
+    final match = _clipboardMatch;
+    if (match == null || _clipboardShown) return;
     _clipboardShown = true;
+    final isUrl = match.isUrl;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Row(
           children: [
-            const Text('Import playlist from clipboard? '),
+            Text(isUrl ? 'Open link from clipboard? ' : 'Search clipboard text? '),
             TextButton(
               onPressed: () {
                 ScaffoldMessenger.of(context).hideCurrentSnackBar();
-                unawaited(_navigateToImport(_clipboardImportUrl!));
+                if (isUrl) {
+                  unawaited(_navigateToImport(match.canonicalUrl!));
+                } else {
+                  _selectTab(1, searchSeed: match.query ?? match.raw);
+                }
               },
-              child: const Text('Import'),
+              child: Text(isUrl ? 'Open' : 'Search'),
             ),
             const SizedBox(width: 8),
             TextButton(
@@ -245,7 +269,7 @@ class _KernlAppState extends State<KernlApp> {
   }
 
   Future<void> _navigateToImport(String url) async {
-    setState(() => _clipboardImportUrl = null);
+    setState(() => _clipboardMatch = null);
     await Navigator.of(context).push<void>(
       MaterialPageRoute<void>(
         builder: (_) => ImportScreen(
@@ -259,10 +283,16 @@ class _KernlAppState extends State<KernlApp> {
   @override
   void dispose() {
     _errorSubscription?.cancel();
+    _quickActionSub?.cancel();
+    _spotlightSub?.cancel();
+    _featureTimer?.cancel();
+    if (mounted) context.read<DjConfig>().removeListener(_onDjConfigChanged);
+    widget.player.removeListener(_onPlayerChangedForFeatures);
     unawaited(widget.handler.close());
     widget.tempFiles.dispose();
     widget.extractor.dispose();
     unawaited(widget.player.dispose());
+    KernlFeatures.instance.dispose();
     super.dispose();
   }
 
@@ -278,6 +308,122 @@ class _KernlAppState extends State<KernlApp> {
     );
   }
 
+  void _onDjConfigChanged() {
+    final config = context.read<DjConfig>();
+    widget.handler.setDjCredit(config.lockScreenCredit);
+    final style = switch (config.transitionStyle) {
+      DjTransitionStyle.auto => config.crossfadeSeconds > 0
+          ? DjTransitionType.crossfade
+          : DjTransitionType.cut,
+      DjTransitionStyle.alwaysCrossfade => DjTransitionType.crossfade,
+      DjTransitionStyle.smoothOnly => DjTransitionType.quickBlend,
+    };
+    widget.player.setCrossfade(config.crossfadeSeconds, style);
+  }
+
+  void _onPlayerChangedForFeatures() {
+    final track = widget.player.currentTrack;
+    if (track != null && widget.player.isPlaying) {
+      final key = '${track.source}|${track.id}';
+      if (key != _handoffKey) {
+        _handoffKey = key;
+        unawaited(
+          KernlFeatures.instance.handoff.update(
+            track.displayTitle,
+            track.displayArtist,
+          ),
+        );
+        unawaited(KernlFeatures.instance.spotlight.indexTrack(track));
+      }
+    } else if (track == null) {
+      _handoffKey = null;
+      unawaited(KernlFeatures.instance.handoff.invalidate());
+    }
+  }
+
+  void _tickFeatures() {
+    final player = widget.player;
+    final track = player.currentTrack;
+    final next = player.nextTrack;
+    final total = player.duration;
+    if (track != null &&
+        next != null &&
+        player.isPlaying &&
+        total > Duration.zero) {
+      final remaining = total - player.position;
+      if (remaining > Duration.zero && remaining <= const Duration(seconds: 30)) {
+        final key = '${track.source}|${track.id}|${next.source}|${next.id}';
+        if (key != _notifiedKey) {
+          _notifiedKey = key;
+          unawaited(
+            KernlFeatures.instance.notifications.scheduleNextTrack(
+              next.displayTitle,
+              next.displayArtist,
+              DateTime.now().add(remaining),
+            ),
+          );
+        }
+      }
+    } else if (!player.isPlaying || track == null) {
+      unawaited(KernlFeatures.instance.notifications.cancelNextTrack());
+    }
+    unawaited(KernlFeatures.instance.restoration.savePlayerPosition(player.position));
+  }
+
+  void _handleQuickAction(String action) {
+    if (!mounted) return;
+    switch (action) {
+      case KernlQuickAction.playPause:
+        unawaited(_togglePlayPause(widget.player));
+      case KernlQuickAction.search:
+        _selectTab(1);
+      case KernlQuickAction.dj:
+        _selectTab(0);
+        unawaited(context.read<DjController>().toggle());
+    }
+  }
+
+  Future<void> _handleSpotlightOpen(String identifier) async {
+    if (!identifier.startsWith('track:')) return;
+    final parts = identifier.split(':');
+    if (parts.length < 3) return;
+    final source = parts[1];
+    final id = parts.sublist(2).join(':');
+    final entry = widget.history.entries.firstWhere(
+      (e) => e.source == source && e.id == id,
+      orElse: () => widget.history.entries.first,
+    );
+    if (entry.source != source || entry.id != id || !mounted) return;
+    await _playHistoryEntry(entry);
+  }
+
+  Future<void> _playHistoryEntry(PlayHistoryEntry entry) async {
+    final player = widget.player;
+    final track = Track(
+      id: entry.id,
+      source: entry.source,
+      title: entry.title,
+      artist: entry.artist,
+      artworkUrl: entry.artworkUrl,
+      duration: Duration(seconds: entry.durationSeconds),
+    );
+    await player.playNow(
+      track,
+      context: widget.history.entries
+          .map(
+            (e) => Track(
+              id: e.id,
+              source: e.source,
+              title: e.title,
+              artist: e.artist,
+              artworkUrl: e.artworkUrl,
+              duration: Duration(seconds: e.durationSeconds),
+            ),
+          )
+          .toList(),
+    );
+  }
+
   void _selectTab(int index, {String? searchSeed}) {
     HapticFeedback.selectionClick();
     if (index == 1 && searchSeed != null) {
@@ -289,9 +435,75 @@ class _KernlAppState extends State<KernlApp> {
       return;
     }
     setState(() => _tab = index);
+    unawaited(KernlFeatures.instance.restoration.saveTab(index));
   }
 
   NavigatorState? get _activeNavigator => _navigatorKeys[_tab].currentState;
+
+  Future<void> _showPlayerActions() async {
+    final track = widget.player.currentTrack;
+    if (track == null || !mounted) return;
+    const actions = <String>['Open full player', 'Open queue', 'Share track'];
+    final choice = await showKernlDetentSheet(
+      context: context,
+      title: track.displayTitle,
+      message: track.displayArtist,
+      actions: actions,
+      detent: KernlDetent.medium,
+    );
+    if (choice == 'Open full player') {
+      unawaited(_openPlayer());
+    } else if (choice == 'Open queue') {
+      unawaited(_openQueue());
+    } else if (choice == 'Share track') {
+      unawaited(
+        KernlFeatures.instance.share.shareTrack(
+          track.displayTitle,
+          track.displayArtist,
+        ),
+      );
+    }
+  }
+
+  Widget _miniPlayer(AudioPlayerService player) {
+    final track = player.currentTrack;
+    return KernlVoiceOverActions(
+      isPlaying: player.isPlaying,
+      label: track == null
+          ? 'No track playing'
+          : '${track.displayTitle} by ${track.displayArtist}',
+      onPlayPause: track == null
+          ? null
+          : () => unawaited(player.togglePlayPause()),
+      onNext: track == null ? null : () => unawaited(player.skipCurrent()),
+      onOpenQueue: track == null ? null : _openQueue,
+      child: MiniPlayer(
+        onOpen: _openPlayer,
+        onToggle: player.togglePlayPause,
+        onNext: player.skipCurrent,
+        onPrevious: player.playPrevious,
+        onLongPress: _showPlayerActions,
+      ),
+    );
+  }
+
+  List<NavigationDestination> get _destinations => const [
+        NavigationDestination(
+          icon: Icon(Icons.home_outlined),
+          selectedIcon: Icon(Icons.home),
+          label: 'Home',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.search_outlined),
+          selectedIcon: Icon(Icons.search),
+          label: 'Search',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.library_music_outlined),
+          selectedIcon: Icon(Icons.library_music),
+          label: 'Your Library',
+        ),
+      ];
 
   Future<void> _openVideo(Track track) async {
     final navigator = _activeNavigator;
@@ -326,15 +538,17 @@ class _KernlAppState extends State<KernlApp> {
       backgroundColor: Colors.transparent,
       builder: (sheetContext) => SizedBox(
         height: MediaQuery.of(sheetContext).size.height * 0.97,
-        child: PlayerScreen(
-          onOpenQueue: () {
-            Navigator.of(sheetContext).pop();
-            unawaited(_openQueue());
-          },
-          onOpenVideo: (track) {
-            Navigator.of(sheetContext).pop();
-            unawaited(_openVideo(track));
-          },
+        child: KernlStatusBarStyle.light(
+          child: PlayerScreen(
+            onOpenQueue: () {
+              Navigator.of(sheetContext).pop();
+              unawaited(_openQueue());
+            },
+            onOpenVideo: (track) {
+              Navigator.of(sheetContext).pop();
+              unawaited(_openVideo(track));
+            },
+          ),
         ),
       ),
     );
@@ -377,42 +591,59 @@ class _KernlAppState extends State<KernlApp> {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       theme: buildAppTheme(),
-      home: Scaffold(
-        backgroundColor: AppColors.background,
-        body: RawKeyboardListener(
-          focusNode: FocusNode(),
-          onKey: (event) {
-            final player = widget.player;
-            if (event.logicalKey == LogicalKeyboardKey.space) {
-              _togglePlayPause(player);
-            } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-              player.seekTo(player.position - const Duration(seconds: 10));
-            } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-              final target = player.position + const Duration(seconds: 10);
-              final total = player.duration;
-              player.seekTo(target > total ? total : target);
-            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-              player.playPrevious();
-            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.arrowRight) {
-              player.skipCurrent();
-            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.keyF) {
-              _selectTab(1);
-            } else if (event.isMetaPressed && event.logicalKey == LogicalKeyboardKey.keyL) {
-              _toggleLikeCurrent(player);
-            }
-          },
-          child: IndexedStack(
-            index: _tab,
-            children: [
-              for (var i = 0; i < _navigatorKeys.length; i++)
-                Navigator(
-                  key: _navigatorKeys[i],
-                  onGenerateRoute: (settings) => _tabRoute(i, settings),
-                ),
-            ],
+      home: KernlStatusBarStyle.light(
+        child: KernlResponsiveShell(
+          selectedIndex: _tab,
+          destinations: _destinations,
+          onDestinationSelected: _selectTab,
+          backgroundColor: AppColors.background,
+          railBackgroundColor: AppColors.surface,
+          compactBottom: _bottomBar(),
+          wideBottom: Consumer<AudioPlayerService>(
+            builder: (context, player, _) => _miniPlayer(player),
+          ),
+          railLeading: Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: KernlLogo(size: 24, rounded: false),
+          ),
+          child: RawKeyboardListener(
+            focusNode: FocusNode(),
+            onKey: (event) {
+              final player = widget.player;
+              if (event.logicalKey == LogicalKeyboardKey.space) {
+                _togglePlayPause(player);
+              } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                player.seekTo(player.position - const Duration(seconds: 10));
+              } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                final target = player.position + const Duration(seconds: 10);
+                final total = player.duration;
+                player.seekTo(target > total ? total : target);
+              } else if (event.isMetaPressed &&
+                  event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                player.playPrevious();
+              } else if (event.isMetaPressed &&
+                  event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                player.skipCurrent();
+              } else if (event.isMetaPressed &&
+                  event.logicalKey == LogicalKeyboardKey.keyF) {
+                _selectTab(1);
+              } else if (event.isMetaPressed &&
+                  event.logicalKey == LogicalKeyboardKey.keyL) {
+                _toggleLikeCurrent(player);
+              }
+            },
+            child: IndexedStack(
+              index: _tab,
+              children: [
+                for (var i = 0; i < _navigatorKeys.length; i++)
+                  Navigator(
+                    key: _navigatorKeys[i],
+                    onGenerateRoute: (settings) => _tabRoute(i, settings),
+                  ),
+              ],
+            ),
           ),
         ),
-        bottomNavigationBar: _bottomBar(),
       ),
     );
   }
@@ -457,12 +688,7 @@ class _KernlAppState extends State<KernlApp> {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (hasTrack)
-                MiniPlayer(
-                  onOpen: _openPlayer,
-                  onToggle: player.togglePlayPause,
-                  onNext: player.skipCurrent,
-                  onPrevious: player.playPrevious,
-                )
+                _miniPlayer(player)
               else
                 const SizedBox(height: 4),
               Theme(

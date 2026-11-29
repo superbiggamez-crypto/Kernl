@@ -15,6 +15,17 @@
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
 		AA11BB22CC33DD44EE55FF02 /* KernlSecrets.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF01 /* KernlSecrets.swift */; };
+		AA11BB22CC33DD44EE55FF20 /* AVRoutePickerViewPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF10 /* AVRoutePickerViewPlugin.swift */; };
+		AA11BB22CC33DD44EE55FF21 /* AccessibilityPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF11 /* AccessibilityPlugin.swift */; };
+		AA11BB22CC33DD44EE55FF22 /* SystemMonitorPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF12 /* SystemMonitorPlugin.swift */; };
+		AA11BB22CC33DD44EE55FF23 /* KernlFeaturesPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF13 /* KernlFeaturesPlugin.swift */; };
+		AA11BB22CC33DD44EE55FF24 /* PiPHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF14 /* PiPHandler.swift */; };
+		AA11BB22CC33DD44EE55FF25 /* QuickActionsHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF15 /* QuickActionsHandler.swift */; };
+		AA11BB22CC33DD44EE55FF26 /* SpotlightHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF16 /* SpotlightHandler.swift */; };
+		AA11BB22CC33DD44EE55FF27 /* HandoffHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF17 /* HandoffHandler.swift */; };
+		AA11BB22CC33DD44EE55FF28 /* ShareHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF18 /* ShareHandler.swift */; };
+		AA11BB22CC33DD44EE55FF29 /* NotificationHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF19 /* NotificationHandler.swift */; };
+		AA11BB22CC33DD44EE55FF2A /* DetentSheetHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF1A /* DetentSheetHandler.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -57,6 +68,17 @@
 		97C147001CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		97C147021CF9000F007C117D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA11BB22CC33DD44EE55FF01 /* KernlSecrets.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Generated/KernlSecrets.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF10 /* AVRoutePickerViewPlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AVRoutePickerViewPlugin.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF11 /* AccessibilityPlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AccessibilityPlugin.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF12 /* SystemMonitorPlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SystemMonitorPlugin.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF13 /* KernlFeaturesPlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = KernlFeaturesPlugin.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF14 /* PiPHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PiPHandler.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF15 /* QuickActionsHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = QuickActionsHandler.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF16 /* SpotlightHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpotlightHandler.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF17 /* HandoffHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = HandoffHandler.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF18 /* ShareHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ShareHandler.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF19 /* NotificationHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NotificationHandler.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF1A /* DetentSheetHandler.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DetentSheetHandler.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -119,6 +141,17 @@
 				1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */,
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				AA11BB22CC33DD44EE55FF01 /* KernlSecrets.swift */,
+				AA11BB22CC33DD44EE55FF10 /* AVRoutePickerViewPlugin.swift */,
+				AA11BB22CC33DD44EE55FF11 /* AccessibilityPlugin.swift */,
+				AA11BB22CC33DD44EE55FF12 /* SystemMonitorPlugin.swift */,
+				AA11BB22CC33DD44EE55FF13 /* KernlFeaturesPlugin.swift */,
+				AA11BB22CC33DD44EE55FF14 /* PiPHandler.swift */,
+				AA11BB22CC33DD44EE55FF15 /* QuickActionsHandler.swift */,
+				AA11BB22CC33DD44EE55FF16 /* SpotlightHandler.swift */,
+				AA11BB22CC33DD44EE55FF17 /* HandoffHandler.swift */,
+				AA11BB22CC33DD44EE55FF18 /* ShareHandler.swift */,
+				AA11BB22CC33DD44EE55FF19 /* NotificationHandler.swift */,
+				AA11BB22CC33DD44EE55FF1A /* DetentSheetHandler.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
 			path = Runner;
@@ -290,6 +323,17 @@
 			files = (
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				AA11BB22CC33DD44EE55FF02 /* KernlSecrets.swift in Sources */,
+				AA11BB22CC33DD44EE55FF20 /* AVRoutePickerViewPlugin.swift in Sources */,
+				AA11BB22CC33DD44EE55FF21 /* AccessibilityPlugin.swift in Sources */,
+				AA11BB22CC33DD44EE55FF22 /* SystemMonitorPlugin.swift in Sources */,
+				AA11BB22CC33DD44EE55FF23 /* KernlFeaturesPlugin.swift in Sources */,
+				AA11BB22CC33DD44EE55FF24 /* PiPHandler.swift in Sources */,
+				AA11BB22CC33DD44EE55FF25 /* QuickActionsHandler.swift in Sources */,
+				AA11BB22CC33DD44EE55FF26 /* SpotlightHandler.swift in Sources */,
+				AA11BB22CC33DD44EE55FF27 /* HandoffHandler.swift in Sources */,
+				AA11BB22CC33DD44EE55FF28 /* ShareHandler.swift in Sources */,
+				AA11BB22CC33DD44EE55FF29 /* NotificationHandler.swift in Sources */,
+				AA11BB22CC33DD44EE55FF2A /* DetentSheetHandler.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

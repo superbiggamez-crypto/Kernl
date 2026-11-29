@@ -1,5 +1,4 @@
-import 'dart:async';
-import 'dart:convert';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
@@ -38,17 +37,17 @@ class CuratedSegment {
   CuratedSegment({
     required this.tracks,
     this.introText,
-    this.reasons = const {},
-    this.metadata = const {},
+    this.reasons = const <String, String>{},
+    this.metadata = const <String, dynamic>{},
   });
 }
 
 /// Abstract interface for curation strategies.
 ///
-/// The default implementation ([RuleBasedCurator]) uses the [Ranker] to score
-/// candidates from multiple sources and selects the next track using MMR
-/// diversity. An AI DJ implementation can be swapped in later without
-/// changing the rest of the app.
+/// The default implementation ([RuleBasedCurator]) uses [StreamRanker] to
+/// score candidates from multiple sources and enforces the recommendation
+/// constraints. An AI DJ implementation can be swapped in without changing
+/// the rest of the app.
 abstract class QueueCurator {
   /// Returns the next track(s) to play after the current context.
   ///
@@ -63,192 +62,159 @@ abstract class QueueCurator {
 
 /// Rule-based implementation of [QueueCurator].
 ///
-/// Uses the [Ranker] to score candidates from multiple sources and selects
-/// the best one using MMR diversity.
+/// Candidates come from pluggable [CandidateSource]s. Tests can inject fake
+/// sources (and a [StreamRanker] backed by an in-memory [TasteProfile]) so no
+/// network or platform channel is involved.
 class RuleBasedCurator implements QueueCurator {
-  final ExtractorService extractor;
-  final TasteProfile _taste = TasteProfile.instance;
-  final StreamRanker _ranker = StreamRanker();
-  final http.Client _httpClient = http.Client();
+  RuleBasedCurator(
+    this.extractor, {
+    RecoConfig? config,
+    StreamRanker? ranker,
+    TasteProfile? taste,
+    List<CandidateSource>? sources,
+    http.Client? httpClient,
+  })  : config = config ?? const RecoConfig(),
+        _taste = taste ?? TasteProfile.instance,
+        _ranker = ranker ?? StreamRanker(taste: taste, config: config),
+        _sources = sources,
+        _httpClient = httpClient ?? http.Client();
 
-  RuleBasedCurator(this.extractor);
+  final ExtractorService extractor;
+  final RecoConfig config;
+  final TasteProfile _taste;
+  final StreamRanker _ranker;
+  final List<CandidateSource>? _sources;
+  final http.Client _httpClient;
 
   @override
   Future<CuratedSegment?> nextSegment(CurationContext ctx) => curateNext(ctx);
 
   @override
   Future<CuratedSegment?> curateNext(CurationContext context) async {
-    final candidates = <CandidateTrack>[];
-
-    // Collect candidates from YouTube (Invidious related videos)
-    try {
-      final ytCandidates = await _youtubeCandidates(context);
-      candidates.addAll(ytCandidates);
-    } catch (e) {
-      // Source failure is not fatal - skip it
-    }
-
-    // Collect candidates from Deezer
-    try {
-      final deezerCandidates = await _deezerCandidates(context);
-      candidates.addAll(deezerCandidates);
-    } catch (e) {
-      // Source failure is not fatal
-    }
-
+    final rankContext = RankContext(
+      now: context.now,
+      hour: context.timeOfDay,
+      weekday: context.weekday,
+    );
+    final candidates = await _candidates(context);
     if (candidates.isEmpty) return null;
 
-    // Rank candidates
-    final ranked = _ranker.rankCandidates(candidates, context.currentTrack);
+    final ranked = _ranker.rankCandidates(
+      candidates,
+      context.currentTrack,
+      context: rankContext,
+      config: config,
+    );
+    if (ranked.isEmpty) return null;
 
-    // Filter out recently played and disliked tracks
-    final filtered = ranked.where((c) {
-      final key = '${c.track.source}|${c.track.id}';
-      if (_taste.recentTrackIds.contains(key)) return false;
-      if (_taste.isDisliked(c.track.id, c.track.source)) return false;
-      return true;
-    }).toList();
+    final selected = _selectSegment(ranked, context);
+    if (selected.isEmpty) return null;
 
-    if (filtered.isEmpty) return null;
-
-    // Take the best candidate
-    final best = filtered.first;
+    final reasons = <String, String>{};
+    for (final candidate in selected) {
+      reasons[candidate.track.id] = _ranker.whyFor(
+        candidate,
+        context.currentTrack,
+        context: rankContext,
+        config: config,
+      );
+    }
+    final firstReason = reasons[selected.first.track.id] ?? 'based on your taste';
 
     return CuratedSegment(
-      tracks: [best.track],
-      introText: best.reason.isNotEmpty ? best.reason : null,
-      reasons: {best.track.id: best.reason},
+      tracks: selected.map((c) => c.track).toList(),
+      introText: 'Why this? $firstReason',
+      reasons: reasons,
+      metadata: <String, dynamic>{
+        'artistCap': config.maxPerArtist,
+        'explorationShare': config.explorationShare,
+        'exploratoryCount': selected.where(_ranker.isExploratory).length,
+        'candidateCount': candidates.length,
+      },
     );
   }
 
-  Future<List<CandidateTrack>> _youtubeCandidates(CurationContext context) async {
-    if (context.currentTrack.source != 'youtube' ||
-        context.currentTrack.id.isEmpty) return <CandidateTrack>[];
-
-    try {
-      final results = await extractor.getRelated(
-        Track(
-          id: context.currentTrack.id,
-          source: 'youtube',
-          title: context.currentTrack.title,
-          artist: context.currentTrack.artist,
-          duration: context.currentTrack.duration,
-        ),
-        limit: 10,
-      );
-
-      return results
-          .where((t) => _isSongTrack(t))
-          .take(10)
-          .map((t) => CandidateTrack(
-            track: t,
-            score: 0.8,
-            reason: 'Related to "${context.currentTrack.title}"',
-            source: 'youtube',
-          ))
-          .toList();
-    } catch (e) {
-      return <CandidateTrack>[];
-    }
-  }
-
-  Future<List<CandidateTrack>> _deezerCandidates(CurationContext context) async {
-    if (context.currentTrack.source != 'youtube') return <CandidateTrack>[];
-
-    try {
-      // Search Deezer for the artist
-      final searchResponse = await _httpClient
-          .get(
-            Uri.parse(
-              'https://api.deezer.com/search?q=${Uri.encodeComponent(context.currentTrack.artist)}&limit=5',
-            ),
-          )
-          .timeout(const Duration(seconds: 5));
-
-      if (searchResponse.statusCode != 200) return <CandidateTrack>[];
-
-      final searchData = jsonDecode(searchResponse.body) as Map<String, dynamic>?;
-      final data = searchData?['data'] as List<dynamic>?;
-      if (data == null || data.isEmpty) return <CandidateTrack>[];
-
-      // Get the first artist's ID
-      final artistId = data[0]['artist']?['id'] as int?;
-      if (artistId == null) return <CandidateTrack>[];
-
-      // Get related artists from Deezer
-      final relatedResponse = await _httpClient
-          .get(
-            Uri.parse(
-              'https://api.deezer.com/artist/$artistId/related?limit=10',
-            ),
-          )
-          .timeout(const Duration(seconds: 5));
-
-      if (relatedResponse.statusCode != 200) return <CandidateTrack>[];
-
-      final relatedData = jsonDecode(relatedResponse.body) as Map<String, dynamic>?;
-      final relatedArtists = relatedData?['data'] as List<dynamic>?;
-
-      if (relatedArtists == null || relatedArtists.isEmpty) return <CandidateTrack>[];
-
-      // Get top tracks for each related artist
-      final tracks = <CandidateTrack>[];
-      for (final artist in relatedArtists.take(3)) {
-        final artistId = artist['id'] as int?;
-        if (artistId == null) continue;
-
-        final topResponse = await _httpClient
-            .get(
-              Uri.parse(
-                'https://api.deezer.com/artist/$artistId/top?limit=5',
-              ),
-            )
-            .timeout(const Duration(seconds: 5));
-
-        if (topResponse.statusCode != 200) continue;
-
-        final topData = jsonDecode(topResponse.body) as Map<String, dynamic>?;
-        final topTracks = topData?['data'] as List<dynamic>?;
-        if (topTracks == null) continue;
-
-        for (final track in topTracks.take(3)) {
-          final duration = track['duration'] as int? ?? 0;
-          if (duration < 45 || duration > 900) continue; // 45s to 15min
-
-          tracks.add(CandidateTrack(
-            track: Track(
-              id: track['id'].toString(),
-              source: 'deezer',
-              title: track['title'] ?? 'Untitled',
-              artist: track['artist']?['name'] ?? 'Unknown artist',
-              duration: Duration(seconds: duration),
-              artworkUrl: track['album']?['cover_medium'] as String?,
-            ),
-            score: 0.6, // Deezer related artists are medium confidence
-            reason: 'Related to "${context.currentTrack.artist}"',
-            source: 'deezer',
-          ));
-          if (tracks.length >= 10) break;
-        }
-        if (tracks.length >= 10) break;
-      }
-
-      return tracks;
-    } catch (e) {
-      return <CandidateTrack>[];
-    }
-  }
-
-  bool _isSongTrack(Track track) {
-    final title = track.title.toLowerCase();
-    final artist = track.artist.toLowerCase();
-    const notSongs = [
-      'trailer', 'teaser', 'tutorial', 'podcast', 'interview', 'reaction',
-      'review', 'shorts', 'vlog', 'commentary', 'behind the scenes',
-      'making of',
+  Future<List<CandidateTrack>> _candidates(CurationContext context) async {
+    final sources = _sources ?? <CandidateSource>[
+      YouTubeCandidateSource(extractor),
+      DeezerCandidateSource(client: _httpClient),
     ];
-    if (notSongs.any(title.contains)) return false;
-    return track.duration >= const Duration(seconds: 45) &&
-        track.duration <= const Duration(minutes: 15);
+    final all = <CandidateTrack>[];
+    for (final source in sources) {
+      try {
+        all.addAll(await source.candidates(
+          seedTrackId: context.currentTrack.id,
+          seedTitle: context.currentTrack.title,
+          seedArtist: context.currentTrack.artist,
+          seedSource: context.currentTrack.source,
+          limit: config.maxResults,
+        ));
+      } catch (_) {
+        // A failing source is not fatal; other sources may still respond.
+      }
+    }
+
+    final blocked = <String>{
+      _key(context.currentTrack),
+      ...context.queue.map(_key),
+      ...context.recentHistory.map(_key),
+      ..._taste.recentTrackIds,
+      ..._taste.notInterestedTrackIds,
+    };
+    final seen = <String>{};
+    return all.where((candidate) {
+      final key = _key(candidate.track);
+      if (blocked.contains(key) || !seen.add(key)) return false;
+      if (_taste.isDisliked(candidate.track.id, candidate.track.source)) {
+        return false;
+      }
+      return true;
+    }).toList();
   }
+
+  /// Selects the segment: a hard per-artist cap plus an exploration quota,
+  /// otherwise following the ranker's order.
+  List<CandidateTrack> _selectSegment(
+    List<CandidateTrack> ranked,
+    CurationContext context,
+  ) {
+    final size = min(config.segmentSize, ranked.length);
+    if (size <= 0) return <CandidateTrack>[];
+    final explorationTarget = min(size, (size * config.explorationShare).ceil());
+    final order = <String, int>{
+      for (var i = 0; i < ranked.length; i++) ranked[i].track.id: i,
+    };
+    final selected = <CandidateTrack>[];
+    final seen = <String>{};
+
+    void tryAdd(CandidateTrack candidate) {
+      final key = _key(candidate.track);
+      if (selected.length >= size || seen.contains(key)) return;
+      final artist = recoArtistKey(candidate.track.artist);
+      final sameArtist = selected
+          .where((c) => recoArtistKey(c.track.artist) == artist)
+          .length;
+      if (sameArtist >= config.maxPerArtist) return;
+      seen.add(key);
+      selected.add(candidate);
+    }
+
+    if (explorationTarget > 0) {
+      for (final candidate in ranked) {
+        if (selected.length >= explorationTarget) break;
+        if (_ranker.isExploratory(candidate)) tryAdd(candidate);
+      }
+    }
+    for (final candidate in ranked) {
+      if (selected.length >= size) break;
+      tryAdd(candidate);
+    }
+
+    selected.sort((a, b) =>
+        (order[a.track.id] ?? 0).compareTo(order[b.track.id] ?? 0));
+    return selected;
+  }
+
+  static String _key(Track track) =>
+      TasteProfile.trackKey(track.id, track.source);
 }

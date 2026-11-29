@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../app_theme.dart';
 import 'artwork.dart';
+import 'features/hover_card.dart';
 
 class ShelfCard extends StatelessWidget {
   final String? artworkUrl;
@@ -25,29 +26,34 @@ class ShelfCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return SizedBox(
       width: 148,
-      child: PressableCard(
-        padding: const EdgeInsets.all(10),
-        color: accent.withValues(alpha: 0.35),
+      child: KernlHoverCard(
         onTap: onTap,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            CachedArtwork(url: artworkUrl, size: 128, radius: AppRadius.card),
-            const SizedBox(height: 10),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppFont.rowTitle,
-            ),
-            const SizedBox(height: 3),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: AppFont.caption,
-            ),
-          ],
+        semanticsLabel: '$title, $subtitle',
+        borderRadius: BorderRadius.circular(AppRadius.card),
+        child: PressableCard(
+          padding: const EdgeInsets.all(10),
+          color: accent.withValues(alpha: 0.35),
+          onTap: onTap,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              CachedArtwork(url: artworkUrl, size: 128, radius: AppRadius.card),
+              const SizedBox(height: 10),
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppFont.rowTitle,
+              ),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppFont.caption,
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -12,6 +12,12 @@ import AVFoundation
     registerMediaPlatformViews(with: self.registrar)
     registerSystemMonitorChannels(with: self.registrar)
     registerAccessibilityChannels(with: self.registrar)
+    registerKernlFeaturesChannels(with: self.registrar)
+
+    // Cache a cold-launch shortcut until Dart installs its listener.
+    if let shortcut = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
+      _ = KernlQuickActionsHandler.handle(shortcutItem: shortcut)
+    }
 
     let secretsChannel = FlutterMethodChannel(
       name: "kernl/secrets",
@@ -65,5 +71,28 @@ import AVFoundation
     )
     channel.invokeMethod("onUrl", arguments: url.absoluteString)
     return true
+  }
+
+  // MARK: - Home screen quick actions
+
+  override func application(
+    _ application: UIApplication,
+    performActionFor shortcutItem: UIApplicationShortcutItem,
+    completionHandler: @escaping (Bool) -> Void
+  ) {
+    completionHandler(KernlQuickActionsHandler.handle(shortcutItem: shortcutItem))
+  }
+
+  // MARK: - Spotlight and Handoff continuation
+
+  override func application(
+    _ application: UIApplication,
+    continue userActivity: NSUserActivity,
+    restorationHandler: @escaping ([UIUserActivityRestoring]?) -> Void
+  ) -> Bool {
+    if KernlSpotlightHandler.handle(userActivity: userActivity) {
+      return true
+    }
+    return KernlHandoffHandler.handle(userActivity: userActivity)
   }
 }

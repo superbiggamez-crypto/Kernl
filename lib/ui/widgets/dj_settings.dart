@@ -212,24 +212,36 @@ class _DjSettingsSectionState extends State<DjSettingsSection> {
                 ),
               ],
             ),
+            SwitchListTile(
+              secondary: const Icon(Icons.battery_saver_outlined),
+              title: const Text('Reduce work in Low Power',
+                  style: AppFont.rowTitle),
+              subtitle: const Text(
+                'Keeps captions, skips spoken lines and orb motion.',
+                style: AppFont.caption,
+              ),
+              value: config.respectLowPower,
+              onChanged: (v) => unawaited(
+                config.update(() => config.respectLowPower = v),
+              ),
+            ),
             _section('DJ notes', compact: true),
-            if (dj.messages.isEmpty)
+            if (dj.notes.isEmpty)
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 16),
                 child: Text('No notes yet.', style: AppFont.caption),
               ),
-            ...dj.messages
-                .where((m) => m.role == 'assistant')
-                .take(3)
-                .map(
-                  (m) => ListTile(
-                    title: Text(m.text, style: AppFont.caption),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.delete_outline),
-                      onPressed: () => unawaited(dj.clearChatAndMemory()),
-                    ),
-                  ),
+            ...dj.notes.map(
+              (note) => ListTile(
+                leading: const Icon(Icons.push_pin_outlined, size: 18),
+                title: Text(note, style: AppFont.caption),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  tooltip: 'Forget this note',
+                  onPressed: () => unawaited(dj.deleteNote(note)),
                 ),
+              ),
+            ),
             ListTile(
               leading: const Icon(Icons.delete_forever_outlined),
               title: const Text('Clear chat & memory', style: AppFont.rowTitle),

@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../services/audio_player_service.dart';
+import '../../services/battery_monitor.dart';
+import '../../services/dj/dj_config.dart';
 import '../../services/dj/dj_controller.dart';
 import '../app_theme.dart';
 import 'artwork.dart';
@@ -20,13 +22,23 @@ class DjOrb extends StatefulWidget {
 }
 
 class _DjOrbState extends State<DjOrb> with TickerProviderStateMixin {
+  StreamSubscription<bool>? _lowPowerSub;
   late final AnimationController _breath = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 2400),
   )..repeat(reverse: true);
 
   @override
+  void initState() {
+    super.initState();
+    _lowPowerSub = BatteryMonitor.instance.isLowPowerModeStream.listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
   void dispose() {
+    _lowPowerSub?.cancel();
     _breath.dispose();
     super.dispose();
   }
@@ -37,7 +49,10 @@ class _DjOrbState extends State<DjOrb> with TickerProviderStateMixin {
       builder: (context, dj, _) {
         final player = context.read<AudioPlayerService>();
         final track = player.currentTrack;
-        final reduceMotion = MediaQuery.of(context).disableAnimations;
+        final config = context.watch<DjConfig>();
+        final lowPower = config.respectLowPower &&
+            BatteryMonitor.instance.isLowPowerMode;
+        final reduceMotion = MediaQuery.of(context).disableAnimations || lowPower;
         final active = dj.isOn;
         return FutureBuilder<Color>(
           future: ArtworkPalette.instance.colorFor(track?.artworkUrl),

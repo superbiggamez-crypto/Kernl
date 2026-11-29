@@ -10,7 +10,11 @@ import '../models/playback_queue.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../services/dj/dj_controller.dart';
+import '../services/extractor_service.dart';
+import '../services/features/share_service.dart';
 import 'app_theme.dart';
+import 'widgets/busy_retry_banner.dart';
+import 'widgets/features/voiceover_actions.dart';
 import 'widgets/artwork.dart';
 import 'widgets/dj_caption.dart';
 import 'widgets/seek_bar.dart';
@@ -129,11 +133,25 @@ class PlayerScreen extends StatelessWidget {
                           const DjCaption(),
                           const SizedBox(height: 6),
                           _status(context, player),
+                          if ((player.playbackError ?? '')
+                              .toLowerCase()
+                              .contains('busy'))
+                            BusyRetryBanner(
+                              extractor: context.read<ExtractorService>(),
+                            ),
                           SeekBar(
                             player: player,
                             onSeek: (position) => player.seekTo(position),
                           ),
-                          _controls(player),
+                          KernlVoiceOverActions(
+                            isPlaying: player.isPlaying,
+                            label: '${track.displayTitle} playback controls',
+                            onPlayPause: () =>
+                                unawaited(player.togglePlayPause()),
+                            onNext: () => unawaited(player.skipCurrent()),
+                            onOpenQueue: onOpenQueue,
+                            child: _controls(player),
+                          ),
                           const SizedBox(height: 28),
                           _bottomRow(context, player, track),
                           const SizedBox(height: 10),
@@ -472,6 +490,19 @@ class PlayerScreen extends StatelessWidget {
               onOpenVideo.call(track);
             },
           ),
+        IconButton(
+          tooltip: 'Share',
+          icon: const Icon(Icons.share_outlined, size: 20),
+          onPressed: () {
+            HapticFeedback.selectionClick();
+            unawaited(
+              ShareService.instance.shareTrack(
+                track.displayTitle,
+                track.displayArtist,
+              ),
+            );
+          },
+        ),
         IconButton(
           tooltip: 'Queue',
           icon: const Icon(Icons.queue_music, size: 22),

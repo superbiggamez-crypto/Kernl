@@ -10,7 +10,9 @@ import 'package:video_player/video_player.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
 import '../services/extractor_service.dart';
+import '../services/features/features.dart';
 import 'app_theme.dart';
+import 'widgets/features/status_bar_style.dart';
 
 /// Full-screen video view. Progressive MP4 plays directly; otherwise the
 /// video-only MP4 and the AAC stream are kept in sync.
@@ -60,6 +62,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
         Uri.parse(stream.url),
       );
       await video.initialize();
+      unawaited(KernlFeatures.instance.pictureInPicture.setVideoUrl(stream.url));
+      unawaited(KernlFeatures.instance.pictureInPicture.checkAvailability());
       video.addListener(_onVideoTick);
       if (!mounted) {
         video.removeListener(_onVideoTick);
@@ -149,6 +153,18 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _togglePiP() async {
+    final pip = KernlFeatures.instance.pictureInPicture;
+    if (pip.isAvailable) {
+      await pip.stop();
+    } else {
+      final url = _video?.dataSource;
+      if (url != null) await pip.setVideoUrl(url);
+      await pip.checkAvailability();
+      await pip.start();
+    }
+  }
+
   Future<void> _seek(Duration requested) async {
     final video = _video;
     if (video == null) return;
@@ -190,7 +206,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
     final duration = video?.value.duration ?? widget.track.duration;
     final maxMs = duration.inMilliseconds > 0 ? duration.inMilliseconds : 1;
 
-    return Scaffold(
+    return KernlStatusBarStyle.light(
+      child: Scaffold(
       backgroundColor: AppColors.background,
       body: SafeArea(
         child: SingleChildScrollView(
@@ -206,6 +223,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
                   ),
                   const Text('WATCH', style: AppFont.eyebrow),
                   const Spacer(),
+                  if (KernlFeatures.instance.gate.supportsPiP && video != null)
+                    IconButton(
+                      tooltip: 'Picture in picture',
+                      icon: const Icon(Icons.picture_in_picture_alt),
+                      onPressed: _togglePiP,
+                    ),
                   Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -348,7 +371,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> {
           ),
         ),
       ),
-    );
+    ),
+  );
   }
 }
 

@@ -7,8 +7,16 @@ import 'package:just_audio/just_audio.dart';
 
 import '../models/playback_queue.dart';
 import '../models/track.dart';
+import 'dj/transition_engine.dart' show DjTransitionCurve, DjTransitionType;
 import 'extractor_service.dart';
 import 'history_manager.dart';
+import 'reco/listening_log.dart' show ListeningLog;
+import 'reco/queue_curator.dart'
+    show CurationContext, CuratedSegment, QueueCurator, RuleBasedCurator;
+
+/// Exposed so callers of [AudioPlayerService.setCrossfade] can name a style
+/// without importing the engine directly.
+export 'dj/transition_engine.dart' show DjTransitionType;
 
 /// UI state derived from just_audio's real [PlayerState] stream. No intent
 /// flag is ever used to claim that audio is playing.
@@ -156,18 +164,14 @@ class AudioPlayerService extends ChangeNotifier {
     required this.history,
     required this.session,
     AudioPlayerLike? audioPlayer,
-  }) : _player = audioPlayer ?? _RealAudioPlayer() {
-    _stateSubscription = _player.playerStateStream.listen(
-      _onPlayerState,
-      onError: _onPlayerError,
-    );
-    _eventSubscription = _player.playbackEventStream.listen(
-      (_) => _notifyState(),
-      onError: _onPlayerError,
-    );
-    _positionSubscription = _player.positionStream.listen(_onRawPosition);
-    _sequenceSubscription =
-        _player.sequenceStateStream.listen(_onSequenceState);
+    AudioPlayerLike? incomingAudioPlayer,
+    QueueCurator? curator,
+    ListeningLog? listeningLog,
+  })  : _playerA = audioPlayer ?? _RealAudioPlayer(),
+        _incomingOverride = incomingAudioPlayer,
+        _curatorOverride = curator,
+        _listeningLog = listeningLog ?? ListeningLog.instance {
+    _bindActivePlayerSubscriptions();
     _interruptionSubscription =
         session.interruptionEventStream.listen(_onInterruption);
     _noisySubscription =
@@ -177,8 +181,47 @@ class AudioPlayerService extends ChangeNotifier {
   final ExtractorService extractor;
   final HistoryManager history;
   final AudioSession session;
+  final ListeningLog _listeningLog;
 
-  final AudioPlayerLike _player;
+  /// The primary player. Normal playback only ever touches this player; the
+  /// second player is created lazily the first time a DJ transition is armed.
+  final AudioPlayerLike _playerA;
+  final AudioPlayerLike? _incomingOverride;
+  AudioPlayerLike? _playerB;
+  int _activeSlot = 0;
+
+  AudioPlayerLike get _player => _activeSlot == 0 ? _playerA : _playerB!;
+
+  AudioPlayerLike get _inactivePlayer => _activeSlot == 0
+      ? (_playerB ??= _incomingOverride ?? _RealAudioPlayer())
+      : _playerA;
+
+  AudioPlayerLike _playerAt(int slot) =>
+      slot == _activeSlot ? _player : _inactivePlayer;
+
+  void _bindActivePlayerSubscriptions() {
+    _stateSubscription?.cancel();
+    _eventSubscription?.cancel();
+    _positionSubscription?.cancel();
+    _sequenceSubscription?.cancel();
+    final active = _player;
+    _stateSubscription = active.playerStateStream.listen(
+      _onPlayerState,
+      onError: _onPlayerError,
+    );
+    _eventSubscription = active.playbackEventStream.listen(
+      (_) => _notifyState(),
+      onError: _onPlayerError,
+    );
+    _positionSubscription = active.positionStream.listen(_onRawPosition);
+    _sequenceSubscription = active.sequenceStateStream.listen(_onSequenceState);
+  }
+
+  final QueueCurator? _curatorOverride;
+  QueueCurator? _resolvedCurator;
+  QueueCurator get _curator =>
+      _resolvedCurator ??= _curatorOverride ?? RuleBasedCurator(extractor);
+
   final PlaybackQueue _queue = PlaybackQueue();
 
   Track? _currentTrack;
@@ -201,7 +244,36 @@ class AudioPlayerService extends ChangeNotifier {
   bool _autoplayLoading = false;
   int _queueRevision = 0;
   bool _currentPlayRecorded = false;
+  bool _currentReplayed = false;
   bool _resumeAfterInterruption = false;
+  final Set<String> _startedTrackKeys = <String>{};
+
+  /// DJ crossfade is opt-in: with zero seconds the original single-player path
+  /// runs unchanged, with no second player and no per-position work.
+  double _crossfadeSeconds = 0;
+  DjTransitionType _transitionStyle = DjTransitionType.crossfade;
+  String _playbackSurface = 'player';
+
+  Timer? _djRampTimer;
+  DateTime? _djRampStartedAt;
+  Duration _djRampElapsed = Duration.zero;
+  Duration _djDuration = Duration.zero;
+  double _djRampProgress = 0;
+  int _djOutgoingSlot = 0;
+  int _djIncomingSlot = 1;
+  int _djGeneration = 0;
+  int _djIntent = 0;
+  bool _djMetadataSwitched = false;
+  bool _djPausedDuringTransition = false;
+  Track? _djIncomingTrack;
+  String? _djIncomingUrl;
+  ConcatenatingAudioSource? _djIncomingPlaylist;
+
+  static const Duration _kDjPreloadLead = Duration(seconds: 20);
+  static const Duration _kDjRampTick = Duration(milliseconds: 40);
+  Track? _preloadedTrack;
+  String? _preloadedUrl;
+  bool _preloadInFlight = false;
 
   bool _preparing = false;
   String? _playbackError;
@@ -279,6 +351,54 @@ class AudioPlayerService extends ChangeNotifier {
 
   /// Whether a play transition is currently in flight. Exposed for tests.
   bool get transitioningInProgress => _transitioning;
+
+  double get crossfadeSeconds => _crossfadeSeconds;
+  DjTransitionType get transitionStyle => _transitionStyle;
+  bool get djTransitionsEnabled =>
+      _crossfadeSeconds > 0 && _transitionStyle != DjTransitionType.cut;
+
+  /// Surface written to [ListeningLog] with the next completed play/skip.
+  /// Home and discovery surfaces can set this before starting playback.
+  String get playbackSurface => _playbackSurface;
+
+  void setPlaybackSurface(String surface) {
+    final next = surface.trim();
+    if (next.isEmpty) return;
+    _playbackSurface = next;
+  }
+
+  /// Configures A/B transitions. `seconds <= 0` (or [DjTransitionType.cut])
+  /// restores the original, immediate single-player behaviour.
+  void setCrossfade(double seconds, DjTransitionType style) {
+    final safe = seconds.isFinite && seconds > 0
+        ? seconds.clamp(0.0, 30.0)
+        : 0.0;
+    final wasEnabled = djTransitionsEnabled;
+    _crossfadeSeconds = safe;
+    _transitionStyle = style;
+    if (wasEnabled && !djTransitionsEnabled && _transitioning) {
+      unawaited(_settleDjTransition(keepIncoming: _djMetadataSwitched));
+    }
+    _preloadedTrack = null;
+    _preloadedUrl = null;
+    notifyListeners();
+  }
+
+  /// Applies a temporary volume multiplier (used by DJ voice ducking) to the
+  /// audible player without disturbing speed or playback state.
+  Future<void> setVolume(double volume) =>
+      _player.setVolume(volume.clamp(0.0, 1.0));
+
+  /// Home/autoplay entry point: asks the curator for a song while the current
+  /// track is still playing. Safe to call repeatedly.
+  Future<void> ensureAutoplayCandidates() => _ensureAutoplayCandidates();
+
+  /// Test hook: applies a normalized transition ramp without waiting for the
+  /// real timer. Mirrors [DjTransitionCurve] progress used in production.
+  void pumpTransitionProgress(double progress) {
+    if (!_transitioning || _djIncomingTrack == null) return;
+    _applyDjRamp(progress, generation: _djGeneration, intent: _djIntent);
+  }
 
   //--------------------------------------------------------------------------
   // Queue
@@ -369,6 +489,10 @@ class AudioPlayerService extends ChangeNotifier {
     String? directUrl,
     _PlaybackSnapshot? rollback,
   }) async {
+    // A new explicit play request wins over any in-flight crossfade.
+    if (_transitioning) {
+      await _settleDjTransition(keepIncoming: _djMetadataSwitched);
+    }
     final generation = ++_playGeneration;
     final intent = ++_intentGeneration;
 
@@ -382,6 +506,7 @@ class AudioPlayerService extends ChangeNotifier {
       _queue.playNow(track, _queue.items);
     }
     _pushPrevious(_currentTrack);
+    _currentReplayed = !_startedTrackKeys.add(_trackKey(track));
     _rememberSessionTrack(track);
     _currentTrack = track;
     _playlistIndex = 0;
@@ -614,6 +739,9 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> playNext() async {
+    if (_transitioning) {
+      await _settleDjTransition(keepIncoming: _djMetadataSwitched);
+    }
     final generation = _playGeneration;
     final intent = _intentGeneration;
 
@@ -699,6 +827,13 @@ class AudioPlayerService extends ChangeNotifier {
     try {
       await session.setActive(true);
       if (intent != _intentGeneration || !_supposedToBePlaying) return;
+      if (_transitioning && _djPausedDuringTransition) {
+        await _inactivePlayer.play();
+        if (intent != _intentGeneration || !_supposedToBePlaying) return;
+        // Resume is a new user intent; keep the ramp's guard token in sync.
+        _djIntent = intent;
+        _resumeDjRamp();
+      }
       unawaited(
         _player.play().catchError((e, st) {
           _logError('RESUME_PLAY', e, st);
@@ -709,7 +844,8 @@ class AudioPlayerService extends ChangeNotifier {
           _fail('Could not resume playback. Tap retry.', e, st);
         }),
       );
-      _transitioning = false;
+      // The old lock release must not tear down a DJ crossfade ramp.
+      if (!_transitioning) _transitioning = false;
       _setPreparing(false);
       if (intent == _intentGeneration) notifyListeners();
     } catch (e, st) {
@@ -755,6 +891,11 @@ class AudioPlayerService extends ChangeNotifier {
     _intentGeneration++;
     _supposedToBePlaying = false;
     _resumeAfterInterruption = false;
+    if (_transitioning) {
+      _djIntent = _intentGeneration;
+      _pauseDjRamp();
+      await _inactivePlayer.pause();
+    }
     await _player.pause();
     notifyListeners();
   }
@@ -767,6 +908,9 @@ class AudioPlayerService extends ChangeNotifier {
     if (duration <= Duration.zero) return;
     _sleepTimer = Timer(duration, () async {
       _sleepTimer = null;
+      if (_transitioning) {
+        await _settleDjTransition(keepIncoming: _djMetadataSwitched);
+      }
       // Fade out over 10 seconds, then stop.
       final steps = 20;
       final stepDuration = Duration(seconds: 10) ~/ steps;
@@ -787,6 +931,9 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> stop() async {
+    if (_transitioning) {
+      await _settleDjTransition(keepIncoming: false);
+    }
     _intentGeneration++;
     _supposedToBePlaying = false;
     _resumeAfterInterruption = false;
@@ -808,6 +955,10 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   Future<void> seekTo(Duration position) async {
+    if (_transitioning) {
+      // Seeking keeps the side already heard after the 50% metadata switch.
+      await _settleDjTransition(keepIncoming: _djMetadataSwitched);
+    }
     final total = duration;
     final target = total > Duration.zero && position > total ? total : position;
     if (target < Duration.zero) return;
@@ -817,10 +968,291 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   //--------------------------------------------------------------------------
+  // A/B DJ transitions. Inactive until setCrossfade() supplies a duration.
+  //--------------------------------------------------------------------------
+
+  Duration _effectiveDjDuration() {
+    switch (_transitionStyle) {
+      case DjTransitionType.crossfade:
+        return Duration(milliseconds: (_crossfadeSeconds * 1000).round());
+      case DjTransitionType.quickBlend:
+        return const Duration(seconds: 2);
+      case DjTransitionType.fadeOutIn:
+      case DjTransitionType.talkOver:
+        return const Duration(seconds: 5);
+      case DjTransitionType.cut:
+        return Duration.zero;
+    }
+  }
+
+  Track? _upcomingTrack() {
+    if (_playlist != null && _playlistIndex + 1 < _playlistTracks.length) {
+      return _playlistTracks[_playlistIndex + 1];
+    }
+    return _queue.next;
+  }
+
+  /// Resolves the next URL ~20s ahead and parks it on the idle player with
+  /// zero volume, so starting a crossfade never waits on the network.
+  Future<void> _preloadUpcoming(Duration position) async {
+    if (_transitioning || _preloadInFlight) return;
+    final next = _upcomingTrack();
+    if (next == null) {
+      unawaited(_ensureAutoplayCandidates());
+      return;
+    }
+    final total = duration;
+    if (total <= Duration.zero || position < total - _kDjPreloadLead) return;
+    if (_preloadedTrack == next && _preloadedUrl != null) return;
+    final generation = _playGeneration;
+    final intent = _intentGeneration;
+    _preloadInFlight = true;
+    try {
+      final url = await extractor.resolveStreamUrl(next);
+      if (!_stillValid(generation, intent) || _transitioning) return;
+      _preloadedTrack = next;
+      _preloadedUrl = url;
+      await _prepareIncomingSource(next, url);
+    } catch (e, st) {
+      _logError('DJ_PRELOAD', e, st);
+    } finally {
+      _preloadInFlight = false;
+    }
+  }
+
+  Future<void> _prepareIncomingSource(Track track, String url) async {
+    final incoming = _inactivePlayer;
+    await incoming.stop();
+    await incoming.setAudioSource(
+      ConcatenatingAudioSource(children: [_source(track, url)]),
+      initialIndex: 0,
+      preload: false,
+    );
+    await incoming.seek(Duration.zero);
+    await incoming.setVolume(0);
+  }
+
+  Future<void> _maybeStartDjTransition(Duration position) async {
+    if (_transitioning ||
+        _handlingNaturalEnd ||
+        !_player.playing ||
+        _repeatMode == RepeatMode.one) {
+      return;
+    }
+    final lead = _effectiveDjDuration();
+    final total = duration;
+    if (lead <= Duration.zero || total <= lead || position < total - lead) {
+      return;
+    }
+    final next = _upcomingTrack();
+    if (next == null) {
+      unawaited(_ensureAutoplayCandidates());
+      return;
+    }
+    await _startDjTransition(next);
+  }
+
+  Future<void> _startDjTransition(Track next) async {
+    if (_transitioning || !djTransitionsEnabled || _currentTrack == null) return;
+    final generation = _playGeneration;
+    final intent = _intentGeneration;
+    _transitioning = true;
+    _djGeneration = generation;
+    _djIntent = intent;
+    _djOutgoingSlot = _activeSlot;
+    _djIncomingSlot = 1 - _activeSlot;
+    _djIncomingTrack = next;
+    _djMetadataSwitched = false;
+    _djPausedDuringTransition = false;
+    _djRampProgress = 0;
+    _djRampElapsed = Duration.zero;
+    _djDuration = _effectiveDjDuration();
+
+    // Consume the upcoming track now. A failed load puts it back at the front
+    // so the ordinary natural-end path can still try it.
+    _queue.remove(next);
+    _queueRevision++;
+    unawaited(_recordCurrentPlay(completedPlay: true));
+
+    final incoming = _playerAt(_djIncomingSlot);
+    try {
+      final reuse = _preloadedTrack == next && _preloadedUrl != null;
+      final url = reuse
+          ? _preloadedUrl!
+          : await extractor
+              .resolveStreamUrl(next)
+              .timeout(const Duration(seconds: 6));
+      if (!_stillValid(generation, intent)) return;
+      _djIncomingUrl = url;
+      if (reuse) {
+        await incoming.setVolume(0);
+      } else {
+        await _prepareIncomingSource(next, url);
+      }
+      if (!_stillValid(generation, intent)) return;
+      await incoming.seek(Duration.zero);
+      await incoming.play();
+    } catch (e, st) {
+      _logError('DJ_TRANSITION', e, st);
+      // Keep the current song audible; do not turn a bad pick into an error.
+      if (_stillValid(generation, intent)) {
+        await _settleDjTransition(keepIncoming: false);
+      }
+      return;
+    }
+    if (!_stillValid(generation, intent)) return;
+
+    final url = _djIncomingUrl;
+    if (url == null) return;
+    _djIncomingPlaylist = ConcatenatingAudioSource(children: [
+      _source(next, url),
+    ]);
+    unawaited(session.setActive(true));
+    _startDjTimer(generation, intent);
+  }
+
+  void _startDjTimer(int generation, int intent) {
+    _stopDjTimer();
+    _djRampStartedAt = DateTime.now();
+    _djRampTimer = Timer.periodic(_kDjRampTick, (_) {
+      if (!_transitioning || !_stillValid(generation, intent)) {
+        _stopDjTimer();
+        return;
+      }
+      final now = DateTime.now();
+      _djRampElapsed += now.difference(_djRampStartedAt!);
+      _djRampStartedAt = now;
+      final total = _djDuration.inMilliseconds;
+      final progress = total <= 0
+          ? 1.0
+          : (_djRampElapsed.inMilliseconds / total).clamp(0.0, 1.0);
+      _applyDjRamp(progress, generation: generation, intent: intent);
+    });
+  }
+
+  void _stopDjTimer() {
+    _djRampTimer?.cancel();
+    _djRampTimer = null;
+    _djRampStartedAt = null;
+  }
+
+  void _pauseDjRamp() {
+    if (!_transitioning) return;
+    _djPausedDuringTransition = true;
+    if (_djRampStartedAt != null) {
+      _djRampElapsed += DateTime.now().difference(_djRampStartedAt!);
+      _djRampStartedAt = null;
+    }
+    _djRampTimer?.cancel();
+    _djRampTimer = null;
+  }
+
+  void _resumeDjRamp() {
+    if (!_transitioning || !_djPausedDuringTransition) return;
+    _djPausedDuringTransition = false;
+    _startDjTimer(_djGeneration, _djIntent);
+  }
+
+  void _applyDjRamp(
+    double progress, {
+    required int generation,
+    required int intent,
+  }) {
+    if (!_transitioning || !_stillValid(generation, intent)) return;
+    final t = progress.clamp(0.0, 1.0);
+    _djRampProgress = t;
+    final volumes = DjTransitionCurve.volumes(
+      type: _transitionStyle,
+      progress: t,
+    );
+    unawaited(_playerAt(_djOutgoingSlot).setVolume(volumes.outgoing));
+    unawaited(_playerAt(_djIncomingSlot).setVolume(volumes.incoming));
+
+    if (!_djMetadataSwitched && t >= 0.5) {
+      _djMetadataSwitched = true;
+      final incoming = _djIncomingTrack;
+      if (incoming != null) {
+        _pushPrevious(_currentTrack);
+        _currentTrack = incoming;
+        _currentPlayRecorded = false;
+        _currentReplayed = !_startedTrackKeys.add(_trackKey(incoming));
+        _rememberSessionTrack(incoming);
+        _playlist = _djIncomingPlaylist;
+        _playlistTracks = <Track>[incoming];
+        _playlistIndex = 0;
+        notifyListeners();
+      }
+    }
+    if (t >= 1) _finishDjTransition(generation: generation, intent: intent);
+  }
+
+  void _finishDjTransition({
+    required int generation,
+    required int intent,
+  }) {
+    if (!_transitioning || !_stillValid(generation, intent)) return;
+    _stopDjTimer();
+    final outgoing = _playerAt(_djOutgoingSlot);
+    final incoming = _playerAt(_djIncomingSlot);
+    unawaited(outgoing.pause());
+    unawaited(outgoing.seek(Duration.zero));
+    unawaited(outgoing.setVolume(0));
+    unawaited(incoming.setVolume(1));
+    _activeSlot = _djIncomingSlot;
+    _bindActivePlayerSubscriptions();
+    _resetDjState();
+    notifyListeners();
+    unawaited(_prefetchMore());
+  }
+
+  void _resetDjState() {
+    _stopDjTimer();
+    _transitioning = false;
+    _djMetadataSwitched = false;
+    _djPausedDuringTransition = false;
+    _djIncomingTrack = null;
+    _djIncomingUrl = null;
+    _djIncomingPlaylist = null;
+    _djRampProgress = 0;
+    _djRampElapsed = Duration.zero;
+  }
+
+  /// Ends an in-flight transition without ever leaving both players audible.
+  /// Seeking and repeat-one keep the side already presented as current.
+  Future<void> _settleDjTransition({required bool keepIncoming}) async {
+    if (!_transitioning) return;
+    _stopDjTimer();
+    final keepSlot = keepIncoming ? _djIncomingSlot : _djOutgoingSlot;
+    final dropSlot = 1 - keepSlot;
+    final incomingTrack = _djIncomingTrack;
+    final drop = _playerAt(dropSlot);
+    final keep = _playerAt(keepSlot);
+    await drop.pause();
+    await drop.setVolume(0);
+    await drop.seek(Duration.zero);
+    await keep.setVolume(1);
+    if (!keepIncoming && incomingTrack != null) {
+      _queue.addNextUnique(incomingTrack);
+      _queueRevision++;
+    }
+    if (keepSlot != _activeSlot) {
+      _activeSlot = keepSlot;
+      _bindActivePlayerSubscriptions();
+    }
+    _resetDjState();
+    notifyListeners();
+  }
+
+  //--------------------------------------------------------------------------
   // Stream events
   //--------------------------------------------------------------------------
 
-  void _onRawPosition(Duration position) => _publishPosition(position);
+  void _onRawPosition(Duration position) {
+    _publishPosition(position);
+    if (!djTransitionsEnabled) return;
+    unawaited(_preloadUpcoming(position));
+    unawaited(_maybeStartDjTransition(position));
+  }
 
   void _publishPosition(Duration position, {bool force = false}) {
     if (_positionController.isClosed) return;
@@ -927,12 +1359,15 @@ class AudioPlayerService extends ChangeNotifier {
     _playlistIndex = index;
     _currentTrack = nextTrack;
     _currentPlayRecorded = false;
+    _currentReplayed = !_startedTrackKeys.add(_trackKey(nextTrack));
+    _rememberSessionTrack(nextTrack);
     notifyListeners();
     unawaited(_prefetchMore());
   }
 
-  /// Warms related songs while the current song is still playing so a one-song
-  /// queue does not freeze at the end waiting on a search request.
+  /// Warms curated songs while the current song is still playing so a one-song
+  /// queue does not freeze at the end waiting on discovery. The curator is
+  /// injectable; production uses [RuleBasedCurator] over the cached extractor.
   Future<void> _ensureAutoplayCandidates() async {
     final track = _currentTrack;
     if (_autoplayLoading || track == null || !_queue.isEmpty) return;
@@ -940,11 +1375,22 @@ class AudioPlayerService extends ChangeNotifier {
     final generation = _playGeneration;
     final intent = _intentGeneration;
     try {
-      final related = await extractor
-          .getRelated(track, limit: 8)
+      final now = DateTime.now();
+      final context = CurationContext(
+        currentTrack: track,
+        queue: _queue.items,
+        recentHistory: _recentTracksForCuration(),
+        now: now,
+        timeOfDay: now.hour,
+        weekday: now.weekday - 1,
+      );
+      final segment = await _curator
+          .curateNext(context)
           .timeout(const Duration(seconds: 6));
       if (!_stillValid(generation, intent) || !_queue.isEmpty) return;
-      final songs = related.where(extractor.isSongTrack).toList();
+      final songs = _songsFromSegment(segment)
+          .where(extractor.isSongTrack)
+          .toList();
       if (songs.isEmpty) return;
       _queue.addAllUnique(songs, excluding: track);
       _onQueueChanged();
@@ -954,6 +1400,27 @@ class AudioPlayerService extends ChangeNotifier {
       _autoplayLoading = false;
     }
   }
+
+  List<Track> _songsFromSegment(CuratedSegment? segment) {
+    if (segment == null) return const <Track>[];
+    final songs = <Track>[];
+    for (final track in segment.tracks) {
+      if (track.id.isEmpty || songs.contains(track)) continue;
+      songs.add(track);
+    }
+    return songs;
+  }
+
+  List<Track> _recentTracksForCuration() => history.entries.take(10).map(
+        (entry) => Track(
+          id: entry.id,
+          source: entry.source,
+          title: entry.title,
+          artist: entry.artist,
+          artworkUrl: entry.artworkUrl,
+          duration: Duration(seconds: entry.durationSeconds),
+        ),
+      ).toList();
 
   Future<void> _prefetchMore() async {
     if (_queue.isEmpty) unawaited(_ensureAutoplayCandidates());
@@ -1067,6 +1534,8 @@ class AudioPlayerService extends ChangeNotifier {
         ),
       );
 
+  String _trackKey(Track track) => '${track.source}|${track.id}';
+
   void _pushPrevious(Track? track) {
     if (track == null) return;
     final last = _previousTracks.isEmpty ? null : _previousTracks.last;
@@ -1095,17 +1564,44 @@ class AudioPlayerService extends ChangeNotifier {
     _currentPlayRecorded = true;
     final total = duration.inMilliseconds;
     final played = position.inMilliseconds;
-    final percent = percentOverride ??
-        (total > 0 ? (played / total) * 100 : (completedPlay ? 100.0 : 0.0));
-    await history.recordPlay(
-      trackId: track.id,
-      title: track.displayTitle,
-      artist: track.displayArtist,
-      source: track.source,
-      listenPercent: percent.clamp(0.0, 100.0),
-      completedPlay: completedPlay,
-      artworkUrl: track.artworkUrl,
-      durationSeconds: track.duration.inSeconds,
+    final percent = (percentOverride ??
+            (total > 0
+                ? (played / total) * 100
+                : (completedPlay ? 100.0 : 0.0)))
+        .clamp(0.0, 100.0)
+        .toDouble();
+    final skippedEarly = !completedPlay && played < 30000;
+    final writes = <Future<void>>[
+      history.recordPlay(
+        trackId: track.id,
+        title: track.displayTitle,
+        artist: track.displayArtist,
+        source: track.source,
+        listenPercent: percent,
+        completedPlay: completedPlay,
+        artworkUrl: track.artworkUrl,
+        durationSeconds: track.duration.inSeconds,
+      ),
+      _listeningLog.recordPlay(
+        trackId: track.id,
+        source: track.source,
+        title: track.displayTitle,
+        artist: track.displayArtist,
+        listenPercent: percent,
+        completedPlay: completedPlay,
+        surface: _playbackSurface,
+        skippedEarly: skippedEarly,
+        replayed: _currentReplayed,
+      ),
+    ];
+    // Storage must never add a gap before the next song starts, and one store
+    // failing must not cancel the other write.
+    await Future.wait(
+      writes.map(
+        (write) => write.catchError((Object error, StackTrace stack) {
+          _logError('RECORD_PLAY', error, stack);
+        }),
+      ),
     );
   }
 
@@ -1183,6 +1679,8 @@ class AudioPlayerService extends ChangeNotifier {
     _intentGeneration++;
     _supposedToBePlaying = false;
     _readyTimer?.cancel();
+    _stopDjTimer();
+    _sleepTimer?.cancel();
     await _stateSubscription?.cancel();
     await _eventSubscription?.cancel();
     await _positionSubscription?.cancel();
@@ -1191,7 +1689,8 @@ class AudioPlayerService extends ChangeNotifier {
     await _noisySubscription?.cancel();
     await _positionController.close();
     await _errorController.close();
-    await _player.dispose();
+    await _playerA.dispose();
+    await _playerB?.dispose();
     super.dispose();
   }
 }

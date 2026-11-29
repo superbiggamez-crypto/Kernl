@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../models/track.dart';
 import '../audio_player_service.dart';
+import '../battery_monitor.dart';
 import '../extractor_service.dart';
 import '../reco/queue_curator.dart';
 import 'ai_dj_curator.dart';
@@ -50,7 +51,7 @@ class DjController extends ChangeNotifier {
       memory: memory,
       fallback: fallbackCurator ?? RuleBasedCurator(extractor),
     );
-    _candidateProvider = DjCandidateProvider(extractor);
+    _candidateProvider = DjCandidateProvider(extractor, config: config);
     player.addListener(_onPlayerChanged);
     config.addListener(_onConfigChanged);
   }
@@ -73,7 +74,6 @@ class DjController extends ChangeNotifier {
   String _reason = '';
   double _voiceProgress = 0;
   bool _voiceMuted = false;
-  bool _introShown = false;
   int _songsSinceTalk = 0;
   int _consecutiveFailures = 0;
   DateTime? _lastAutomaticCall;
@@ -92,10 +92,11 @@ class DjController extends ChangeNotifier {
   bool get voiceMuted => _voiceMuted;
   bool get isOn => _state != DjState.off;
   bool get isLive => _state == DjState.live || _state == DjState.speaking;
-  bool get introShown => _introShown;
+  bool get introShown => config.introShown;
   List<DjPick> get picks => List.unmodifiable(_buffer);
   List<String> get diagnostics => List.unmodifiable(_diagnostics);
   List<DjMessage> get messages => memory.messages;
+  List<String> get notes => memory.notes;
   String get keyStatus => secrets.keyStatus;
   bool get hasAiKey => secrets.hasKey;
 
@@ -126,6 +127,7 @@ class DjController extends ChangeNotifier {
 
   Future<void> init() async {
     await config.load();
+    _voiceMuted = !config.voiceEnabled;
     await secrets.load();
     await memory.load();
     await _nim.loadKey();
@@ -238,41 +240,120 @@ class DjController extends ChangeNotifier {
   }
 
   Future<void> _handleOfflineIntent(String text) async {
-    final intent = const OfflineIntentParser().parse(text);
+    final trimmed = text.trim();
+    final lower = trimmed.toLowerCase();
     String answer;
-    switch (intent.intent) {
-      case OfflineDjIntent.play:
-        final results = await extractor.search(intent.query);
-        if (results.isNotEmpty) {
-          player.queueNext(results.first);
-          answer = _scripts.queued(results.first.displayTitle);
-        } else {
-          answer = _scripts.noMatch(intent.query);
-        }
-      case OfflineDjIntent.skip:
-        await player.skipCurrent();
-        answer = _scripts.gotIt();
-      case OfflineDjIntent.moreLikeThis:
-        answer = _scripts.moreLikeThis();
-      case OfflineDjIntent.chill:
-        answer = _scripts.chill();
-      case OfflineDjIntent.hype:
-        answer = _scripts.hype();
-      case OfflineDjIntent.throwbacks:
-        answer = _scripts.throwbacks();
-      case OfflineDjIntent.surprise:
-        answer = _scripts.surprise();
-      case OfflineDjIntent.blockArtist:
-        memory.setPreference('no_artist', intent.query);
-        answer = _scripts.skipArtist(intent.query);
-      case OfflineDjIntent.unknown:
+
+    final remember = RegExp(
+      r'^(?:remember|note|keep in mind)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (remember != null) {
+      final note = remember.group(1)?.trim() ?? '';
+      if (note.isEmpty) {
         answer = _scripts.fallback();
+      } else {
+        memory.addNote(note);
+        await memory.save();
+        answer = 'Got it. I’ll remember: $note';
+      }
+    } else if ((lower.contains('who') &&
+            (lower.contains('this') || lower.contains('playing'))) ||
+        lower.startsWith('what song')) {
+      final current = player.currentTrack;
+      answer = current == null
+          ? 'Nothing is playing right now.'
+          : _scripts.playingNow(current.displayTitle, current.displayArtist);
+    } else {
+      final intent = const OfflineIntentParser().parse(text);
+      switch (intent.intent) {
+        case OfflineDjIntent.play:
+          final results = await extractor.search(intent.query);
+          if (results.isNotEmpty) {
+            player.queueNext(results.first);
+            answer = _scripts.queued(results.first.displayTitle);
+          } else {
+            answer = _scripts.noMatch(intent.query);
+          }
+        case OfflineDjIntent.skip:
+          await player.skipCurrent();
+          answer = _scripts.gotIt();
+        case OfflineDjIntent.moreLikeThis:
+          final current = player.currentTrack;
+          final query = current == null
+              ? 'similar songs'
+              : '${current.displayArtist} ${current.displayTitle} similar';
+          final added = await _queueOfflineMatches(query);
+          answer = added > 0
+              ? '${_scripts.moreLikeThis()} I added $added track${added == 1 ? '' : 's'}.'
+              : _scripts.moreLikeThis();
+        case OfflineDjIntent.chill:
+          final added = await _queueOfflineMatches('chill study ambient mellow');
+          answer = added > 0
+              ? '${_scripts.chill()} I added $added chilled track${added == 1 ? '' : 's'}.'
+              : _scripts.chill();
+        case OfflineDjIntent.hype:
+          final added = await _queueOfflineMatches('high energy workout hype');
+          answer = added > 0
+              ? '${_scripts.hype()} I added $added high-energy track${added == 1 ? '' : 's'}.'
+              : _scripts.hype();
+        case OfflineDjIntent.throwbacks:
+          final added = await _queueOfflineMatches('classic throwback 2000s hits');
+          answer = added > 0
+              ? '${_scripts.throwbacks()} I added $added classic${added == 1 ? '' : 's'}.'
+              : _scripts.throwbacks();
+        case OfflineDjIntent.surprise:
+          final added = await _queueOfflineMatches('indie discovery hidden gems');
+          answer = added > 0
+              ? '${_scripts.surprise()} I added $added surprise${added == 1 ? '' : 's'}.'
+              : _scripts.surprise();
+        case OfflineDjIntent.blockArtist:
+          memory.setPreference('no_artist', intent.query);
+          final lowerArtist = intent.query.toLowerCase();
+          for (final queued in List<Track>.from(player.queue)) {
+            if (queued.displayArtist.toLowerCase().contains(lowerArtist)) {
+              player.removeFromQueue(queued);
+            }
+          }
+          await memory.save();
+          answer = _scripts.skipArtist(intent.query);
+        case OfflineDjIntent.unknown:
+          answer = _scripts.fallback();
+      }
     }
-    memory.addAssistantMessage(answer);
-    if (config.voiceEnabled) await _speak(answer, shortOnly: true);
+
+    final clean = AiDjCurator.cleanText(answer);
+    memory.addAssistantMessage(clean);
+    if (config.voiceEnabled) await _speak(clean, shortOnly: true);
     await memory.save();
     _setState(DjState.offline, 'Offline DJ');
   }
+
+  /// Queues up to [limit] locally searched matches, respecting the session's
+  /// blocked artist and the last-50 repeat guard. Returns the number queued.
+  Future<int> _queueOfflineMatches(String query, {int limit = 3}) async {
+    final results = await extractor.search(query);
+    final blocked = memory.sessionPreferences['no_artist']?.toLowerCase();
+    final recent = _recentKeys();
+    var added = 0;
+    for (final track in results) {
+      if (added >= limit) break;
+      if (recent.contains('${track.source}|${track.id}')) continue;
+      if (blocked != null && blocked.isNotEmpty &&
+          track.displayArtist.toLowerCase().contains(blocked)) {
+        continue;
+      }
+      player.queueNext(track);
+      added++;
+    }
+    return added;
+  }
+
+  /// Keys for the last 50 plays, used by both online and offline curation.
+  List<String> _recentKeys() => player.history.entries
+      .take(50)
+      .map((e) => '${e.source}|${e.id}')
+      .toList();
 
   Future<void> _refillAutomatic({bool force = false}) async {
     if (!force) {
@@ -352,7 +433,9 @@ class DjController extends ChangeNotifier {
     _caption = clean;
     _setState(DjState.speaking, 'Live');
     notifyListeners();
-    if (config.voiceEnabled && !_voiceMuted) {
+    final lowPower = config.respectLowPower &&
+        BatteryMonitor.instance.isLowPowerMode;
+    if (config.voiceEnabled && !_voiceMuted && !lowPower) {
       await _voice.speak(clean);
     } else {
       await Future<void>.delayed(Duration(seconds: 2));
@@ -388,6 +471,7 @@ class DjController extends ChangeNotifier {
 
     final candidates = await _candidateProvider.candidatesFor(current);
     final recent = player.history.entries.take(15).toList();
+    final recentIds = _recentKeys();
     return DjCurationContext(
       currentTrack: current,
       queue: player.queue,
@@ -407,7 +491,7 @@ class DjController extends ChangeNotifier {
       weekday: DateTime.now().weekday - 1,
       userMessage: userMessage,
       candidates: candidates,
-      recentIds: recent.map((e) => '${e.source}|${e.id}').toList(),
+      recentIds: recentIds,
       notes: memory.notes,
       sessionVibe: memory.sessionPreferences,
       memorySummary: memory.summary,
@@ -476,7 +560,8 @@ class DjController extends ChangeNotifier {
   }
 
   void markIntroShown() {
-    _introShown = true;
+    if (config.introShown) return;
+    unawaited(config.update(() => config.introShown = true));
     notifyListeners();
   }
 
@@ -509,7 +594,13 @@ class DjController extends ChangeNotifier {
   }
 
   Future<void> clearChatAndMemory() async {
-    memory.clearChat();
+    memory.clearAll();
+    await memory.save();
+    notifyListeners();
+  }
+
+  Future<void> addNote(String note) async {
+    memory.addNote(note);
     await memory.save();
     notifyListeners();
   }

@@ -7,7 +7,9 @@ picks, short spoken lines, and transition parameters.
 ## Modes
 
 - **No key/network:** Offline DJ uses the rule-based curator from Section I,
-  a local intent parser, and scripted lines.
+  a local intent parser, and scripted lines. It can queue matches for
+  play/more-like-this/vibe requests, block an artist for the session, answer
+  “who is this?”, and store “remember …” notes locally.
 - **Key available:** `AiDjCurator` calls NVIDIA NIM with up to five tool loops.
   Invalid, repeated, or unknown picks are dropped and the rule-based curator
   tops up/falls back.
@@ -36,8 +38,12 @@ Diagnostics redact Authorization values.
 
 ## Voice and accessibility
 
-Voice uses iOS on-device TTS (`flutter_tts`) with duck/restore ramps. Reduce
-Motion disables orb breathing, and captions are shown even when muted.
+Voice uses iOS on-device TTS (`flutter_tts`). Music ducks to 30% over 250 ms
+and restores over 400 ms. Reduce Motion disables orb breathing; with
+“Reduce work in Low Power” on, Low Power also skips spoken lines and orb motion
+while keeping captions. Repeat avoidance uses the last 50 plays. Notes created
+by `remember_note` appear in Settings → DJ notes and can be deleted
+individually; “Clear chat & memory” clears chat, session preferences, and notes.
 
 ## Settings
 

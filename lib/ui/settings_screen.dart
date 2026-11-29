@@ -14,6 +14,7 @@ import '../services/import/import_service.dart';
 import '../services/temp_file_manager.dart';
 import 'app_theme.dart';
 import 'import_screen.dart';
+import 'widgets/busy_retry_banner.dart';
 import 'widgets/dj_settings.dart';
 import 'widgets/kernl_logo.dart';
 
@@ -32,8 +33,14 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   final _clientIdController = TextEditingController();
   final _clientIdFocus = FocusNode();
+  final _serverUrlController = TextEditingController();
+  final _serverKeyController = TextEditingController();
   bool _initialised = false;
   bool _autoDetectClientId = true;
+  String _serverType = 'invidious';
+  bool _validatingServer = false;
+  String? _serverError;
+  List<PersonalServer> _personalServers = <PersonalServer>[];
 
   @override
   void didChangeDependencies() {
@@ -43,13 +50,79 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final extractor = context.read<ExtractorService>();
     _clientIdController.text = extractor.soundCloudClientId;
     _autoDetectClientId = extractor.soundCloudClientId.trim().isEmpty;
+    _refreshPersonalServers(extractor);
   }
 
   @override
   void dispose() {
     _clientIdController.dispose();
     _clientIdFocus.dispose();
+    _serverUrlController.dispose();
+    _serverKeyController.dispose();
     super.dispose();
+  }
+
+  void _refreshPersonalServers(ExtractorService extractor) {
+    if (!mounted) return;
+    setState(() => _personalServers = extractor.personalServers);
+  }
+
+  /// Probes before saving: failures surface inline and nothing is persisted.
+  Future<void> _addPersonalServer() async {
+    final extractor = context.read<ExtractorService>();
+    final url = _serverUrlController.text.trim();
+    if (url.isEmpty) {
+      setState(() => _serverError = 'Enter a server URL first.');
+      return;
+    }
+    final key = _serverKeyController.text.trim();
+    setState(() {
+      _validatingServer = true;
+      _serverError = null;
+    });
+    try {
+      final added = await extractor.addPersonalServer(
+        PersonalServer(
+          url: url,
+          type: _serverType,
+          apiKey: key.isEmpty ? null : key,
+        ),
+      );
+      if (!mounted) return;
+      if (!added) {
+        setState(() => _serverError = 'That server is already saved.');
+        return;
+      }
+      _serverUrlController.clear();
+      _serverKeyController.clear();
+      await extractor.saveSettings();
+      if (!mounted) return;
+      _refreshPersonalServers(extractor);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Server validated and saved.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } on Exception catch (e) {
+      if (!mounted) return;
+      setState(() => _serverError = e.toString());
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Server rejected: $e'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _validatingServer = false);
+    }
+  }
+
+  Future<void> _removePersonalServer(String url) async {
+    final extractor = context.read<ExtractorService>();
+    await extractor.removePersonalServer(url);
+    await extractor.saveSettings();
+    _refreshPersonalServers(extractor);
   }
 
   Future<void> _saveClientId() async {
@@ -172,6 +245,160 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 },
               ),
             ),
+            _section('Proxy servers'),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: Text(
+                'Audio is always proxied: personal servers first, then '
+                'Invidious, Piped and cobalt. Direct YouTube/SoundCloud '
+                'CDN streams are rejected.',
+                style: AppFont.caption,
+              ),
+            ),
+            BusyRetryBanner(extractor: extractor),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(AppRadius.card),
+                ),
+                child: TextField(
+                  controller: _serverUrlController,
+                  keyboardType: TextInputType.url,
+                  style: const TextStyle(
+                    fontFamily: AppFont.family,
+                    fontSize: 12,
+                    color: AppColors.text,
+                  ),
+                  decoration: const InputDecoration(
+                    border: InputBorder.none,
+                    hintText: 'https://inv.example.com',
+                    hintStyle: AppFont.caption,
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Row(
+                children: [
+                  Text('Type', style: AppFont.caption),
+                  const SizedBox(width: 12),
+                  DropdownButton<String>(
+                    value: _serverType,
+                    dropdownColor: AppColors.highlight,
+                    underline: const SizedBox.shrink(),
+                    style: const TextStyle(
+                      fontFamily: AppFont.family,
+                      fontSize: 12,
+                      color: AppColors.text,
+                    ),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'invidious',
+                        child: Text('Invidious'),
+                      ),
+                      DropdownMenuItem(value: 'piped', child: Text('Piped')),
+                      DropdownMenuItem(value: 'cobalt', child: Text('cobalt')),
+                    ],
+                    onChanged: (value) {
+                      if (value == null) return;
+                      setState(() => _serverType = value);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  color: AppColors.surface,
+                  borderRadius: BorderRadius.circular(AppRadius.card),
+                ),
+                child: TextField(
+                  controller: _serverKeyController,
+                  obscureText: true,
+                  style: const TextStyle(
+                    fontFamily: AppFont.family,
+                    fontSize: 12,
+                    color: AppColors.text,
+                  ),
+                  decoration: const InputDecoration(
+                    border: InputBorder.none,
+                    hintText: 'API key (optional, stored in Keychain)',
+                    hintStyle: AppFont.caption,
+                  ),
+                ),
+              ),
+            ),
+            if (_serverError != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+                child: Text(
+                  _serverError!,
+                  style: const TextStyle(
+                    fontFamily: AppFont.family,
+                    fontSize: 11,
+                    color: AppColors.danger,
+                  ),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: ElevatedButton.icon(
+                  onPressed:
+                      _validatingServer ? null : () => unawaited(_addPersonalServer()),
+                  icon: _validatingServer
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.add, size: 16),
+                  label: Text(
+                    _validatingServer ? 'Validating…' : 'Validate & add server',
+                    style: const TextStyle(fontFamily: AppFont.family),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.green,
+                    foregroundColor: AppColors.background,
+                  ),
+                ),
+              ),
+            ),
+            for (final server in _personalServers)
+              ListTile(
+                leading: const Icon(Icons.dns_outlined,
+                    color: AppColors.secondaryText),
+                title: Text(server.url, style: AppFont.rowTitle),
+                subtitle: Text(
+                  '${server.type.toUpperCase()}'
+                  '${server.apiKey != null ? ' • API key in Keychain' : ''}'
+                  '${extractor.isPersonalServerCoolingDown(server.url) ? ' • cooling down' : ''}',
+                  style: AppFont.caption,
+                ),
+                trailing: IconButton(
+                  icon: const Icon(Icons.delete_outline,
+                      color: AppColors.secondaryText),
+                  tooltip: 'Remove server',
+                  onPressed: () => unawaited(_removePersonalServer(server.url)),
+                ),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              ),
+            if (_personalServers.isEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Text(
+                  'No personal servers yet.',
+                  style: AppFont.caption,
+                ),
+              ),
             _section('Import'),
             _plainRow(
               icon: Icons.import_export,

@@ -65,6 +65,9 @@ class DeviceDjVoice implements DjVoice {
   double _rate = 0.92;
   double _pitch = 1.02;
   String? _voiceName;
+  int _duckGeneration = 0;
+  static const _duckDown = Duration(milliseconds: 250);
+  static const _duckUp = Duration(milliseconds: 400);
 
   @override
   bool get isSpeaking => _speaking;
@@ -126,7 +129,7 @@ class DeviceDjVoice implements DjVoice {
   Future<void> speak(String text) async {
     if (text.trim().isEmpty) return;
     await init();
-    await _duckMusic(0.30);
+    await _rampDuck(_duckDown, from: 1.0, to: 0.30);
     _speaking = true;
     final totalMs = estimateSpeechMs(text);
     final started = DateTime.now();
@@ -141,7 +144,7 @@ class DeviceDjVoice implements DjVoice {
       timer.cancel();
       _speaking = false;
       _progressController.add(1);
-      await _duckMusic(1.0);
+      await _rampDuck(_duckUp, from: 0.30, to: 1.0);
     }
   }
 
@@ -150,7 +153,26 @@ class DeviceDjVoice implements DjVoice {
     await _tts.stop();
     _speaking = false;
     _progressController.add(1);
-    await _duckMusic(1.0);
+    await _rampDuck(_duckUp, from: 0.30, to: 1.0);
+  }
+
+  /// Smoothly ramps the music volume. Newer ramps cancel older ones so a
+  /// stop/start pair cannot leave the music ducked.
+  Future<void> _rampDuck(
+    Duration duration, {
+    required double from,
+    required double to,
+  }) async {
+    final generation = ++_duckGeneration;
+    const steps = 8;
+    final step = duration ~/ steps;
+    for (var i = 1; i <= steps; i++) {
+      if (generation != _duckGeneration) return;
+      final t = i / steps;
+      final eased = t * t * (3 - 2 * t);
+      await _duckMusic(from + (to - from) * eased);
+      if (i < steps) await Future<void>.delayed(step);
+    }
   }
 
   @override
@@ -165,5 +187,8 @@ class DeviceDjVoice implements DjVoice {
     return ((words / 2.7) * 1000).clamp(1200, 12000).round();
   }
 
-  void dispose() => _progressController.close();
+  void dispose() {
+    _duckGeneration++;
+    _progressController.close();
+  }
 }

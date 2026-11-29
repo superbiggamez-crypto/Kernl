@@ -17,6 +17,7 @@ class MiniPlayer extends StatelessWidget {
   final Future<void> Function() onToggle;
   final Future<void> Function() onNext;
   final Future<void> Function() onPrevious;
+  final VoidCallback? onLongPress;
 
   const MiniPlayer({
     super.key,
@@ -24,6 +25,7 @@ class MiniPlayer extends StatelessWidget {
     required this.onToggle,
     required this.onNext,
     required this.onPrevious,
+    this.onLongPress,
   });
 
   @override
@@ -43,6 +45,7 @@ class MiniPlayer extends StatelessWidget {
             );
             return GestureDetector(
               onTap: onOpen,
+              onLongPress: onLongPress,
               onHorizontalDragEnd: (details) {
                 final velocity = details.primaryVelocity ?? 0;
                 if (velocity < -250) {

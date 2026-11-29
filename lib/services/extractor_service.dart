@@ -4,9 +4,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/track.dart';
+import 'secure_storage.dart';
 
 enum AudioQuality { auto, high, dataSaver }
 
@@ -17,6 +17,159 @@ class ExtractionException implements Exception {
   @override
   String toString() => 'ExtractionException: $message';
 }
+
+/// A resolver tried to hand the player a direct (non-proxied) video/audio CDN
+/// URL. KERNL only plays streams that have been relayed by a proxy tier.
+class DirectStreamException extends ExtractionException {
+  const DirectStreamException(super.message);
+
+  @override
+  String toString() => 'DirectStreamException: $message';
+}
+
+/// Every proxy tier was unavailable. Playback is never blocked waiting for a
+/// retry: callers surface this immediately while [ExtractorService.retryWhenServersBusy]
+/// keeps probing in the background.
+class BusyServersException extends ExtractionException {
+  const BusyServersException([
+    super.message = 'All servers are busy. Retrying…',
+  ]);
+
+  @override
+  String toString() => 'BusyServersException: $message';
+}
+
+/// Direct YouTube / video-audio CDN hosts that must never be played directly.
+/// Subdomains (e.g. `r5---sn-xxx.googlevideo.com`) are covered too.
+const Set<String> kDirectVideoHosts = <String>{
+  'youtube.com',
+  'youtu.be',
+  'youtube-nocookie.com',
+  'googlevideo.com',
+  'ytimg.com',
+  'ggpht.com',
+  'gvt1.com',
+  'video.google.com',
+  'youtube.googleapis.com',
+  'youtubei.googleapis.com',
+  // SoundCloud's public CDN is likewise not a proxy.
+  'soundcloud.com',
+  'sndcdn.com',
+};
+
+bool _isDirectVideoHost(String host) {
+  final normalized = host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+  if (normalized.isEmpty) return false;
+  for (final blocked in kDirectVideoHosts) {
+    if (normalized == blocked || normalized.endsWith('.$blocked')) return true;
+  }
+  return false;
+}
+
+/// Throws [DirectStreamException] when [url] points at YouTube itself or at a
+/// direct video/audio CDN instead of one of the proxy tiers.
+///
+/// This is deliberately top-level so it can be unit-tested without a network
+/// client. Call it for every resolved candidate before the URL is accepted.
+void assertNotDirectYouTube(Uri url) {
+  if (_isDirectVideoHost(url.host)) {
+    throw DirectStreamException(
+      'Refusing non-proxied stream host: ${url.host}',
+    );
+  }
+}
+
+/// The exact cobalt v10 request body KERNL sends. Kept top-level so tests can
+/// assert the payload without reaching into private methods.
+Map<String, dynamic> buildCobaltPayload(String sourceUrl) => <String, dynamic>{
+      'url': sourceUrl,
+      'downloadMode': 'audio',
+      'audioFormat': 'mp3',
+      'alwaysProxy': true,
+    };
+
+class _CobaltAuthException extends ExtractionException {
+  const _CobaltAuthException(super.message);
+
+  @override
+  String toString() => 'CobaltAuthException: $message';
+}
+
+/// Minimal keychain-backed store used for personal server API keys. Keys are
+/// never written to SharedPreferences.
+abstract class ServerSecretStore {
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+  Future<void> delete(String key);
+}
+
+class _KeychainServerSecretStore implements ServerSecretStore {
+  const _KeychainServerSecretStore();
+
+  @override
+  Future<String?> read(String key) => SecureStorage.instance.read(key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      SecureStorage.instance.write(key, value);
+
+  @override
+  Future<void> delete(String key) => SecureStorage.instance.delete(key);
+}
+
+/// Observable state for the "All servers are busy. Retrying…" flow.
+class BusyRetryStatus {
+  /// 0 = initial notice, 1 = first (5s) retry, 2 = second (15s) retry.
+  final int attempt;
+  final Duration nextRetryIn;
+  final bool done;
+  final List<StreamCandidate>? candidates;
+
+  const BusyRetryStatus._({
+    required this.attempt,
+    required this.nextRetryIn,
+    required this.done,
+    this.candidates,
+  });
+
+  factory BusyRetryStatus.busy({
+    required int attempt,
+    required Duration nextRetryIn,
+  }) =>
+      BusyRetryStatus._(
+        attempt: attempt,
+        nextRetryIn: nextRetryIn,
+        done: false,
+      );
+
+  factory BusyRetryStatus.resolved(List<StreamCandidate> candidates) =>
+      BusyRetryStatus._(
+        attempt: 2,
+        nextRetryIn: Duration.zero,
+        done: true,
+        candidates: candidates,
+      );
+
+  factory BusyRetryStatus.exhausted() => BusyRetryStatus._(
+        attempt: 2,
+        nextRetryIn: Duration.zero,
+        done: true,
+      );
+
+  static const String busyMessage = 'All servers are busy. Retrying…';
+
+  String get message => done
+      ? (candidates == null
+          ? 'All servers are busy. Please try again.'
+          : 'A proxy server is available again.')
+      : busyMessage;
+
+  bool get isRetrying => !done;
+}
+
+/// Retry schedule used when every proxy tier is busy: 5s, then 15s.
+const Duration kBusyRetryFirstDelay = Duration(seconds: 5);
+const Duration kBusyRetrySecondDelay = Duration(seconds: 15);
 
 /// Thrown when a superseded search is cancelled. Callers should ignore it.
 class SearchCancelled implements Exception {
@@ -68,31 +221,54 @@ class SearchSession {
   void close() => cancel();
 }
 
-/// Live YouTube/SoundCloud metadata and stream resolution.
+/// Live YouTube/SoundCloud metadata and **proxy-only** stream resolution.
 ///
-/// All HTTP traffic uses one reusable client. JSON parsing runs in an isolate
-/// and resolved stream URLs are cached in memory (never on disk).
+/// Stream candidates come from tiers 0-3 only: personal, Invidious, Piped and
+/// cobalt. Direct YouTube/SoundCloud CDN URLs are rejected by
+/// [assertNotDirectYouTube]. Parsed metadata is cached in memory; resolved
+/// URLs are never written to disk.
 class ExtractorService {
-  ExtractorService({http.Client? client, this.quality = AudioQuality.auto})
-      : _client = client ?? http.Client();
+  ExtractorService({
+    http.Client? client,
+    this.quality = AudioQuality.auto,
+    ServerSecretStore? secretStore,
+    this.firstBusyRetryDelay = kBusyRetryFirstDelay,
+    this.secondBusyRetryDelay = kBusyRetrySecondDelay,
+  })  : _client = client ?? http.Client(),
+        _secrets = secretStore ?? const _KeychainServerSecretStore();
 
   final http.Client _client;
+  final ServerSecretStore _secrets;
   AudioQuality quality;
 
-  /// Optional manual SoundCloud client ID. Blank means auto-detect.
+  /// Injectable schedule for the busy-server retry flow (defaults 5s/15s).
+  final Duration firstBusyRetryDelay;
+  final Duration secondBusyRetryDelay;
+
+  /// Optional manual SoundCloud client ID, used for search/metadata only.
   String soundCloudClientId = '';
 
   static const Duration _cacheTtl = Duration(hours: 1);
   static const Duration _streamTtl = Duration(minutes: 8);
+  static const Duration personalServerCooldown = Duration(minutes: 2);
   static const _soundCloudClientIdKey = 'kernl_soundcloud_client_id';
   static const _qualityKey = 'kernl_audio_quality';
-  static const _directYouTubeFallbackKey = 'kernl_direct_youtube_fallback';
   static const _bestInstanceKey = 'kernl_best_instance';
-  static const _personalServersKey = 'kernl_personal_servers';
 
-  /// Personal YouTube/SoundCloud servers added by the user in Settings.
-  /// Each entry: url, type ('invidious', 'piped', 'cobalt'), optional apiKey.
+  /// Metadata only (url + type). API keys live in Keychain/SecureStorage.
+  static const _personalServersKey = 'kernl_personal_servers';
+  static const _personalApiKeyPrefix = 'kernl.personal.server.api_key.';
+
+  static const Set<String> personalServerTypes = <String>{
+    'invidious',
+    'piped',
+    'cobalt',
+  };
+
+  /// Personal servers added by the user in Settings. Tried first (tier 0) and
+  /// never removed by discovery — failures only apply a short cooldown.
   final List<PersonalServer> _personalServers = <PersonalServer>[];
+  final Map<String, DateTime> _personalCooldowns = <String, DateTime>{};
 
   static const List<String> _fallbackInstances = [
     'https://yt.chocolatemoo53.com',
@@ -100,11 +276,14 @@ class ExtractorService {
     'https://invidious.nerdvpn.de',
   ];
 
+  /// Public cobalt seeds. Auth-requiring instances are excluded at runtime.
   static const List<String> _cobaltServers = [
     'https://cobaltapi.cjs.nz',
     'https://api.cobalt.liubquanti.click',
     'https://rue-cobalt.xenon.zone',
   ];
+  int _cobaltCursor = 0;
+  final Set<String> _cobaltAuthRequired = <String>{};
 
   List<String> _instances = List<String>.from(_fallbackInstances);
   DateTime? _instancesFetchedAt;
@@ -114,16 +293,27 @@ class ExtractorService {
   String? _clientId;
   DateTime? _clientIdFetchedAt;
 
-  /// Whether youtube_explode_dart may be used as a direct YouTube fallback.
-  /// Default ON — user can disable in Settings to never expose their IP.
-  bool directYouTubeFallback = true;
+  /// Kept for source compatibility with the import service. Direct YouTube is
+  /// no longer implemented: this flag always reports false and setting it has
+  /// no effect. Proxy-only is the only mode.
+  @Deprecated('Direct YouTube is disabled. Streams always use proxy tiers.')
+  bool get directYouTubeFallback => false;
+
+  @Deprecated('Direct YouTube is disabled. Streams always use proxy tiers.')
+  set directYouTubeFallback(bool value) {
+    // Intentionally ignored — no setting can re-enable direct YouTube.
+  }
 
   final Map<String, _CachedUrl> _streamCache = <String, _CachedUrl>{};
-  final Map<String, Future<String>> _inFlight = <String, Future<String>>{};
+  final Map<String, _CachedCandidates> _candidateCache =
+      <String, _CachedCandidates>{};
+  final Map<String, Future<List<StreamCandidate>>> _inFlight =
+      <String, Future<List<StreamCandidate>>>{};
 
-  /// Single reusable youtube_explode client for direct YouTube stream resolution.
-  /// Only created lazily and only used after all Invidious candidates fail.
-  YoutubeExplode? _yt;
+  final StreamController<BusyRetryStatus> _busyRetryController =
+      StreamController<BusyRetryStatus>.broadcast();
+  BusyRetryStatus? _lastBusyRetryStatus;
+  int _busyRetryGeneration = 0;
 
   /// Tracks Invidious instance health (latency + failures) in memory.
   final Map<String, InstanceHealth> _instanceHealth = <String, InstanceHealth>{};
@@ -163,29 +353,25 @@ class ExtractorService {
       (value) => value.name == qualityName,
       orElse: () => AudioQuality.auto,
     );
-    directYouTubeFallback = prefs.getBool(_directYouTubeFallbackKey) ?? true;
     _lastWorkingInstance = prefs.getString(_bestInstanceKey);
-    _loadPersonalServers(prefs);
+    await _loadPersonalServers(prefs);
   }
 
   Future<void> saveSettings() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_soundCloudClientIdKey, soundCloudClientId.trim());
     await prefs.setString(_qualityKey, quality.name);
-    await prefs.setBool(_directYouTubeFallbackKey, directYouTubeFallback);
     if (_lastWorkingInstance != null) {
       await prefs.setString(_bestInstanceKey, _lastWorkingInstance!);
     }
     await _savePersonalServers(prefs);
   }
 
-  /// Persists personal servers to SharedPreferences.
+  /// Persists only non-sensitive metadata. API keys go to Keychain instead.
   Future<void> _savePersonalServers(SharedPreferences prefs) async {
-    final json = _personalServers.map((s) => {
-      'url': s.url,
-      'type': s.type,
-      'apiKey': s.apiKey,
-    }).toList();
+    final json = _personalServers
+        .map((s) => <String, dynamic>{'url': s.url, 'type': s.type})
+        .toList();
     await prefs.setString(_personalServersKey, jsonEncode(json));
   }
 
@@ -201,41 +387,184 @@ class ExtractorService {
     }
   }
 
-  /// Loads personal servers from SharedPreferences.
+  /// Loads server metadata from SharedPreferences and API keys from Keychain.
   Future<void> _loadPersonalServers(SharedPreferences prefs) async {
     final json = prefs.getString(_personalServersKey);
     if (json == null) return;
     try {
-      final List<dynamic> list = jsonDecode(json);
+      final decoded = jsonDecode(json) as List<dynamic>;
+      final loaded = <PersonalServer>[];
+      for (final entry in decoded) {
+        if (entry is! Map) continue;
+        final url = entry['url']?.toString() ?? '';
+        final type = entry['type']?.toString() ?? '';
+        if (url.isEmpty || !personalServerTypes.contains(type)) continue;
+        final key = await _secrets.read(_secretKey(url));
+        loaded.add(PersonalServer(
+          url: url,
+          type: type,
+          apiKey: (key == null || key.isEmpty) ? null : key,
+        ));
+      }
       _personalServers
         ..clear()
-        ..addAll(list.map((e) => PersonalServer(
-          url: e['url'] as String,
-          type: e['type'] as String,
-          apiKey: e['apiKey'] as String?,
-        )));
+        ..addAll(loaded);
     } catch (_) {
       // Ignore corrupt personal server data.
     }
   }
 
+  String _secretKey(String url) => '$_personalApiKeyPrefix${Uri.encodeComponent(url)}';
+
+  PersonalServer _normalizePersonalServer(PersonalServer server) {
+    var url = server.url.trim();
+    while (url.endsWith('/')) {
+      url = url.substring(0, url.length - 1);
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        (uri.scheme != 'https' && uri.scheme != 'http')) {
+      throw const ExtractionException(
+        'Enter an absolute http(s) server URL, e.g. https://inv.example.com.',
+      );
+    }
+    final type = server.type.trim().toLowerCase();
+    if (!personalServerTypes.contains(type)) {
+      throw const ExtractionException(
+        'Server type must be invidious, piped or cobalt.',
+      );
+    }
+    final key = server.apiKey?.trim();
+    return PersonalServer(
+      url: url,
+      type: type,
+      apiKey: (key == null || key.isEmpty) ? null : key,
+    );
+  }
+
+  /// Probes a personal server before accepting it. Auth-required servers and
+  /// unreachable/wrong-type endpoints are rejected.
+  Future<void> probePersonalServer(PersonalServer input) async {
+    final server = _normalizePersonalServer(input);
+    final headers = _serverHeaders(server.type, server.apiKey);
+    final uri = Uri.parse(server.url);
+
+    if (server.type == 'cobalt') {
+      final response = await _sendNoRedirect(
+        http.Request('POST', uri.replace(path: '/', query: null, fragment: null))
+          ..headers.addAll(<String, String>{
+            ...headers,
+            'Content-Type': 'application/json',
+          })
+          ..body = jsonEncode(buildCobaltPayload(
+            'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+          )),
+        allowRedirect: (next) => _isCobaltRedirectTarget(uri, next),
+      );
+      final body = await response.stream.bytesToString();
+      _throwIfAuthRequired(response.statusCode, body, server.url);
+      if (response.statusCode == 200) {
+        final data = jsonDecode(body) as Map<String, dynamic>;
+        final stream = data['url']?.toString() ?? '';
+        if (stream.isEmpty) {
+          throw const ExtractionException('cobalt probe returned no URL.');
+        }
+        assertNotDirectYouTube(Uri.parse(stream));
+        return;
+      }
+      // 400/422 means the API answered but rejected the probe URL: still a
+      // valid, reachable cobalt server.
+      if (response.statusCode == 400 || response.statusCode == 422) return;
+      throw ExtractionException(
+        'cobalt probe failed (HTTP ${response.statusCode})',
+      );
+    }
+
+    final endpoints = server.type == 'invidious'
+        ? <String>['/api/v1/instance']
+        : <String>[
+            '/api/v1/search?q=kernl&filter=videos',
+            '/search?q=kernl&filter=videos',
+          ];
+    ExtractionException? lastError;
+    for (final path in endpoints) {
+      try {
+        final response = await _client
+            .get(
+              uri.replace(path: path, query: null, fragment: null),
+              headers: headers,
+            )
+            .timeout(const Duration(seconds: 6));
+        final body = response.body;
+        _throwIfAuthRequired(response.statusCode, body, server.url);
+        if (response.statusCode == 200) return;
+        lastError = ExtractionException(
+          '${server.type} probe failed (HTTP ${response.statusCode})',
+        );
+      } on ExtractionException {
+        rethrow;
+      } catch (e) {
+        lastError = ExtractionException('${server.type} probe failed: $e');
+      }
+    }
+    throw lastError ??
+        ExtractionException('${server.type} probe failed at ${server.url}');
+  }
+
   /// Adds a personal server (Invidious/Piped/cobalt). Returns false if a
-  /// server with the same URL already exists.
-  Future<bool> addPersonalServer(PersonalServer server) async {
-    if (_personalServers.any((s) => s.url == server.url)) return false;
-    _personalServers.add(server);
+  /// server with the same URL already exists. Failing probes throw and never
+  /// persist the server or its key.
+  Future<bool> addPersonalServer(
+    PersonalServer server, {
+    bool validate = true,
+  }) async {
+    final normalized = _normalizePersonalServer(server);
+    if (_personalServers.any((s) => s.url == normalized.url)) return false;
+    if (validate) await probePersonalServer(normalized);
+
+    final key = normalized.apiKey;
+    if (key != null) {
+      await _secrets.write(_secretKey(normalized.url), key);
+    } else {
+      await _secrets.delete(_secretKey(normalized.url));
+    }
+    _personalServers.add(normalized);
+    _personalCooldowns.remove(normalized.url);
     await _savePersonalServers(await SharedPreferences.getInstance());
     return true;
   }
 
-  /// Removes a personal server by URL.
+  /// Removes a personal server by URL and deletes its keychain entry.
   Future<void> removePersonalServer(String url) async {
+    final removed = _personalServers.where((s) => s.url == url).toList();
     _personalServers.removeWhere((s) => s.url == url);
+    _personalCooldowns.remove(url);
+    for (final server in removed) {
+      await _secrets.delete(_secretKey(server.url));
+    }
     await _savePersonalServers(await SharedPreferences.getInstance());
   }
 
-  /// Returns all personal servers.
+  /// Returns all personal servers (including ones in cooldown).
   List<PersonalServer> get personalServers => List.unmodifiable(_personalServers);
+
+  /// Exposed for diagnostics/tests: personal servers are never removed here.
+  Map<String, DateTime> get personalServerCooldowns =>
+      Map.unmodifiable(_personalCooldowns);
+
+  Set<String> get excludedCobaltServers =>
+      Set<String>.unmodifiable(_cobaltAuthRequired);
+
+  bool isPersonalServerCoolingDown(String url) {
+    final until = _personalCooldowns[url];
+    return until != null && DateTime.now().isBefore(until);
+  }
+
+  /// Observable "All servers are busy. Retrying…" status for the UI.
+  Stream<BusyRetryStatus> get busyRetryStatus => _busyRetryController.stream;
+
+  BusyRetryStatus? get lastBusyRetryStatus => _lastBusyRetryStatus;
 
   void setQuality(AudioQuality value) {
     if (quality == value) return;
@@ -659,80 +988,130 @@ class ExtractorService {
   /// once by the caller via [forceRefresh]. Returns the first candidate URL
   /// for backward compatibility; use [resolveStreamUrlCandidates] for the
   /// full prioritized list with per-candidate failure detection.
-  Future<String> resolveStreamUrl(Track track, {bool forceRefresh = false}) {
-    final key = '${track.source}|${track.id}';
-    if (!forceRefresh) {
-      final cached = _streamCache[key];
-      if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
-        return Future<String>.value(cached.url);
-      }
-      final pending = _inFlight[key];
-      if (pending != null) return pending;
-    } else {
-      _streamCache.remove(key);
-    }
-
-    final future = (track.source == 'soundcloud'
-            ? _resolveSoundCloudStream(track).then((url) =>
-                <StreamCandidate>[StreamCandidate(url, 'soundcloud')])
-            : _resolveYouTubeStream(track))
-        .timeout(const Duration(seconds: 12))
-        .then((candidates) {
-      if (candidates.isEmpty) {
-        throw const ExtractionException('No stream candidates available.');
-      }
-      final url = candidates.first.url;
-      _streamCache[key] = _CachedUrl(
-        url,
-        DateTime.now().add(_streamTtl),
-      );
-      return url;
-    }).whenComplete(() => _inFlight.remove(key));
-
-    _inFlight[key] = future;
-    return future;
+  Future<String> resolveStreamUrl(Track track, {bool forceRefresh = false}) async {
+    final candidates =
+        await _resolveCandidates(track, forceRefresh: forceRefresh);
+    return candidates.first.url;
   }
 
-  /// Returns all stream candidates in priority order. The player tries them
-  /// sequentially with a 6s ready timeout per candidate. SoundCloud returns a
-  /// single candidate; YouTube returns Invidious candidates first, then the
-  /// direct youtube_explode backup (only if [directYouTubeFallback] is ON).
+  /// Returns all proxied stream candidates in tier priority order. The player
+  /// tries them sequentially with a 6s ready timeout per candidate. When all
+  /// tiers fail, a [BusyServersException] is thrown immediately and the retry
+  /// flow runs in the background so the first playback frame is never blocked.
   Future<List<StreamCandidate>> resolveStreamUrlCandidates(
+    Track track, {
+    bool forceRefresh = false,
+  }) =>
+      _resolveCandidates(track, forceRefresh: forceRefresh);
+
+  Future<List<StreamCandidate>> _resolveCandidates(
     Track track, {
     bool forceRefresh = false,
   }) async {
     final key = '${track.source}|${track.id}';
     if (!forceRefresh) {
-      final cached = _streamCache[key];
+      final cached = _candidateCache[key];
       if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
-        return <StreamCandidate>[
-          StreamCandidate(cached.url, track.source == 'soundcloud'
-              ? 'soundcloud'
-              : 'invidious:cached'),
-        ];
+        return cached.candidates;
       }
       final pending = _inFlight[key];
-      if (pending != null) {
-        final result = await pending;
-        return <StreamCandidate>[StreamCandidate(result, track.source)];
-      }
+      if (pending != null) return pending;
     } else {
       _streamCache.remove(key);
+      _candidateCache.remove(key);
     }
 
-    final candidates = track.source == 'soundcloud'
-        ? <StreamCandidate>[
-            StreamCandidate(
-                await _resolveSoundCloudStream(track), 'soundcloud')]
-        : await _resolveYouTubeStream(track);
+    final future = _resolveForTrack(track)
+        .timeout(const Duration(seconds: 12))
+        .then(_validatedCandidates)
+        .then((accepted) {
+      _cacheCandidates(key, accepted);
+      return accepted;
+    }).whenComplete(() {
+      // Must be void: returning Map.remove's Future would await this future.
+      _inFlight.remove(key);
+    });
 
-    if (candidates.isNotEmpty) {
-      _streamCache[key] = _CachedUrl(
-        candidates.first.url,
-        DateTime.now().add(_streamTtl),
+    _inFlight[key] = future;
+    return future;
+  }
+
+  Future<List<StreamCandidate>> _resolveForTrack(Track track) async {
+    if (track.source == 'soundcloud') {
+      // SoundCloud remains a search/metadata source only. Playable audio must
+      // be routed through a YouTube equivalent served by a proxy tier.
+      return _resolveSoundCloudViaProxy(track);
+    }
+    return _resolveProxiedStreams(track);
+  }
+
+  List<StreamCandidate> _validatedCandidates(List<StreamCandidate> candidates) {
+    final accepted = <StreamCandidate>[];
+    for (final candidate in candidates) {
+      try {
+        assertNotDirectYouTube(Uri.parse(candidate.url));
+      } on DirectStreamException {
+        continue;
+      }
+      accepted.add(candidate);
+    }
+    if (accepted.isEmpty) {
+      throw const DirectStreamException(
+        'Resolvers returned only non-proxied stream URLs.',
       );
     }
-    return candidates;
+    return accepted;
+  }
+
+  void _cacheCandidates(String key, List<StreamCandidate> accepted) {
+    final expires = DateTime.now().add(_streamTtl);
+    _streamCache[key] = _CachedUrl(accepted.first.url, expires);
+    _candidateCache[key] = _CachedCandidates(accepted, expires);
+  }
+
+  /// Observable busy-server flow: announce immediately, retry after 5s and
+  /// again after 15s. Each attempt re-runs the tier chain; a successful result
+  /// is cached so the next user tap starts immediately.
+  ///
+  /// This method is safe to call directly from UI/tests. It never awaits a
+  /// delay inside [resolveStreamUrlCandidates] (that method starts this flow
+  /// with `unawaited` and fails fast instead).
+  Future<List<StreamCandidate>> retryWhenServersBusy(Track track) async {
+    final generation = ++_busyRetryGeneration;
+    final delays = <Duration>[firstBusyRetryDelay, secondBusyRetryDelay];
+    _emitBusyStatus(
+      BusyRetryStatus.busy(attempt: 0, nextRetryIn: delays.first),
+    );
+
+    for (var i = 0; i < delays.length; i++) {
+      await Future<void>.delayed(delays[i]);
+      if (generation != _busyRetryGeneration) {
+        throw const BusyServersException('Busy retry superseded.');
+      }
+      _emitBusyStatus(BusyRetryStatus.busy(
+        attempt: i + 1,
+        nextRetryIn: i + 1 < delays.length ? delays[i + 1] : Duration.zero,
+      ));
+      try {
+        final candidates = _validatedCandidates(
+          await _resolveProxiedStreams(track, allowBusyFlow: false),
+        );
+        _cacheCandidates('${track.source}|${track.id}', candidates);
+        _emitBusyStatus(BusyRetryStatus.resolved(candidates));
+        return candidates;
+      } on ExtractionException {
+        // Try the next scheduled attempt.
+      } catch (_) {
+        // Likewise for unexpected transport errors.
+      }
+    }
+    _emitBusyStatus(BusyRetryStatus.exhausted());
+    throw const BusyServersException();
+  }
+
+  void _emitBusyStatus(BusyRetryStatus status) {
+    _lastBusyRetryStatus = status;
+    if (!_busyRetryController.isClosed) _busyRetryController.add(status);
   }
 
   Future<String> getStreamUrl(Track track) => resolveStreamUrl(track);
@@ -747,8 +1126,12 @@ class ExtractorService {
     }
   }
 
-  void invalidateStreamUrl(Track track) =>
-      _streamCache.remove('${track.source}|${track.id}');
+  void invalidateStreamUrl(Track track) {
+    final key = '${track.source}|${track.id}';
+    _streamCache.remove(key);
+    _candidateCache.remove(key);
+    _inFlight.remove(key);
+  }
 
   Future<List<Track>> getRelated(Track track, {int limit = 10}) async {
     final results = await search('${track.title} ${track.artist}',
@@ -809,6 +1192,7 @@ class ExtractorService {
     String query, {
     http.Client? client,
     SearchSession? session,
+    int maxInstances = 2,
   }) async {
     final active = client ?? _client;
     return _withInstance((base) async {
@@ -841,32 +1225,41 @@ class ExtractorService {
           })
           .whereType<Track>()
           .toList();
-    }, session: session, maxInstances: 2);
+    }, session: session, maxInstances: maxInstances);
   }
 
-  /// Returns stream candidates in priority order:
-  ///   Tier 0: Personal servers (tried first, raced together)
-  ///   Tier 1: Invidious wave 1 — race 2 healthiest instances in parallel
-  ///   Tier 2: Piped wave 1 — race 2 healthiest instances in parallel
-  ///   Tier 3: cobalt (tunnel mode only)
-  ///   Tier 4 (fallback): youtube_explode_dart — only if
-  ///   [directYouTubeFallback] is ON
+  /// Proxy-only tier chain:
+  ///   Tier 0: personal servers (tried first, 2-minute cooldown on failure)
+  ///   Tier 1: Invidious (race two healthiest instances)
+  ///   Tier 2: Piped (race up to two instances)
+  ///   Tier 3: cobalt (rotating seeds, auth-required instances excluded)
   ///
-  /// Candidates are returned fastest-first within each tier. The player tries
-  /// them sequentially with a 6s ready timeout per candidate.
-  Future<List<StreamCandidate>> _resolveYouTubeStream(Track track) async {
+  /// There is no direct youtube_explode/CDN fallback. Every accepted
+  /// candidate passes [assertNotDirectYouTube].
+  Future<List<StreamCandidate>> _resolveProxiedStreams(
+    Track track, {
+    bool allowBusyFlow = true,
+  }) async {
     final stopwatch = _startTimer();
     final candidates = <StreamCandidate>[];
 
-    // --- Tier 0: Personal servers (tried first, raced together) ---
-    if (_personalServers.isNotEmpty) {
-      final personalResults = await Future.wait(_personalServers.map((s) async {
+    // --- Tier 0: personal servers (never removed, only cooled down) ---
+    final personal = _personalServers
+        .where((s) => !isPersonalServerCoolingDown(s.url))
+        .toList();
+    if (personal.isNotEmpty) {
+      final personalResults = await Future.wait(personal.map((server) async {
         try {
-          final url = await _resolvePersonalInstance(
-            s.url, track, stopwatch, s.apiKey ?? '',
-          ).timeout(const Duration(seconds: 5));
-          return StreamCandidate(url, 'personal:${s.url}');
+          return _accept(
+            await _resolvePersonal(server, track, stopwatch)
+                .timeout(const Duration(seconds: 6)),
+            'personal:${server.type}:${server.url}',
+            'personal_resolve',
+            stopwatch,
+          );
         } catch (e) {
+          _personalCooldowns[server.url] =
+              DateTime.now().add(personalServerCooldown);
           return null;
         }
       }));
@@ -881,80 +1274,78 @@ class ExtractorService {
     ].take(4).toList();
 
     if (ordered.isNotEmpty) {
-      // --- Tier 1: race 2 healthiest Invidious instances in parallel ---
-      final wave1 = ordered.take(2).toList();
-      final wave1Results = await _raceInvidiousInstances(
-        wave1, track, stopwatch,
+      // --- Tier 1: Invidious ---
+      candidates.addAll(
+        await _raceInvidiousInstances(ordered.take(2).toList(), track, stopwatch),
       );
-      candidates.addAll(wave1Results);
 
-      // --- Tier 2: race 2 Piped instances in parallel ---
+      // --- Tier 2: Piped ---
       if (candidates.isEmpty) {
-        final wave2 = ordered.skip(2).take(2).toList();
-        if (wave2.isNotEmpty) {
-          final wave2Results = await _racePipedInstances(
-            wave2, track, stopwatch,
+        final pipedBases = ordered.skip(2).take(2).toList();
+        if (pipedBases.isNotEmpty) {
+          candidates.addAll(
+            await _racePipedInstances(pipedBases, track, stopwatch),
           );
-          candidates.addAll(wave2Results);
         }
       }
     }
 
-    // --- Tier 3: cobalt (tunnel mode only) ---
+    // --- Tier 3: rotating cobalt seeds ---
     if (candidates.isEmpty) {
       try {
-        final cobaltUrl = _cobaltServers.isNotEmpty
-            ? _cobaltServers.first
-            : 'https://cobaltapi.cjs.nz';
-        final url = await _resolveCobalt(cobaltUrl, track, stopwatch);
-        candidates.add(StreamCandidate(url, 'cobalt:$cobaltUrl'));
+        candidates.add(await _resolveCobaltRotating(track, stopwatch));
       } catch (e, st) {
-        _recordTiming('cobalt_fail', stopwatch.elapsed,
-            resolver: 'cobalt');
-        if (kDebugMode) {
-          debugPrint('KERNL_COBALT_FAILED: $e\n$st');
-        }
+        _recordTiming('cobalt_fail', stopwatch.elapsed, resolver: 'cobalt');
+        if (kDebugMode) debugPrint('KERNL_COBALT_FAILED: $e\n$st');
       }
     }
 
-    // --- Tier 4 (fallback): youtube_explode_dart (never hedged) ---
-    if (candidates.isEmpty && directYouTubeFallback) {
-      try {
-        final url = await _resolveYouTubeExplode(
-          track,
-          ytClients: const [
-            YoutubeApiClient.androidVr,
-            YoutubeApiClient.safari,
-          ],
-        ).timeout(const Duration(seconds: 4));
-        _recordTiming('ytexplode_resolve', stopwatch.elapsed,
-            resolver: 'youtube_explode/androidVr,safari');
-        candidates.add(StreamCandidate(
-          url,
-          'youtube_explode/androidVr,safari',
+    if (candidates.isEmpty) {
+      if (allowBusyFlow) {
+        // Fire-and-forget: never hold up playback's first frame on 5s/15s waits.
+        unawaited(retryWhenServersBusy(track).catchError(
+          (Object _) => <StreamCandidate>[],
         ));
-      } catch (e, st) {
-        _recordTiming('ytexplode_fail', stopwatch.elapsed,
-            resolver: 'youtube_explode');
-        if (kDebugMode) {
-          debugPrint('KERNL_YT_EXPLODE_FAILED: $e\n$st');
-        }
-        rethrow;
       }
+      throw const BusyServersException();
     }
-
-    if (candidates.isEmpty) {
-      throw const ExtractionException(
-        'No working YouTube resolver available. '
-        'Invidious instances failed and direct fallback is disabled.',
-      );
-    }
-
     return candidates;
   }
 
+  StreamCandidate _accept(
+    String url,
+    String resolver,
+    String stage,
+    Stopwatch stopwatch,
+  ) {
+    assertNotDirectYouTube(Uri.parse(url));
+    _recordTiming(stage, stopwatch.elapsed, resolver: resolver);
+    return StreamCandidate(url, resolver);
+  }
+
+  void _probeInBackground(String url, String source) {
+    unawaited(verifyStreamUrl(url, source).catchError((Object e, StackTrace st) {
+      if (kDebugMode) debugPrint('KERNL_STREAM background probe: $e\n$st');
+    }));
+  }
+
+  /// SoundCloud stays search/metadata-only. Playback uses the closest YouTube
+  /// equivalent resolved through the same proxy tiers.
+  Future<List<StreamCandidate>> _resolveSoundCloudViaProxy(Track track) async {
+    final equivalents = await _searchYouTube(
+      '${track.displayTitle} ${track.displayArtist}',
+      maxInstances: 3,
+    );
+    if (equivalents.isEmpty) {
+      throw const ExtractionException(
+        'SoundCloud audio must be played through a proxy. '
+        'No YouTube equivalent was found.',
+      );
+    }
+    return _resolveProxiedStreams(equivalents.first);
+  }
+
   /// Fires all Piped instances concurrently, each with a 5s timeout.
-  /// Returns successes in input order (which is health-sorted).
   Future<List<StreamCandidate>> _racePipedInstances(
     List<String> instances,
     Track track,
@@ -965,7 +1356,7 @@ class ExtractorService {
       try {
         final url = await _resolvePiped(base, track, stopwatch)
             .timeout(const Duration(seconds: 5));
-        results.add(StreamCandidate(url, 'piped:$base'));
+        results.add(_accept(url, 'piped:$base', 'piped_resolve', stopwatch));
       } catch (e) {
         results.add(null);
       }
@@ -974,7 +1365,6 @@ class ExtractorService {
   }
 
   /// Fires all Invidious instances concurrently, each with a 5s timeout.
-  /// Returns successes in input order (which is health-sorted).
   Future<List<StreamCandidate>> _raceInvidiousInstances(
     List<String> instances,
     Track track,
@@ -997,7 +1387,9 @@ class ExtractorService {
         health.failureUntil = null;
         _lastWorkingInstance = base;
         unawaited(_persistBestInstance());
-        results.add(StreamCandidate(url, 'invidious:$base'));
+        results.add(
+          _accept(url, 'invidious:$base', 'inv_resolve', stopwatch),
+        );
       } catch (e) {
         health.failures++;
         if (health.failures >= 2) {
@@ -1010,47 +1402,16 @@ class ExtractorService {
     return results.whereType<StreamCandidate>().toList();
   }
 
-  /// Resolves a YouTube stream URL using youtube_explode_dart directly.
-  /// Picks AAC/MP4 (prefer itag 140), never WebM/Opus.
-  Future<String> _resolveYouTubeExplode(
-    Track track, {
-    List<YoutubeApiClient>? ytClients,
+  Future<String> _resolveFromInstance(
+    String base,
+    Track track,
+    Stopwatch stopwatch, {
+    String? apiKey,
   }) async {
-    _yt ??= YoutubeExplode();
-    final manifest = await _yt!.videos.streams.getManifest(
-      track.id,
-      ytClients: ytClients,
-    );
-    final audioOnly = manifest.audioOnly;
-
-    // Prefer itag 140 (AAC in MP4), then any AAC/MP4 stream.
-    AudioOnlyStreamInfo? picked;
-    for (final stream in audioOnly) {
-      final is140 = stream.tag == 140;
-      final isAacMp4 = stream.container == StreamContainer.mp4 &&
-          (stream.audioCodec.contains('mp4a') ||
-              stream.audioCodec.contains('aac') ||
-              stream.codec.parameters['codecs']?.contains('mp4a') == true);
-      if (is140 || isAacMp4) {
-        picked = stream;
-        if (is140) break;
-      }
-    }
-    if (picked == null) {
-      throw const ExtractionException(
-        'youtube_explode: no AAC/MP4 audio stream available.',
-      );
-    }
-
-    return picked.url.toString();
-  }
-
-  Future<String> _resolveFromInstance(String base, Track track,
-      Stopwatch stopwatch) async {
     final response = await _client
         .get(
           Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
-          headers: _youtubeHeaders(),
+          headers: _serverHeaders('invidious', apiKey),
         )
         .timeout(const Duration(seconds: 6));
     if (response.statusCode != 200) {
@@ -1062,22 +1423,22 @@ class ExtractorService {
     final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
     final picked = pickIosAudioUrl(formats, quality: quality);
     final url = absoluteStreamUrl(base, picked);
-    // Probe in the background — do not block playback start on it.
-    unawaited(verifyStreamUrl(url, 'youtube'));
-    _recordTiming('inv_resolve', stopwatch.elapsed, resolver: base);
+    assertNotDirectYouTube(Uri.parse(url));
+    _probeInBackground(url, 'youtube');
     return url;
   }
 
-  /// Resolves a YouTube stream URL using the Piped API (iOS 15+).
-  /// Piped proxies streams through its own server, hiding the user's IP.
-  /// Returns the direct stream URL.
-  Future<String> _resolvePiped(String base, Track track,
-      Stopwatch stopwatch) async {
-    // Piped instance API: /api/v1/streams/{videoId}
+  /// Piped proxies streams through its own instance, hiding the user's IP.
+  Future<String> _resolvePiped(
+    String base,
+    Track track,
+    Stopwatch stopwatch, {
+    String? apiKey,
+  }) async {
     final response = await _client
         .get(
           Uri.parse('$base/api/v1/streams/${track.id}'),
-          headers: _youtubeHeaders(),
+          headers: _serverHeaders('piped', apiKey),
         )
         .timeout(const Duration(seconds: 6));
     if (response.statusCode != 200) {
@@ -1089,78 +1450,124 @@ class ExtractorService {
     final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
     final picked = pickIosAudioUrl(formats, quality: quality);
     final url = absoluteStreamUrl(base, picked);
-    // Probe in the background — do not block playback start on it.
-    unawaited(verifyStreamUrl(url, 'youtube'));
-    _recordTiming('piped_resolve', stopwatch.elapsed, resolver: base);
+    assertNotDirectYouTube(Uri.parse(url));
+    _probeInBackground(url, 'youtube');
     return url;
   }
 
-  /// Resolves a YouTube stream URL using a cobalt instance (tunnel mode only).
-  /// cobalt proxies streams and never exposes the user's IP.
-  /// `ytClients` must contain clients that don't require the Deno JS solver
-  /// (e.g. androidVr, safari).
-  Future<String> _resolveCobalt(String base, Track track,
-      Stopwatch stopwatch) async {
-    final response = await _client
-        .post(
-          Uri.parse('$base/api/v1/stream'),
-          headers: <String, String>{
-            ..._youtubeHeaders(),
-            'Content-Type': 'application/json',
-          },
-          body: jsonEncode({
-            'url': 'https://www.youtube.com/watch?v=${track.id}',
-            'quality': 'audio',
-            'format': 'mp3',
-          }),
-        )
-        .timeout(const Duration(seconds: 6));
+  /// Testable public entry point for the cobalt tier.
+  Future<String> resolveCobaltStream(
+    String base,
+    Track track, {
+    String? apiKey,
+  }) =>
+      _resolveCobalt(base, track, _startTimer(), apiKey: apiKey);
+
+  /// Testable public entry point for rotating cobalt seeds.
+  Future<StreamCandidate> resolveCobaltRotating(Track track) =>
+      _resolveCobaltRotating(track, _startTimer());
+
+  /// cobalt's current API: POST directly on the server base URL with exactly
+  /// the audio/proxy options below. Redirects are followed manually and only
+  /// to cobalt hosts (package:http would otherwise follow them implicitly).
+  Future<String> _resolveCobalt(
+    String base,
+    Track track,
+    Stopwatch stopwatch, {
+    String? apiKey,
+  }) async {
+    final target = Uri.parse(base);
+    final response = await _sendNoRedirect(
+      http.Request('POST', target.replace(path: '/', query: null, fragment: null))
+        ..headers.addAll(<String, String>{
+          ..._youtubeHeaders(),
+          'Content-Type': 'application/json',
+          if (apiKey != null && apiKey.isNotEmpty)
+            'Authorization': 'Api-Key $apiKey',
+        })
+        ..body = jsonEncode(buildCobaltPayload(
+          'https://www.youtube.com/watch?v=${track.id}',
+        )),
+      allowRedirect: (next) => _isCobaltRedirectTarget(target, next),
+    );
+    final body = await response.stream.bytesToString();
+    if (_isAuthRequiredStatus(response.statusCode, body)) {
+      throw _CobaltAuthException(
+        'cobalt server requires authentication: $base',
+      );
+    }
     if (response.statusCode != 200) {
       throw ExtractionException(
         'cobalt resolve failed (HTTP ${response.statusCode})',
       );
     }
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    final url = data['url'] as String?;
-    if (url == null || url.isEmpty) {
-      throw const ExtractionException(
-        'cobalt returned no stream URL',
-      );
+    final data = jsonDecode(body) as Map<String, dynamic>;
+    final url = data['url']?.toString() ?? '';
+    if (url.isEmpty) {
+      throw const ExtractionException('cobalt returned no stream URL');
     }
-    // cobalt may return a direct URL; probe in background to validate.
-    unawaited(verifyStreamUrl(url, 'youtube'));
+    assertNotDirectYouTube(Uri.parse(url));
     _recordTiming('cobalt_resolve', stopwatch.elapsed, resolver: base);
+    _probeInBackground(url, 'youtube');
     return url;
   }
 
-  /// Resolves a YouTube stream URL from a personal (user-added) Invidious
-  /// instance. Personal servers are tried FIRST (tier 0), before any public
-  /// instance, and are never removed by discovery or cooldowns.
-  Future<String> _resolvePersonalInstance(String base, Track track,
-      Stopwatch stopwatch, String clientId) async {
-    final headers = <String, String>{
-      ..._youtubeHeaders(),
-      if (clientId.isNotEmpty) 'Authorization': 'Api-Key $clientId',
-    };
-    final response = await _client
-        .get(
-          Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
-          headers: headers,
-        )
-        .timeout(const Duration(seconds: 6));
-    if (response.statusCode != 200) {
-      throw ExtractionException(
-        'Personal instance resolve failed (HTTP ${response.statusCode})',
-      );
+  /// Rotates through the cobalt seeds. Auth-requiring servers are excluded
+  /// for the lifetime of this service instance.
+  Future<StreamCandidate> _resolveCobaltRotating(
+    Track track,
+    Stopwatch stopwatch,
+  ) async {
+    Object? lastError;
+    for (var offset = 0; offset < _cobaltServers.length; offset++) {
+      final index = (_cobaltCursor + offset) % _cobaltServers.length;
+      final base = _cobaltServers[index];
+      if (_cobaltAuthRequired.contains(base)) continue;
+      _cobaltCursor = (index + 1) % _cobaltServers.length;
+      try {
+        final url = await _resolveCobalt(base, track, stopwatch);
+        return _accept(url, 'cobalt:$base', 'cobalt_resolve', stopwatch);
+      } on _CobaltAuthException catch (e) {
+        _cobaltAuthRequired.add(base);
+        lastError = e;
+      } catch (e) {
+        lastError = e;
+      }
     }
-    final data = parseInvidiousVideo(response.body);
-    final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
-    final picked = pickIosAudioUrl(formats, quality: quality);
-    final url = absoluteStreamUrl(base, picked);
-    // Probe in the background — do not block playback start on it.
-    unawaited(verifyStreamUrl(url, 'youtube'));
-    _recordTiming('personal_resolve', stopwatch.elapsed, resolver: base);
-    return url;
+    throw lastError is Exception
+        ? lastError
+        : const ExtractionException('All cobalt servers are unavailable.');
+  }
+
+  /// Resolves from a personal Invidious/Piped/cobalt server (tier 0).
+  Future<String> _resolvePersonal(
+    PersonalServer server,
+    Track track,
+    Stopwatch stopwatch,
+  ) {
+    switch (server.type) {
+      case 'cobalt':
+        return _resolveCobalt(
+          server.url,
+          track,
+          stopwatch,
+          apiKey: server.apiKey,
+        );
+      case 'piped':
+        return _resolvePiped(
+          server.url,
+          track,
+          stopwatch,
+          apiKey: server.apiKey,
+        );
+      default:
+        return _resolveFromInstance(
+          server.url,
+          track,
+          stopwatch,
+          apiKey: server.apiKey,
+        );
+    }
   }
 
   Future<VideoStream> resolveVideoStreamUrl(Track track) async {
@@ -1248,39 +1655,6 @@ class ExtractorService {
         .toList();
   }
 
-  Future<String> _resolveSoundCloudStream(Track track) async {
-    final trackResponse = await _soundCloudGet(
-      Uri.parse('https://api-v2.soundcloud.com/tracks/${track.id}'),
-    );
-    if (trackResponse.statusCode != 200) {
-      throw ExtractionException(
-        'SoundCloud resolve failed (HTTP ${trackResponse.statusCode}).',
-      );
-    }
-    final transcodings = parseSoundCloudTranscodings(trackResponse.body);
-    if (transcodings.isEmpty) {
-      throw ExtractionException('No streamable audio for "${track.title}".');
-    }
-    final chosen = pickSoundCloudUrl(transcodings);
-    final mediaUrl = chosen['url'] ?? '';
-    if (mediaUrl.isEmpty) {
-      throw const ExtractionException('SoundCloud returned no media URL.');
-    }
-    final mediaResponse = await _soundCloudGet(Uri.parse(mediaUrl));
-    if (mediaResponse.statusCode != 200) {
-      throw ExtractionException(
-        'SoundCloud media failed (HTTP ${mediaResponse.statusCode}).',
-      );
-    }
-    final url = parseSoundCloudMediaUrl(mediaResponse.body);
-    if (url.isEmpty) {
-      throw const ExtractionException('SoundCloud returned no CDN stream.');
-    }
-    final resolved = absoluteStreamUrl('https://soundcloud.com', url);
-    await verifyStreamUrl(resolved, 'soundcloud');
-    return resolved;
-  }
-
   //--------------------------------------------------------------------------
   // Helpers
   //--------------------------------------------------------------------------
@@ -1317,6 +1691,7 @@ class ExtractorService {
     if (uri.scheme != 'https') {
       throw ExtractionException('Refusing non-HTTPS stream: ${_safeUrl(url)}');
     }
+    assertNotDirectYouTube(uri);
     try {
       final request = http.Request('GET', uri)
         ..headers.addAll(<String, String>{
@@ -1368,6 +1743,68 @@ class ExtractorService {
     return uri.replace(queryParameters: const <String, String>{}).toString();
   }
 
+  Map<String, String> _serverHeaders(String type, String? apiKey) =>
+      <String, String>{
+        ..._youtubeHeaders(),
+        if (apiKey != null && apiKey.isNotEmpty) 'Authorization': 'Api-Key $apiKey',
+      };
+
+  /// Sends [request] without package:http's implicit redirect following, so a
+  /// cobalt response can never silently hand us a direct CDN URL.
+  Future<http.StreamedResponse> _sendNoRedirect(
+    http.Request request, {
+    required bool Function(Uri next) allowRedirect,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    var current = request;
+    final body = request.body;
+    const redirects = <int>{301, 302, 303, 307, 308};
+    for (var hop = 0; hop <= 3; hop++) {
+      final response = await _client.send(current).timeout(timeout);
+      final location = response.headers['location'];
+      if (location == null || !redirects.contains(response.statusCode)) {
+        return response;
+      }
+      await response.stream.drain<List<int>>(<int>[]);
+      final next = current.url.resolve(location);
+      if (next.scheme != 'https' && next.scheme != 'http') {
+        throw ExtractionException(
+          'Refusing cobalt redirect with scheme ${next.scheme}',
+        );
+      }
+      if (!allowRedirect(next)) {
+        throw ExtractionException(
+          'Refusing redirect to non-cobalt host: ${next.host}',
+        );
+      }
+      current = http.Request(current.method, next)
+        ..headers.addAll(current.headers)
+        ..body = body;
+    }
+    throw const ExtractionException('Too many redirects from cobalt server');
+  }
+
+  bool _isCobaltRedirectTarget(Uri base, Uri next) {
+    if (next.scheme != 'https') return false;
+    final host = next.host.toLowerCase();
+    return host == base.host.toLowerCase() || host.contains('cobalt');
+  }
+
+  bool _isAuthRequiredStatus(int status, String body) {
+    if (status == 401 || status == 402 || status == 403) return true;
+    final lower = body.toLowerCase();
+    return lower.contains('authorization required') ||
+        lower.contains('api key required');
+  }
+
+  void _throwIfAuthRequired(int status, String body, String url) {
+    if (_isAuthRequiredStatus(status, body)) {
+      throw ExtractionException(
+        '$url requires authentication or an API key (HTTP $status).',
+      );
+    }
+  }
+
   Map<String, String> _youtubeHeaders() => const {
         'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) '
             'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 '
@@ -1391,9 +1828,11 @@ class ExtractorService {
       source == 'soundcloud' ? _soundCloudHeaders() : _youtubeHeaders();
 
   void dispose() {
-    _yt?.close();
+    _busyRetryGeneration++;
+    _busyRetryController.close();
     _client.close();
     _streamCache.clear();
+    _candidateCache.clear();
     _inFlight.clear();
   }
 }
@@ -1402,6 +1841,12 @@ class _CachedUrl {
   final String url;
   final DateTime expiresAt;
   const _CachedUrl(this.url, this.expiresAt);
+}
+
+class _CachedCandidates {
+  final List<StreamCandidate> candidates;
+  final DateTime expiresAt;
+  const _CachedCandidates(this.candidates, this.expiresAt);
 }
 
 class AudioFormat {

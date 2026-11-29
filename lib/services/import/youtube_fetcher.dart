@@ -6,10 +6,9 @@ import 'playlist_fetcher.dart';
 
 /// YouTube / YouTube Music playlist fetcher.
 ///
-/// Uses Invidious first (proxied, hides user IP). If all Invidious instances
-/// fail and [ExtractorService.directYouTubeFallback] is enabled, individual
-/// track URLs are still resolved through youtube_explode during playback
-/// (not at playlist-fetch time, since youtube_explode has no playlist API).
+/// Uses Invidious first (proxied, hides user IP). Individual track streams are
+/// always resolved later through the proxy-only tiers in [ExtractorService];
+/// playlists are fetched from metadata APIs only, never from direct CDN URLs.
 class YouTubeFetcher extends BasePlaylistFetcher {
   YouTubeFetcher({super.client, required this.extractor});
 
@@ -53,17 +52,9 @@ class YouTubeFetcher extends BasePlaylistFetcher {
     }
 
     if (items.isEmpty) {
-      if (extractor.directYouTubeFallback) {
-        throw ImportException(
-          'Invidious instances are unavailable. YouTube direct fetch does not '
-          'support playlists yet — please try again later or use a different '
-          'source.',
-          source: 'youtube',
-        );
-      }
       throw ImportException(
-        'No working Invidious instance available. Enable "Direct YouTube '
-        'fallback" in Settings and try again.',
+        'No working proxy instance is available for that playlist. Add a '
+        'personal proxy server in Settings → Proxy servers or try again later.',
         source: 'youtube',
       );
     }

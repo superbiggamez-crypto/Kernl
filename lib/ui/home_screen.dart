@@ -9,11 +9,14 @@ import 'package:provider/provider.dart';
 import '../models/history_entry.dart';
 import '../models/track.dart';
 import '../services/audio_player_service.dart';
+import '../services/extractor_service.dart';
+import '../services/features/features.dart';
 import '../services/history_manager.dart';
 import 'app_theme.dart';
 import 'widgets/artwork.dart';
 import 'widgets/dj_orb.dart';
 import 'widgets/kernl_logo.dart';
+import 'widgets/reco_shelves.dart';
 import 'widgets/shelf.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -75,6 +78,11 @@ class _HomeScreenState extends State<HomeScreen> {
       _recent = entries.take(24).toList();
       _loaded = true;
     });
+    unawaited(
+      KernlFeatures.instance.spotlight.indexTracks(
+        _recent.take(12).map(_track),
+      ),
+    );
   }
 
   String get _greeting {
@@ -94,11 +102,14 @@ class _HomeScreenState extends State<HomeScreen> {
       );
 
   Future<void> _play(PlayHistoryEntry entry) async {
+    await _playTrack(_track(entry), _recent.map(_track).toList());
+  }
+
+  Future<void> _playTrack(Track track, List<Track> contextTracks) async {
     HapticFeedback.lightImpact();
     final player = context.read<AudioPlayerService>();
-    final all = _recent.map(_track).toList();
     try {
-      await player.playNow(_track(entry), context: all);
+      await player.playNow(track, context: contextTracks);
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -282,6 +293,15 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         )
                         .toList(),
+                  ),
+                ),
+
+                SliverToBoxAdapter(
+                  child: RecoShelves(
+                    player: context.read<AudioPlayerService>(),
+                    extractor: context.read<ExtractorService>(),
+                    history: _history,
+                    onPlay: _playTrack,
                   ),
                 ),
 

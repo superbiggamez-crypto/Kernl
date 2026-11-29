@@ -19,6 +19,8 @@ class DjConfig extends ChangeNotifier {
   bool enabled = false;
   bool voiceEnabled = true;
   bool lockScreenCredit = false;
+  bool introShown = false;
+  bool respectLowPower = true;
   double speechRate = 0.92;
   double speechPitch = 1.02;
   String voiceName = '';
@@ -67,9 +69,13 @@ class DjConfig extends ChangeNotifier {
     enabled = p.getBool('${_prefix}enabled') ?? false;
     voiceEnabled = p.getBool('${_prefix}voice') ?? true;
     lockScreenCredit = p.getBool('${_prefix}lock_credit') ?? false;
+    introShown = p.getBool('${_prefix}intro_shown') ?? false;
+    respectLowPower = p.getBool('${_prefix}respect_low_power') ?? true;
     speechRate = p.getDouble('${_prefix}rate') ?? 0.92;
     speechPitch = p.getDouble('${_prefix}pitch') ?? 1.02;
-    voiceName = p.getString('${_prefix}voice') ?? '';
+    final legacyVoice = p.get('${_prefix}voice');
+    voiceName = p.getString('${_prefix}voice_name') ??
+        (legacyVoice is String ? legacyVoice : '');
     talkFrequency = DjTalkFrequency.values[
         p.getInt('${_prefix}talk') ?? DjTalkFrequency.sometimes.index];
     transitionStyle = DjTransitionStyle.values[
@@ -87,9 +93,11 @@ class DjConfig extends ChangeNotifier {
     await p.setBool('${_prefix}enabled', enabled);
     await p.setBool('${_prefix}voice', voiceEnabled);
     await p.setBool('${_prefix}lock_credit', lockScreenCredit);
+    await p.setBool('${_prefix}intro_shown', introShown);
+    await p.setBool('${_prefix}respect_low_power', respectLowPower);
     await p.setDouble('${_prefix}rate', speechRate);
     await p.setDouble('${_prefix}pitch', speechPitch);
-    await p.setString('${_prefix}voice', voiceName);
+    await p.setString('${_prefix}voice_name', voiceName);
     await p.setInt('${_prefix}talk', talkFrequency.index);
     await p.setInt('${_prefix}transition', transitionStyle.index);
     await p.setInt('${_prefix}discovery', discoveryLevel.index);

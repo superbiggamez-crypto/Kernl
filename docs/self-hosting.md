@@ -1,0 +1,73 @@
+# Self-hosting proxy servers
+
+KERNL is **proxy-only**. Audio is never fetched directly from YouTube or
+SoundCloud CDN hosts: `assertNotDirectYouTube(Uri)` rejects direct
+`youtube.com`, `googlevideo.com`, `sndcdn.com` and similar hosts before a stream
+URL is accepted. There is no direct `youtube_explode_dart` fallback and no
+setting that enables one. SoundCloud remains available for search/metadata;
+playback uses a YouTube equivalent resolved through the proxy tiers below.
+
+## Tier order
+
+Every stream is tried in this order:
+
+0. **Personal** servers you add in Settings (all types raced together).
+1. **Invidious** instances (health-raced).
+2. **Piped** instances.
+3. **cobalt** public seeds, rotated in order:
+   - `https://cobaltapi.cjs.nz`
+   - `https://api.cobalt.liubquanti.click`
+   - `https://rue-cobalt.xenon.zone`
+
+A failed personal server is skipped for **2 minutes** but is never removed by
+discovery or cooldown. cobalt servers that ask for authentication are excluded
+for the lifetime of the app session.
+
+When every tier is busy, KERNL shows **“All servers are busy. Retrying…”** and
+retries in the background after **5 seconds**, then **15 seconds**. Playback's
+first frame is never held up by those waits. The state is exposed through
+`ExtractorService.busyRetryStatus` and `ExtractorService.retryWhenServersBusy`.
+
+## Adding a personal server
+
+In **Settings → Proxy servers**:
+
+1. Enter the base URL (e.g. `https://inv.example.com`). Do not append API
+   paths.
+2. Pick the type: `invidious`, `piped` or `cobalt`.
+3. Optionally enter an API key. It is stored in the iOS Keychain via
+   `flutter_secure_storage`. Only the URL and type are kept in
+   SharedPreferences — **keys are never written to SharedPreferences**.
+4. Tap **Validate & add server**. The app probes the endpoint before saving;
+   an unreachable server, a wrong type, or one that returns 401/402/403
+   (auth-required) shows an error and is not saved.
+
+Saved servers appear in the same section with a remove button. Removing a
+server also deletes its Keychain entry.
+
+## Hosting notes
+
+- Serve HTTPS. iOS App Transport Security rejects plain HTTP stream URLs, so
+  an `http://` instance may probe but will not play.
+- **Invidious**: expose `/api/v1/instance` for probing and
+  `/api/v1/videos/{id}?local=true` for audio. `local=true` is required so the
+  instance relays media instead of handing the client a signed
+  `googlevideo.com` URL (which KERNL rejects).
+- **Piped**: expose `/api/v1/search` for probing and
+  `/api/v1/streams/{id}`. Return instance-proxied AAC/MP4 adaptive formats.
+- **cobalt**: KERNL `POST`s directly to the **server base URL** (`/`) with
+  exactly:
+
+  ```json
+  {
+    "url": "https://www.youtube.com/watch?v=VIDEO_ID",
+    "downloadMode": "audio",
+    "audioFormat": "mp3",
+    "alwaysProxy": true
+  }
+  ```
+
+  Redirects are followed manually and only to cobalt hosts; redirects to a
+  direct CDN are rejected. Do not use an instance that requires a token unless
+  you saved its key in Settings.
+- Stream URLs are cached in memory for 8 minutes only, never on disk.

@@ -33,10 +33,25 @@ class KernlAudioHandler extends BaseAudioHandler
   /// track has no artwork. Populated at app startup in main.dart.
   static String? logoFilePath;
 
+  bool _djCreditEnabled = false;
+
+  /// Opt-in credit shown on lock screen / CarPlay. Default off; the real
+  /// title and artist are always kept, only a suffix is appended.
+  bool get djCreditEnabled => _djCreditEnabled;
+
+  void setDjCredit(bool enabled) {
+    if (_djCreditEnabled == enabled) return;
+    _djCreditEnabled = enabled;
+    _sync();
+  }
+
+  String _credit(String value) =>
+      _djCreditEnabled ? '$value · Kernl DJ' : value;
+
   MediaItem toMediaItem(Track track) => MediaItem(
         id: mediaId(track),
-        title: track.displayTitle,
-        artist: track.displayArtist,
+        title: _credit(track.displayTitle),
+        artist: _credit(track.displayArtist),
         album: 'Kernl',
         duration: track.duration > Duration.zero ? track.duration : null,
         artUri: track.artworkUrl != null && track.artworkUrl!.isNotEmpty
@@ -176,8 +191,8 @@ class KernlAudioHandler extends BaseAudioHandler
       if ('${entry.source}|${entry.id}' == mediaId) {
         return MediaItem(
           id: mediaId,
-          title: entry.title,
-          artist: entry.artist,
+          title: _credit(entry.title),
+          artist: _credit(entry.artist),
           album: 'Kernl',
           artUri: Uri.tryParse(entry.artworkUrl ?? ''),
           duration: entry.durationSeconds > 0
@@ -234,8 +249,8 @@ class KernlAudioHandler extends BaseAudioHandler
       items.add(
         MediaItem(
           id: '${entry.source}|${entry.id}',
-          title: entry.title,
-          artist: entry.artist,
+          title: _credit(entry.title),
+          artist: _credit(entry.artist),
           album: 'Kernl',
           artUri: Uri.tryParse(entry.artworkUrl ?? ''),
           duration: entry.durationSeconds > 0

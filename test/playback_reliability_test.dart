@@ -11,7 +11,11 @@ import 'package:kernl/models/track.dart';
 import 'package:kernl/services/audio_player_service.dart'
     show AudioPlayerLike, AudioPlayerService;
 import 'package:kernl/services/extractor_service.dart'
-    show ExtractorService, StreamCandidate, ExtractionException;
+    show
+        BusyRetryStatus,
+        BusyServersException,
+        ExtractorService,
+        StreamCandidate;
 import 'package:kernl/services/history_manager.dart';
 
 class FakeExtractor extends ExtractorService {
@@ -149,16 +153,20 @@ Track _track(String id, {String source = 'youtube'}) => Track(
     );
 
 void main() {
-  group('YouTube resolver order (public API)', () {
+  group('proxy-only resolver (public API)', () {
     late ExtractorService extractor;
     late MockClient mockClient;
 
     setUp(() {
       mockClient = MockClient((request) async {
-        // All Invidious calls fail by default.
+        // Every proxy tier fails; no live network is used.
         return http.Response('error', 500);
       });
-      extractor = ExtractorService(client: mockClient);
+      extractor = ExtractorService(
+        client: mockClient,
+        firstBusyRetryDelay: const Duration(milliseconds: 1),
+        secondBusyRetryDelay: const Duration(milliseconds: 2),
+      );
     });
 
     tearDown(() {
@@ -174,31 +182,28 @@ void main() {
           duration: const Duration(minutes: 3),
         );
 
-    test('directYouTubeFallback OFF → error, no explode candidate',
+    test('legacy direct fallback flag cannot re-enable direct YouTube',
         () async {
-      extractor.directYouTubeFallback = false;
+      // ignore: deprecated_member_use
+      extractor.directYouTubeFallback = true;
+      // ignore: deprecated_member_use
+      expect(extractor.directYouTubeFallback, isFalse);
 
       await expectLater(
         extractor.resolveStreamUrlCandidates(ytTrack('test789')),
-        throwsA(isA<ExtractionException>()),
+        throwsA(isA<BusyServersException>()),
       );
     });
 
-    test('directYouTubeFallback ON → tries explode as fallback',
-        () async {
-      // All Invidious calls fail (mocked 500); youtube_explode will also
-      // fail on the fake video ID. The important thing is that the resolver
-      // TRIED youtube_explode instead of giving up with "no resolver".
-      try {
-        await extractor.resolveStreamUrlCandidates(ytTrack('test456'));
-      } catch (e) {
-        // Expected: youtube_explode was attempted and failed. The error
-        // should NOT be "No working YouTube resolver available."
-        expect(e.toString(), isNot(contains('No working YouTube resolver')));
-        return;
-      }
-      // If we get here, explode succeeded (unlikely with fake ID).
-      expect(true, isTrue);
+    test('no direct resolver is invoked when all tiers fail', () async {
+      await expectLater(
+        extractor.resolveStreamUrlCandidates(ytTrack('test456')),
+        throwsA(isA<BusyServersException>()),
+      );
+      expect(
+        extractor.lastBusyRetryStatus?.message,
+        BusyRetryStatus.busyMessage,
+      );
     });
   });
 
