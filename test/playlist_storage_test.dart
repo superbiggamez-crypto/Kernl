@@ -33,24 +33,33 @@ void main() {
     await directory.delete(recursive: true);
   });
 
-  test('liked songs are unique, persistent, and removable', () async {
+  test('liked songs use source-scoped identity and persist removal', () async {
     final first = _track('first');
     final second = _track('second');
+    final otherSource = Track(
+      id: first.id,
+      source: 'soundcloud',
+      title: 'Same id, other source',
+      artist: 'Other artist',
+      duration: Duration.zero,
+    );
 
     await storage.setLiked(first, true);
     await storage.setLiked(first, true);
     await storage.setLiked(second, true);
+    await storage.setLiked(otherSource, true);
 
     expect(await storage.isLiked(first), isTrue);
-    expect(await storage.getLikedSongs(), [first, second]);
+    expect(await storage.getLikedSongs(), [first, second, otherSource]);
 
     final reloaded = PlaylistStorage.forTesting(directory);
     additionalStores.add(reloaded);
-    expect(await reloaded.getLikedSongs(), [first, second]);
+    expect(await reloaded.getLikedSongs(), [first, second, otherSource]);
 
     await reloaded.setLiked(first, false);
     expect(await reloaded.isLiked(first), isFalse);
-    expect(await reloaded.getLikedSongs(), [second]);
+    expect(await reloaded.isLiked(otherSource), isTrue);
+    expect(await reloaded.getLikedSongs(), [second, otherSource]);
   });
 
   test('concurrent first reads wait for persisted data to load', () async {
