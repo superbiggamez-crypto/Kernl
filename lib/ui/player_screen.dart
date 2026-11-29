@@ -245,13 +245,68 @@ class PlayerScreen extends StatelessWidget {
               HapticFeedback.selectionClick();
               if (value == 'queue') onOpenQueue.call();
               if (value == 'clear') player.clearQueue();
+              if (value == 'sleep') _showSleepTimerPicker(context, player);
             },
             itemBuilder: (context) => const [
               PopupMenuItem(value: 'queue', child: Text('Go to queue')),
+              PopupMenuItem(value: 'sleep', child: Text('Sleep timer')),
               PopupMenuItem(value: 'clear', child: Text('Clear up next')),
             ],
           ),
         ],
+      ),
+    );
+  }
+
+  void _showSleepTimerPicker(
+    BuildContext context,
+    AudioPlayerService player,
+  ) {
+    final messenger = ScaffoldMessenger.of(context);
+    const options = <(String, Duration)>[
+      ('15 minutes', Duration(minutes: 15)),
+      ('30 minutes', Duration(minutes: 30)),
+      ('45 minutes', Duration(minutes: 45)),
+      ('1 hour', Duration(hours: 1)),
+    ];
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: AppColors.highlight,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text('Sleep timer', style: AppFont.title),
+            ),
+            for (final (label, duration) in options)
+              ListTile(
+                leading: const Icon(Icons.timer_outlined),
+                title: Text(label),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  unawaited(player.startSleepTimer(duration));
+                  messenger.showSnackBar(
+                    SnackBar(content: Text('Sleep timer set for $label.')),
+                  );
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.timer_off_outlined),
+              title: const Text('Cancel sleep timer'),
+              onTap: () {
+                Navigator.of(context).pop();
+                unawaited(player.cancelSleepTimer());
+                messenger.showSnackBar(
+                  const SnackBar(content: Text('Sleep timer cancelled.')),
+                );
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
