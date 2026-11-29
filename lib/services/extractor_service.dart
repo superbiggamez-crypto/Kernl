@@ -171,6 +171,11 @@ class BusyRetryStatus {
 const Duration kBusyRetryFirstDelay = Duration(seconds: 5);
 const Duration kBusyRetrySecondDelay = Duration(seconds: 15);
 
+/// Maximum time spent collecting candidates from every proxy tier. Each tier
+/// still has its own shorter timeout; this is the overall ceiling before the
+/// fastest-response ranking begins.
+const Duration kCandidateResolveBudget = Duration(seconds: 3);
+
 /// Thrown when a superseded search is cancelled. Callers should ignore it.
 class SearchCancelled implements Exception {
   const SearchCancelled();
@@ -234,6 +239,7 @@ class ExtractorService {
     ServerSecretStore? secretStore,
     this.firstBusyRetryDelay = kBusyRetryFirstDelay,
     this.secondBusyRetryDelay = kBusyRetrySecondDelay,
+    this.candidateResolveBudget = kCandidateResolveBudget,
   })  : _client = client ?? http.Client(),
         _secrets = secretStore ?? const _KeychainServerSecretStore();
 
@@ -245,12 +251,21 @@ class ExtractorService {
   final Duration firstBusyRetryDelay;
   final Duration secondBusyRetryDelay;
 
+  /// Injectable ceiling for collecting all proxy-tier candidates.
+  final Duration candidateResolveBudget;
+
   /// Optional manual SoundCloud client ID, used for search/metadata only.
   String soundCloudClientId = '';
 
   static const Duration _cacheTtl = Duration(hours: 1);
   static const Duration _streamTtl = Duration(minutes: 8);
   static const Duration personalServerCooldown = Duration(minutes: 2);
+
+  /// Every resolved stream is range-probed in parallel before playback. The
+  /// budget is deliberately short: an unresponsive proxy must never delay the
+  /// first frame, and a responsive one wins on measured time-to-first-byte.
+  static const Duration _streamProbeTimeout = Duration(seconds: 2);
+  static const Duration _candidateRankBudget = Duration(milliseconds: 1200);
   static const _soundCloudClientIdKey = 'kernl_soundcloud_client_id';
   static const _qualityKey = 'kernl_audio_quality';
   static const _bestInstanceKey = 'kernl_best_instance';
@@ -994,10 +1009,13 @@ class ExtractorService {
     return candidates.first.url;
   }
 
-  /// Returns all proxied stream candidates in tier priority order. The player
-  /// tries them sequentially with a 6s ready timeout per candidate. When all
-  /// tiers fail, a [BusyServersException] is thrown immediately and the retry
-  /// flow runs in the background so the first playback frame is never blocked.
+  /// Returns all proxied stream candidates, ordered by measured response time:
+  /// the first URL has already answered a bounded range probe and is therefore
+  /// the fastest working stream for this track right now. Tier priority is
+  /// still used while resolving; only the final playback order is re-ranked.
+  /// The player tries candidates sequentially with a 6s ready timeout each.
+  /// When all tiers fail, a [BusyServersException] is thrown immediately and
+  /// the retry flow runs in the background so the first frame is never blocked.
   Future<List<StreamCandidate>> resolveStreamUrlCandidates(
     Track track, {
     bool forceRefresh = false,
@@ -1024,9 +1042,10 @@ class ExtractorService {
     final future = _resolveForTrack(track)
         .timeout(const Duration(seconds: 12))
         .then(_validatedCandidates)
-        .then((accepted) {
-      _cacheCandidates(key, accepted);
-      return accepted;
+        .then((accepted) => _rankCandidatesByFastest(accepted, track.source))
+        .then((ranked) {
+      _cacheCandidates(key, ranked);
+      return ranked;
     }).whenComplete(() {
       // Must be void: returning Map.remove's Future would await this future.
       _inFlight.remove(key);
@@ -1061,6 +1080,67 @@ class ExtractorService {
       );
     }
     return accepted;
+  }
+
+  /// Range-probes every resolved URL in parallel and puts the quickest working
+  /// stream first. Failures and probes that miss the short budget sink to the
+  /// back of the list, preserving tier order among unproven candidates. This
+  /// method never throws: a slow/unreachable proxy must not block playback.
+  Future<List<StreamCandidate>> _rankCandidatesByFastest(
+    List<StreamCandidate> candidates,
+    String source,
+  ) async {
+    if (candidates.length < 2) return candidates;
+
+    final rankWatch = _startTimer();
+    final latencies = List<Duration?>.filled(candidates.length, null);
+    final probes = <Future<void>>[];
+    for (var i = 0; i < candidates.length; i++) {
+      final index = i;
+      final candidate = candidates[index];
+      final probeWatch = _startTimer();
+      probes.add(
+        verifyStreamUrl(
+          candidate.url,
+          source,
+          timeout: _streamProbeTimeout,
+        ).then((_) {
+          latencies[index] = probeWatch.elapsed;
+        }).catchError((Object _) {
+          latencies[index] = null;
+        }),
+      );
+    }
+
+    // If every probe finishes early we rank on complete data. Otherwise use
+    // whichever responses arrived inside the budget and keep the rest in tier
+    // order behind them.
+    await Future.any<void>(<Future<void>>[
+      Future.wait(probes),
+      Future<void>.delayed(_candidateRankBudget),
+    ]);
+
+    final ranked = List<StreamCandidate>.from(candidates);
+    final order = List<int>.generate(candidates.length, (i) => i)..sort((a, b) {
+      final aLatency = latencies[a];
+      final bLatency = latencies[b];
+      if (aLatency == null && bLatency == null) return a.compareTo(b);
+      if (aLatency == null) return 1;
+      if (bLatency == null) return -1;
+      return aLatency.compareTo(bLatency);
+    });
+    for (var i = 0; i < order.length; i++) {
+      ranked[i] = candidates[order[i]];
+    }
+
+    if (ranked.first.url != candidates.first.url) {
+      _recordTiming(
+        'fastest_stream_selected',
+        rankWatch.elapsed,
+        resolver: ranked.first.resolver,
+      );
+    }
+    return ranked;
   }
 
   void _cacheCandidates(String key, List<StreamCandidate> accepted) {
@@ -1228,77 +1308,119 @@ class ExtractorService {
     }, session: session, maxInstances: maxInstances);
   }
 
-  /// Proxy-only tier chain:
-  ///   Tier 0: personal servers (tried first, 2-minute cooldown on failure)
-  ///   Tier 1: Invidious (race two healthiest instances)
+  /// Proxy-only tier chain, all tiers started together so the fastest working
+  /// stream can be selected:
+  ///   Tier 0: personal servers (2-minute cooldown on failure, never removed)
+  ///   Tier 1: Invidious (race four healthiest instances)
   ///   Tier 2: Piped (race up to two instances)
   ///   Tier 3: cobalt (rotating seeds, auth-required instances excluded)
   ///
-  /// There is no direct youtube_explode/CDN fallback. Every accepted
-  /// candidate passes [assertNotDirectYouTube].
+  /// Results are kept in tier order; [_rankCandidatesByFastest] later reorders
+  /// them by measured response time. There is no direct youtube_explode/CDN
+  /// fallback and every accepted candidate passes [assertNotDirectYouTube].
   Future<List<StreamCandidate>> _resolveProxiedStreams(
     Track track, {
     bool allowBusyFlow = true,
   }) async {
     final stopwatch = _startTimer();
-    final candidates = <StreamCandidate>[];
+    final tiers = List<List<StreamCandidate>>.generate(
+      4,
+      (_) => <StreamCandidate>[],
+    );
+    final tierFutures = <Future<void>>[];
 
-    // --- Tier 0: personal servers (never removed, only cooled down) ---
+    // --- Tier 0: personal servers (started first; never removed on failure) ---
     final personal = _personalServers
         .where((s) => !isPersonalServerCoolingDown(s.url))
         .toList();
     if (personal.isNotEmpty) {
-      final personalResults = await Future.wait(personal.map((server) async {
-        try {
-          return _accept(
-            await _resolvePersonal(server, track, stopwatch)
-                .timeout(const Duration(seconds: 6)),
-            'personal:${server.type}:${server.url}',
-            'personal_resolve',
-            stopwatch,
-          );
-        } catch (e) {
-          _personalCooldowns[server.url] =
-              DateTime.now().add(personalServerCooldown);
-          return null;
-        }
-      }));
-      candidates.addAll(personalResults.whereType<StreamCandidate>());
-      if (candidates.isNotEmpty) return candidates;
-    }
-
-    // Build ordered instance list: best instance first, then healthy others.
-    final ordered = <String>[
-      if (_lastWorkingInstance != null) _lastWorkingInstance!,
-      ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
-    ].take(4).toList();
-
-    if (ordered.isNotEmpty) {
-      // --- Tier 1: Invidious ---
-      candidates.addAll(
-        await _raceInvidiousInstances(ordered.take(2).toList(), track, stopwatch),
+      tierFutures.add(
+        Future.wait(personal.map((server) async {
+          try {
+            return _accept(
+              await _resolvePersonal(server, track, stopwatch)
+                  .timeout(const Duration(seconds: 6)),
+              'personal:${server.type}:${server.url}',
+              'personal_resolve',
+              stopwatch,
+            );
+          } catch (e) {
+            _personalCooldowns[server.url] =
+                DateTime.now().add(personalServerCooldown);
+            return null;
+          }
+        })).then((results) {
+          tiers[0].addAll(results.whereType<StreamCandidate>());
+        }),
       );
-
-      // --- Tier 2: Piped ---
-      if (candidates.isEmpty) {
-        final pipedBases = ordered.skip(2).take(2).toList();
-        if (pipedBases.isNotEmpty) {
-          candidates.addAll(
-            await _racePipedInstances(pipedBases, track, stopwatch),
-          );
-        }
-      }
     }
+
+    // Instance discovery is shared by the Invidious and Piped tiers. Completing
+    // it into a future lets both tiers start alongside personal/cobalt instead
+    // of serialising behind a slow registry request.
+    final orderedInstances = Completer<List<String>>();
+    unawaited(
+      _instancesNow()
+          .then((instances) {
+            final ordered = <String>[
+              if (_lastWorkingInstance != null) _lastWorkingInstance!,
+              ...instances.where((base) => base != _lastWorkingInstance),
+            ].take(6).toList();
+            if (!orderedInstances.isCompleted) orderedInstances.complete(ordered);
+          })
+          .catchError((Object _) {
+            if (!orderedInstances.isCompleted) {
+              orderedInstances.complete(<String>[]);
+            }
+          }),
+    );
+
+    tierFutures.add(
+      orderedInstances.future.then((ordered) {
+        final bases = ordered.take(4).toList();
+        if (bases.isEmpty) return Future<void>.value();
+        return _raceInvidiousInstances(bases, track, stopwatch).then((found) {
+          tiers[1].addAll(found);
+        });
+      }).catchError((Object e, StackTrace st) {
+        if (kDebugMode) debugPrint('KERNL_INVIDIOUS_TIER failed: $e\n$st');
+      }),
+    );
+
+    tierFutures.add(
+      orderedInstances.future.then((ordered) {
+        final bases = ordered.skip(4).take(2).toList();
+        if (bases.isEmpty) return Future<void>.value();
+        return _racePipedInstances(bases, track, stopwatch).then((found) {
+          tiers[2].addAll(found);
+        });
+      }).catchError((Object e, StackTrace st) {
+        if (kDebugMode) debugPrint('KERNL_PIPED_TIER failed: $e\n$st');
+      }),
+    );
 
     // --- Tier 3: rotating cobalt seeds ---
-    if (candidates.isEmpty) {
-      try {
-        candidates.add(await _resolveCobaltRotating(track, stopwatch));
-      } catch (e, st) {
+    tierFutures.add(
+      _resolveCobaltRotating(track, stopwatch).then((candidate) {
+        tiers[3].add(candidate);
+      }).catchError((Object e, StackTrace st) {
         _recordTiming('cobalt_fail', stopwatch.elapsed, resolver: 'cobalt');
         if (kDebugMode) debugPrint('KERNL_COBALT_FAILED: $e\n$st');
-      }
-    }
+      }),
+    );
+
+    // Keep the cold path bounded: a dead tier must not delay a working one.
+    await Future.any<void>(<Future<void>>[
+      Future.wait(tierFutures),
+      Future<void>.delayed(candidateResolveBudget),
+    ]);
+
+    final candidates = tiers.expand((tier) => tier).toList();
+    _recordTiming(
+      'tiers_resolved',
+      stopwatch.elapsed,
+      resolver: '${candidates.length} candidate(s)',
+    );
 
     if (candidates.isEmpty) {
       if (allowBusyFlow) {
@@ -1683,10 +1805,14 @@ class ExtractorService {
   /// IP-locked googlevideo URLs, expired signatures and HTML error pages
   /// instead of letting AVPlayer sit in `loading` forever.
   ///
-  /// The whole probe is bounded to 5 seconds. We read only the first chunk
-  /// (canceling the subscription immediately) so a server that ignores Range
-  /// can never stream the whole song into memory.
-  Future<void> verifyStreamUrl(String url, String source) async {
+  /// The probe is bounded by [timeout] (3 seconds by default). Only the first
+  /// chunk is read and the subscription is cancelled immediately, so a server
+  /// that ignores Range can never stream the whole song into memory.
+  Future<void> verifyStreamUrl(
+    String url,
+    String source, {
+    Duration timeout = const Duration(seconds: 3),
+  }) async {
     final uri = Uri.parse(url);
     if (uri.scheme != 'https') {
       throw ExtractionException('Refusing non-HTTPS stream: ${_safeUrl(url)}');
@@ -1698,8 +1824,7 @@ class ExtractorService {
           ...streamHeaders(source),
           'Range': 'bytes=0-1023',
         });
-      final response =
-          await _client.send(request).timeout(const Duration(seconds: 3));
+      final response = await _client.send(request).timeout(timeout);
       final statusOk = response.statusCode == 200 || response.statusCode == 206;
       final type = (response.headers['content-type'] ?? '').toLowerCase();
       final typeOk = type.isEmpty ||
@@ -1708,17 +1833,20 @@ class ExtractorService {
           type.contains('octet-stream') ||
           type.contains('mp4');
 
-      final bytes = <int>[];
+      final iterator = StreamIterator<List<int>>(response.stream);
+      List<int>? firstChunk;
       try {
-        final first = await response.stream.first.timeout(const Duration(seconds: 2));
-        bytes.addAll(first);
+        final hasChunk = await iterator.moveNext().timeout(timeout);
+        if (hasChunk) firstChunk = iterator.current;
       } on TimeoutException {
         throw ExtractionException(
           'Stream probe timed out waiting for body: ${_safeUrl(url)}',
         );
+      } finally {
+        await iterator.cancel().catchError((Object _) {});
       }
 
-      if (!statusOk || !typeOk || bytes.isEmpty) {
+      if (!statusOk || !typeOk || firstChunk == null || firstChunk.isEmpty) {
         throw ExtractionException(
           'Stream probe failed (HTTP ${response.statusCode}, '
           'content-type: ${type.isEmpty ? 'none' : type}) for ${_safeUrl(url)}',

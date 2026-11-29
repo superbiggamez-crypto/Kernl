@@ -31,9 +31,13 @@ void main() {
     print('YT_RESULTS=${yt.length}');
     expect(yt.isNotEmpty, isTrue);
 
-    final ytUrl = await extractor
-        .getStreamUrl(yt.first)
+    final candidates = await extractor
+        .resolveStreamUrlCandidates(yt.first)
         .timeout(const Duration(seconds: 25));
+    print(
+      'YT_CANDIDATE_HOSTS=${candidates.map((c) => Uri.parse(c.url).host).join(',')}',
+    );
+    final ytUrl = candidates.first.url;
     print('YT_URL_HOST=${Uri.parse(ytUrl).host}');
     expect(
       await _rangeProbe(ytUrl, extractor.streamHeaders('youtube')),

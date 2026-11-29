@@ -166,6 +166,7 @@ void main() {
         client: mockClient,
         firstBusyRetryDelay: const Duration(milliseconds: 1),
         secondBusyRetryDelay: const Duration(milliseconds: 2),
+        candidateResolveBudget: const Duration(milliseconds: 20),
       );
     });
 

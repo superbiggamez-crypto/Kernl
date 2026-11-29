@@ -9,19 +9,23 @@ playback uses a YouTube equivalent resolved through the proxy tiers below.
 
 ## Tier order
 
-Every stream is tried in this order:
+Resolution starts all tiers together (bounded to 3 seconds) so the app can
+compare real streams instead of blindly taking the first tier that answers:
 
 0. **Personal** servers you add in Settings (all types raced together).
-1. **Invidious** instances (health-raced).
-2. **Piped** instances.
+1. **Invidious** instances (four healthiest, raced).
+2. **Piped** instances (up to two).
 3. **cobalt** public seeds, rotated in order:
    - `https://cobaltapi.cjs.nz`
    - `https://api.cobalt.liubquanti.click`
    - `https://rue-cobalt.xenon.zone`
 
-A failed personal server is skipped for **2 minutes** but is never removed by
-discovery or cooldown. cobalt servers that ask for authentication are excluded
-for the lifetime of the app session.
+Every resolved URL then gets a short parallel range probe (1.2s budget). The
+fastest working stream is placed first in the candidate list; failed or slow
+probes sink behind it. Results are cached for 8 minutes so only the first play
+of a track pays this cost. A failed personal server is skipped for **2 minutes**
+but is never removed by discovery or cooldown. cobalt servers that ask for
+authentication are excluded for the lifetime of the app session.
 
 When every tier is busy, KERNL shows **“All servers are busy. Retrying…”** and
 retries in the background after **5 seconds**, then **15 seconds**. Playback's

@@ -48,6 +48,7 @@ void main() {
       client: client,
       firstBusyRetryDelay: const Duration(milliseconds: 1),
       secondBusyRetryDelay: const Duration(milliseconds: 2),
+      candidateResolveBudget: const Duration(milliseconds: 20),
     );
     addTearDown(() {
       extractor.dispose();
@@ -82,6 +83,7 @@ void main() {
       client: client,
       firstBusyRetryDelay: const Duration(milliseconds: 1),
       secondBusyRetryDelay: const Duration(milliseconds: 2),
+      candidateResolveBudget: const Duration(milliseconds: 20),
     );
     addTearDown(() {
       extractor.dispose();
@@ -109,6 +111,7 @@ void main() {
       client: client,
       firstBusyRetryDelay: const Duration(milliseconds: 100),
       secondBusyRetryDelay: const Duration(milliseconds: 120),
+      candidateResolveBudget: const Duration(milliseconds: 20),
     );
     addTearDown(() {
       extractor.dispose();

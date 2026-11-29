@@ -54,6 +54,7 @@ void main() {
       secretStore: secrets,
       firstBusyRetryDelay: const Duration(milliseconds: 1),
       secondBusyRetryDelay: const Duration(milliseconds: 2),
+      candidateResolveBudget: const Duration(milliseconds: 20),
     );
   });
 
@@ -126,7 +127,11 @@ void main() {
       }
       return http.Response('error', 500);
     });
-    final service = ExtractorService(client: rejecting, secretStore: secrets);
+    final service = ExtractorService(
+      client: rejecting,
+      secretStore: secrets,
+      candidateResolveBudget: const Duration(milliseconds: 20),
+    );
     addTearDown(() {
       service.dispose();
       rejecting.close();
