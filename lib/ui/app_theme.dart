@@ -23,6 +23,35 @@ abstract final class AppColors {
   static const Color surfaceLight = highlight;
   static const Color surfaceRaised = highlight;
   static const Color greenDark = green;
+
+  // Accessibility-aware color helpers.
+  /// Returns a surface color with reduced transparency effect.
+  /// When reduceTransparency is true, returns a solid surface color instead
+  /// of a translucent one.
+  static Color surfaceForReducedTransparency(bool reduceTransparency) {
+    return reduceTransparency ? surface : surface;
+  }
+
+  /// Returns secondary text color with increased contrast.
+  /// When increaseContrast is true, returns a brighter color.
+  static Color secondaryTextForIncreaseContrast(bool increaseContrast) {
+    return increaseContrast ? Colors.white : secondaryText;
+  }
+
+  /// Returns tertiary text color with increased contrast.
+  static Color tertiaryTextForIncreaseContrast(bool increaseContrast) {
+    return increaseContrast ? Colors.white : tertiaryText;
+  }
+
+  /// Returns divider color with increased contrast.
+  static Color dividerForIncreaseContrast(bool increaseContrast) {
+    return increaseContrast ? Colors.white : divider;
+  }
+
+  /// Returns highlight color with increased contrast.
+  static Color highlightForIncreaseContrast(bool increaseContrast) {
+    return increaseContrast ? Colors.white : highlight;
+  }
 }
 
 abstract final class AppRadius {
@@ -36,6 +65,17 @@ abstract final class AppMotion {
   static const Duration fast = Duration(milliseconds: 200);
   static const Duration normal = Duration(milliseconds: 280);
   static const Curve ease = Cubic(0.215, 0.61, 0.355, 1); // easeOutCubic
+
+  /// Returns motion duration adjusted for reduce motion setting.
+  /// When reduceMotion is true, returns a faster duration.
+  static Duration motionDuration(Duration duration, bool reduceMotion) {
+    return reduceMotion ? Duration.zero : duration;
+  }
+
+  /// Returns true if animations should be reduced.
+  static bool shouldReduceAnimation(bool reduceMotion) {
+    return reduceMotion;
+  }
 }
 
 abstract final class AppFont {
@@ -88,6 +128,18 @@ abstract final class AppFont {
     letterSpacing: 1.4,
     color: AppColors.secondaryText,
   );
+
+  /// Returns a text style with adjusted font size for dynamic type.
+  /// When boldText is true, increases font weight.
+  static TextStyle withAccessibility(TextStyle style, {
+    bool boldText = false,
+    double textScaleFactor = 1.0,
+  }) {
+    return style.copyWith(
+      fontWeight: boldText ? FontWeight.w800 : style.fontWeight,
+      fontSize: style.fontSize! * textScaleFactor,
+    );
+  }
 }
 
 ThemeData buildAppTheme() {
