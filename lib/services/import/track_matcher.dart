@@ -199,7 +199,15 @@ class TrackMatcher {
 
   Future<MatchResult> _matchOne(ImportedTrack source) async {
     final cacheKey = 'source|${source.sourceId ?? source.queryString}';
-    if (_cache.containsKey(cacheKey)) return _cache[cacheKey]!;
+    final cached = _cache[cacheKey];
+    if (cached != null) {
+      return MatchResult(
+        source: source,
+        match: cached.match,
+        score: cached.score,
+        confidence: cached.confidence,
+      );
+    }
 
     final query = '${source.primaryArtist} ${_cleanTitleForQuery(source.title)}';
 
