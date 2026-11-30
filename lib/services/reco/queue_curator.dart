@@ -157,12 +157,23 @@ class RuleBasedCurator implements QueueCurator {
       ..._taste.notInterestedTrackIds,
     };
     final seen = <String>{};
+    final seenSongs = <Track>[];
+    final previouslyHeard = <Track>[
+      context.currentTrack,
+      ...context.queue,
+      ...context.recentHistory,
+    ];
     return all.where((candidate) {
       final key = _key(candidate.track);
       if (blocked.contains(key) || !seen.add(key)) return false;
       if (_taste.isDisliked(candidate.track.id, candidate.track.source)) {
         return false;
       }
+      if (previouslyHeard.any((track) => isSameSong(track, candidate.track)) ||
+          seenSongs.any((track) => isSameSong(track, candidate.track))) {
+        return false;
+      }
+      seenSongs.add(candidate.track);
       return true;
     }).toList();
   }

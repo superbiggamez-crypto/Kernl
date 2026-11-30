@@ -10,6 +10,22 @@ import 'secure_storage.dart';
 
 enum AudioQuality { auto, high, dataSaver }
 
+class YouTubePlaylistRecommendation {
+  const YouTubePlaylistRecommendation({
+    required this.id,
+    required this.title,
+    required this.author,
+    required this.videoCount,
+    this.thumbnailUrl,
+  });
+
+  final String id;
+  final String title;
+  final String author;
+  final int videoCount;
+  final String? thumbnailUrl;
+}
+
 class ExtractionException implements Exception {
   final String message;
   const ExtractionException(this.message);
@@ -1237,16 +1253,93 @@ class ExtractorService {
   }
 
   Future<List<Track>> getRelated(Track track, {int limit = 10}) async {
-    final results =
-        await search('${track.title} ${track.artist}', source: 'youtube');
-    return results
-        .where((t) => t.id != track.id && isSongTrack(t))
-        .take(limit)
-        .toList();
+    if (track.source != 'youtube' || track.id.isEmpty || limit <= 0) {
+      return const <Track>[];
+    }
+
+    try {
+      final recommendations = await _withInstance((base) async {
+        final response = await _client
+            .get(
+              Uri.parse(
+                '$base/api/v1/videos/${Uri.encodeComponent(track.id)}',
+              ),
+              headers: _youtubeHeaders(),
+            )
+            .timeout(const Duration(seconds: 8));
+        if (response.statusCode != 200) {
+          throw ExtractionException(
+            'YouTube recommendations failed (HTTP ${response.statusCode})',
+          );
+        }
+        return parseYouTubeRecommendations(response.body);
+      }, maxInstances: 2);
+
+      final tracks = recommendations
+          .map(_trackFromYouTubeRecommendation)
+          .whereType<Track>()
+          .where(
+              (candidate) => candidate.id != track.id && isSongTrack(candidate))
+          .take(limit)
+          .toList();
+      if (tracks.isNotEmpty) return tracks;
+    } catch (_) {
+      // Fall back to an artist catalog search when recommendations are absent.
+    }
+
+    return getSameArtist(track, limit: limit);
   }
 
   Future<List<Track>> getRelatedItems(Track track, {int limit = 10}) =>
       getRelated(track, limit: limit);
+
+  Track? _trackFromYouTubeRecommendation(Map<String, dynamic> item) {
+    final id = (item['videoId'] ?? '').toString();
+    if (id.isEmpty) return null;
+    final thumbnails = item['videoThumbnails'];
+    final thumbnail = thumbnails is List && thumbnails.isNotEmpty
+        ? (thumbnails.last is Map ? thumbnails.last['url']?.toString() : null)
+        : null;
+    return Track(
+      id: id,
+      source: 'youtube',
+      title: (item['title'] ?? 'Untitled').toString(),
+      artist:
+          (item['author'] ?? item['authorName'] ?? 'Unknown artist').toString(),
+      artistId: (item['authorId'] ?? '').toString(),
+      artworkUrl: (thumbnail == null || thumbnail.isEmpty)
+          ? 'https://i.ytimg.com/vi/$id/hqdefault.jpg'
+          : thumbnail,
+      duration: Duration(seconds: _asInt(item['lengthSeconds'])),
+    );
+  }
+
+  Future<List<YouTubePlaylistRecommendation>> searchYouTubePlaylists(
+    String query, {
+    int limit = 8,
+  }) async {
+    final term = query.trim();
+    if (term.isEmpty || limit <= 0) {
+      return const <YouTubePlaylistRecommendation>[];
+    }
+    return _withInstance((base) async {
+      final uri = Uri.parse('$base/api/v1/search').replace(
+        queryParameters: <String, String>{
+          'q': term,
+          'type': 'playlist',
+        },
+      );
+      final response = await _client
+          .get(uri, headers: _youtubeHeaders())
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200) {
+        throw ExtractionException(
+          'YouTube playlist search failed (HTTP ${response.statusCode})',
+        );
+      }
+      return parseYouTubePlaylists(response.body).take(limit).toList();
+    }, maxInstances: 2);
+  }
 
   Future<List<Track>> getSameArtist(Track track, {int limit = 10}) async {
     final results = await search(track.artist, source: 'youtube');
@@ -2332,6 +2425,55 @@ List<Map<String, dynamic>> parseYouTubeSearch(String body) {
     });
   }
   return out;
+}
+
+List<Map<String, dynamic>> parseYouTubeRecommendations(String body) {
+  final decoded = jsonDecode(body);
+  if (decoded is! Map) return const <Map<String, dynamic>>[];
+  final items = decoded['recommendedVideos'];
+  if (items is! List) return const <Map<String, dynamic>>[];
+  return items
+      .whereType<Map>()
+      .map((item) {
+        return <String, dynamic>{
+          'videoId': (item['videoId'] ?? '').toString(),
+          'title': (item['title'] ?? 'Untitled').toString(),
+          'author': (item['author'] ?? item['authorName'] ?? 'Unknown artist')
+              .toString(),
+          'authorId': (item['authorId'] ?? '').toString(),
+          'lengthSeconds': _asInt(item['lengthSeconds']),
+          'videoThumbnails': item['videoThumbnails'],
+        };
+      })
+      .where((item) => (item['videoId'] as String).isNotEmpty)
+      .toList();
+}
+
+List<YouTubePlaylistRecommendation> parseYouTubePlaylists(String body) {
+  final decoded = jsonDecode(body);
+  if (decoded is! List) {
+    return const <YouTubePlaylistRecommendation>[];
+  }
+  return decoded
+      .whereType<Map>()
+      .map((item) {
+        final id = (item['playlistId'] ?? '').toString();
+        final thumbnail = (item['playlistThumbnail'] ??
+                item['thumbnail'] ??
+                item['thumbnailUrl'])
+            ?.toString();
+        return YouTubePlaylistRecommendation(
+          id: id,
+          title: (item['title'] ?? 'YouTube playlist').toString(),
+          author: (item['author'] ?? item['authorName'] ?? 'YouTube user')
+              .toString(),
+          videoCount: _asInt(item['videoCount']),
+          thumbnailUrl:
+              thumbnail == null || thumbnail.isEmpty ? null : thumbnail,
+        );
+      })
+      .where((playlist) => playlist.id.isNotEmpty)
+      .toList();
 }
 
 Map<String, dynamic> parseInvidiousVideo(String body) {

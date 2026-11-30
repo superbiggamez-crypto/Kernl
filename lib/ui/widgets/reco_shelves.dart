@@ -1,7 +1,6 @@
 // ignore_for_file: deprecated_member_use
 
 import 'dart:async';
-import 'dart:math';
 
 import 'package:flutter/material.dart';
 
@@ -13,8 +12,6 @@ import '../../services/reco/queue_curator.dart';
 import '../app_theme.dart';
 import 'shelf.dart';
 
-/// Home shelves produced by the Section I curator. Loading is deferred until
-/// after the first frame and failures simply leave a shelf out.
 class RecoShelves extends StatefulWidget {
   const RecoShelves({
     super.key,
@@ -34,27 +31,39 @@ class RecoShelves extends StatefulWidget {
 }
 
 class _RecoShelvesState extends State<RecoShelves> {
-  static const _shelves = <(String, Color)>[
-    ('Made for you', Color(0xFF1DB954)),
-    ('Radio', Color(0xFF8D67AB)),
-    ('Discover Weekly', Color(0xFFE8115B)),
-    ('Smart shuffle', Color(0xFF27856A)),
-  ];
-
-  final Map<String, List<Track>> _tracks = {};
-  final Map<String, String> _reasons = {};
+  List<Track> _recommendations = <Track>[];
+  List<YouTubePlaylistRecommendation> _playlists =
+      <YouTubePlaylistRecommendation>[];
+  Map<String, String> _reasons = <String, String>{};
+  String? _observedTrackKey;
+  int _generation = 0;
+  bool _loading = false;
 
   @override
   void initState() {
     super.initState();
+    _observedTrackKey = _trackKey(widget.player.currentTrack);
     widget.history.addListener(_reload);
+    widget.player.addListener(_onPlayerChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) => _reload());
   }
 
   @override
   void dispose() {
+    _generation++;
     widget.history.removeListener(_reload);
+    widget.player.removeListener(_onPlayerChanged);
     super.dispose();
+  }
+
+  static String? _trackKey(Track? track) =>
+      track == null ? null : '${track.source}|${track.id}';
+
+  void _onPlayerChanged() {
+    final key = _trackKey(widget.player.currentTrack);
+    if (key == _observedTrackKey) return;
+    _observedTrackKey = key;
+    _reload();
   }
 
   void _reload() {
@@ -65,78 +74,169 @@ class _RecoShelvesState extends State<RecoShelves> {
     final entries = widget.history.entries.take(30).toList();
     final recent = entries
         .map(
-          (e) => Track(
-            id: e.id,
-            source: e.source,
-            title: e.title,
-            artist: e.artist,
-            artworkUrl: e.artworkUrl,
-            duration: Duration(seconds: e.durationSeconds),
+          (entry) => Track(
+            id: entry.id,
+            source: entry.source,
+            title: entry.title,
+            artist: entry.artist,
+            artworkUrl: entry.artworkUrl,
+            duration: Duration(seconds: entry.durationSeconds),
           ),
         )
         .toList();
-    final seed = widget.player.currentTrack ?? (recent.isEmpty ? null : recent.first);
+    final seed =
+        widget.player.currentTrack ?? (recent.isEmpty ? null : recent.first);
     if (seed == null || !mounted) return;
 
-    final curator = RuleBasedCurator(widget.extractor);
-    final now = DateTime.now();
-    final random = Random(now.day);
-    final shuffled = List<Track>.from(recent)..shuffle(random);
+    final generation = ++_generation;
+    setState(() {
+      _loading = true;
+      _recommendations = <Track>[];
+      _playlists = <YouTubePlaylistRecommendation>[];
+      _reasons = <String, String>{};
+    });
 
-    for (var i = 0; i < _shelves.length; i++) {
-      final title = _shelves[i].$1;
-      final historyForShelf = i == 3 && shuffled.isNotEmpty ? shuffled : recent;
-      final context = CurationContext(
-        currentTrack: seed,
-        queue: widget.player.queue,
-        recentHistory: historyForShelf.take(10).toList(),
-        now: now,
-        timeOfDay: now.hour,
-        weekday: now.weekday - 1,
-      );
-      try {
-        final segment = await curator.nextSegment(context).timeout(
-              const Duration(seconds: 8),
+    final now = DateTime.now();
+    final context = CurationContext(
+      currentTrack: seed,
+      queue: widget.player.queue,
+      recentHistory: recent.take(10).toList(),
+      now: now,
+      timeOfDay: now.hour,
+      weekday: now.weekday - 1,
+    );
+    final curator = RuleBasedCurator(widget.extractor);
+    final recommendationsFuture = curator
+        .nextSegment(context)
+        .timeout(const Duration(seconds: 8))
+        .catchError((Object _) => null);
+    final playlistsFuture = widget.extractor
+        .searchYouTubePlaylists(
+          '${seed.displayTitle} ${seed.displayArtist} playlist',
+          limit: 6,
+        )
+        .timeout(const Duration(seconds: 8))
+        .catchError((Object _) => <YouTubePlaylistRecommendation>[]);
+
+    final results = await Future.wait<Object?>([
+      recommendationsFuture,
+      playlistsFuture,
+    ]);
+    if (!mounted || generation != _generation) return;
+
+    final segment = results[0] as CuratedSegment?;
+    final playlists = results[1] as List<YouTubePlaylistRecommendation>;
+    setState(() {
+      _recommendations = segment?.tracks ?? <Track>[];
+      _playlists = playlists;
+      _reasons = <String, String>{
+        if (segment != null)
+          for (final track in segment.tracks)
+            if (segment.reasons[track.id] != null)
+              track.id: segment.reasons[track.id]!,
+      };
+      _loading = false;
+    });
+  }
+
+  Future<void> _playPlaylist(
+    YouTubePlaylistRecommendation playlist,
+  ) async {
+    try {
+      final items = await widget.extractor
+          .resolveYouTubePlaylist(playlist.id)
+          .timeout(const Duration(seconds: 12));
+      final tracks = items
+          .map((item) {
+            final id = (item['videoId'] ?? '').toString();
+            if (id.isEmpty) return null;
+            final durationSeconds =
+                (item['durationSeconds'] as num?)?.toInt() ?? 0;
+            return Track(
+              id: id,
+              source: 'youtube',
+              title: (item['title'] ?? 'Untitled').toString(),
+              artist: (item['author'] ?? 'Unknown artist').toString(),
+              artworkUrl: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
+              duration: Duration(seconds: durationSeconds),
             );
-        if (!mounted || segment == null || segment.tracks.isEmpty) continue;
-        setState(() {
-          _tracks[title] = segment.tracks.take(8).toList();
-          for (final track in segment.tracks) {
-            final reason = segment.reasons[track.id] ?? segment.introText;
-            if (reason != null && reason.isNotEmpty) {
-              _reasons[track.id] = reason;
-            }
-          }
-        });
-      } catch (_) {
-        // A shelf is optional; leave it out instead of blocking the page.
+          })
+          .whereType<Track>()
+          .where(widget.extractor.isSongTrack)
+          .toList();
+      if (tracks.isEmpty) {
+        _showMessage('That playlist has no playable songs right now.');
+        return;
       }
+      await widget.onPlay(tracks.first, tracks);
+    } catch (_) {
+      _showMessage('Could not load that community playlist.');
     }
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final recommendationCards = _recommendations
+        .map(
+          (track) => ShelfCard(
+            artworkUrl: track.artworkUrl,
+            title: track.displayTitle,
+            subtitle: _reasons[track.id] ?? track.displayArtist,
+            accent: const Color(0xFF1DB954),
+            onTap: () => unawaited(
+              widget.onPlay(track, _recommendations),
+            ),
+          ),
+        )
+        .toList();
+    final playlistCards = _playlists
+        .map(
+          (playlist) => ShelfCard(
+            artworkUrl: playlist.thumbnailUrl,
+            title: playlist.title,
+            subtitle: playlist.videoCount > 0
+                ? '${playlist.author} · ${playlist.videoCount} songs'
+                : playlist.author,
+            accent: const Color(0xFF8D67AB),
+            onTap: () => unawaited(_playPlaylist(playlist)),
+          ),
+        )
+        .toList();
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        for (final entry in _shelves)
-          if (_tracks[entry.$1]?.isNotEmpty ?? false)
-            Shelf(
-              title: entry.$1,
-              cards: _tracks[entry.$1]!
-                  .map(
-                    (track) => ShelfCard(
-                      artworkUrl: track.artworkUrl,
-                      title: track.displayTitle,
-                      subtitle: _reasons[track.id] ?? track.displayArtist,
-                      accent: entry.$2,
-                      onTap: () => unawaited(
-                        widget.onPlay(track, _tracks[entry.$1]!),
-                      ),
-                    ),
-                  )
-                  .toList(),
+        if (recommendationCards.isNotEmpty)
+          Shelf(
+            title: 'Similar songs, different tracks',
+            cards: recommendationCards,
+          ),
+        if (playlistCards.isNotEmpty)
+          Shelf(
+            title: 'Community playlists',
+            cards: playlistCards,
+          ),
+        if (_loading && recommendationCards.isEmpty && playlistCards.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 22),
+            child: Center(
+              child: SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
             ),
+          ),
       ],
     );
   }
