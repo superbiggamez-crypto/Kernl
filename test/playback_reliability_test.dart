@@ -239,7 +239,8 @@ void main() {
     fakeExtractor.dispose();
   });
 
-  test('playNow: transitioning becomes false while audio keeps playing', () async {
+  test('playNow: transitioning becomes false while audio keeps playing',
+      () async {
     final track = _track('a');
     expect(player.transitioningInProgress, isFalse);
     expect(player.isPlaying, isFalse);
@@ -291,7 +292,8 @@ void main() {
   test('cancelling during sleep fade prevents later volume changes', () async {
     await player.playNow(_track('sleep'));
     await player.startSleepTimer(const Duration(milliseconds: 10));
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    expect(mockPlayer.volume, lessThan(1.0));
     await player.cancelSleepTimer();
 
     await Future<void>.delayed(const Duration(milliseconds: 600));
@@ -300,7 +302,8 @@ void main() {
     expect(mockPlayer.playing, isTrue);
   });
 
-  test('stopping cancels a pending sleep timer before later playback', () async {
+  test('stopping cancels a pending sleep timer before later playback',
+      () async {
     await player.playNow(_track('before-stop'));
     await player.startSleepTimer(const Duration(milliseconds: 10));
     await player.stop();

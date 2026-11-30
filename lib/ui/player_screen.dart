@@ -642,11 +642,20 @@ class _LikeButtonState extends State<_LikeButton> {
   bool? _liked;
   bool _updating = false;
   int _loadGeneration = 0;
+  late PlaylistStorage _storage;
 
   @override
   void initState() {
     super.initState();
+    _storage = context.read<PlaylistStorage>();
+    _storage.addListener(_onStorageChanged);
     _loadLikeStatus();
+  }
+
+  @override
+  void dispose() {
+    _storage.removeListener(_onStorageChanged);
+    super.dispose();
   }
 
   @override
@@ -659,10 +668,16 @@ class _LikeButtonState extends State<_LikeButton> {
     }
   }
 
+  void _onStorageChanged() {
+    if (!mounted) return;
+    setState(() => _liked = null);
+    unawaited(_loadLikeStatus());
+  }
+
   Future<void> _loadLikeStatus() async {
     final generation = ++_loadGeneration;
     try {
-      final liked = await context.read<PlaylistStorage>().isLiked(widget.track);
+      final liked = await _storage.isLiked(widget.track);
       if (!mounted || generation != _loadGeneration) return;
       setState(() => _liked = liked);
     } catch (error, stackTrace) {
@@ -685,7 +700,7 @@ class _LikeButtonState extends State<_LikeButton> {
     });
 
     try {
-      await context.read<PlaylistStorage>().setLiked(widget.track, liked);
+      await _storage.setLiked(widget.track, liked);
     } catch (error, stackTrace) {
       debugPrint('Could not update liked state: $error\n$stackTrace');
       if (mounted) {

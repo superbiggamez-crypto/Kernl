@@ -182,7 +182,7 @@ class _TrackTileState extends State<TrackTile> {
                     ],
                   )
                 : null,
-            onTap: _handleTap,
+            onTap: widget.onTap == null ? null : _handleTap,
             splashColor: Colors.transparent,
           ),
         ),

@@ -52,5 +52,6 @@ void main() {
     );
 
     expect(find.byIcon(Icons.more_vert), findsNothing);
+    expect(tester.widget<ListTile>(find.byType(ListTile)).onTap, isNull);
   });
 }

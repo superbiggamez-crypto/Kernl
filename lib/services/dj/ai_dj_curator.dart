@@ -161,11 +161,29 @@ class AiDjCurator implements QueueCurator {
             return {'ok': text.isNotEmpty};
 
           case 'set_vibe':
+            if (!explicitRequest) {
+              return {'ok': false, 'error': 'requires_explicit_request'};
+            }
+            final rawEnergy = call.arguments['energy'];
+            final energy =
+                rawEnergy is num ? rawEnergy.round().clamp(1, 10) : 5;
+            final mood = cleanText(
+              call.arguments['mood']?.toString() ?? '',
+              maxWords: 4,
+              maxChars: 30,
+            );
+            final rawTempo = call.arguments['tempo']?.toString() ?? 'same';
+            final tempo = const {'slower', 'same', 'faster'}.contains(rawTempo)
+                ? rawTempo
+                : 'same';
             final vibe = <String, dynamic>{
-              'energy': call.arguments['energy'] ?? 5,
-              'mood': call.arguments['mood']?.toString() ?? '',
-              'tempo': call.arguments['tempo']?.toString() ?? 'same',
+              'energy': energy,
+              'mood': mood,
+              'tempo': tempo,
             };
+            memory.setPreference('vibe_energy', '$energy');
+            memory.setPreference('vibe_mood', mood);
+            memory.setPreference('vibe_tempo', tempo);
             effects['vibe'] = vibe;
             return {'ok': true, 'vibe': vibe};
 
@@ -202,6 +220,23 @@ class AiDjCurator implements QueueCurator {
     final finalText = cleanText(loop.finalText ?? '');
     if (finalText.isNotEmpty) {
       effects.putIfAbsent('reply', () => finalText);
+    }
+
+    final userFacingText =
+        effects['reply']?.toString() ?? effects['say']?.toString();
+    if (explicitRequest &&
+        selected.isEmpty &&
+        ((userFacingText?.isNotEmpty ?? false) || effects['skip'] == true)) {
+      return CuratedSegment(
+        tracks: const <Track>[],
+        introText: userFacingText ?? '',
+        reasons: const <String, String>{},
+        metadata: Map.unmodifiable({
+          ...effects,
+          'usedFallback': loop.fellBack,
+          'usage': loop.usage,
+        }),
+      );
     }
 
     if (loop.fellBack || selected.isEmpty) {

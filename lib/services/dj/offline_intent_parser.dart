@@ -32,7 +32,8 @@ class OfflineIntentParser {
         query: _cleanQuery(match.group(2) ?? ''),
       );
     }
-    if (text == 'skip this artist' || text == 'skip the artist') {
+    if (RegExp(r'^skip (?:this|the) artist(?: please)?[.!?]*$')
+        .hasMatch(text)) {
       return const ParsedDjIntent(OfflineDjIntent.blockArtist);
     }
     final namedArtist =
@@ -50,18 +51,9 @@ class OfflineIntentParser {
         query: _cleanQuery(artist.group(1) ?? ''),
       );
     }
-    if (const {
-      'skip',
-      'skip it',
-      'skip this',
-      'skip this song',
-      'skip this track',
-      'skip current',
-      'skip current song',
-      'next',
-      'next song',
-      'next track',
-    }.contains(text)) {
+    if (RegExp(
+      r'^(?:skip(?:\s+(?:it|this|that|current|(?:this|the|current)\s+(?:song|track)))?|next(?:\s+(?:song|track))?)(?:\s+(?:please|now))?[.!?]*$',
+    ).hasMatch(text)) {
       return const ParsedDjIntent(OfflineDjIntent.skip);
     }
     if (text.contains('more like this') || text.contains('similar')) {

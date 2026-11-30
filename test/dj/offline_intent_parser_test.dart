@@ -31,4 +31,12 @@ void main() {
     expect(result.query, isEmpty);
     expect(parser.parse('skip artist Drake').query, 'drake');
   });
+
+  test('recognizes polite track-skip phrasing without matching artist skips',
+      () {
+    expect(parser.parse('skip this song please').intent, OfflineDjIntent.skip);
+    expect(parser.parse('next song please').intent, OfflineDjIntent.skip);
+    expect(parser.parse('skip this artist please').intent,
+        OfflineDjIntent.blockArtist);
+  });
 }

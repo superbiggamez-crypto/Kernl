@@ -119,6 +119,17 @@ NimToolCall _skipCall() => const NimToolCall(
       arguments: {'reason': 'The listener asked to skip.'},
     );
 
+NimToolCall _setVibeCall({
+  Object? energy = 8,
+  String mood = 'focused and energetic',
+  String tempo = 'faster',
+}) =>
+    NimToolCall(
+      id: 'call_vibe',
+      name: 'set_vibe',
+      arguments: {'energy': energy, 'mood': mood, 'tempo': tempo},
+    );
+
 DjCurationContext _context({
   required List<CandidateTrack> candidates,
   List<String> recentIds = const [],
@@ -282,7 +293,7 @@ void main() {
     expect(segment?.metadata['usedFallback'], isTrue);
   });
 
-  test('preserves an authorized skip action when using fallback tracks',
+  test('keeps an authorized skip trackless instead of queuing fallback tracks',
       () async {
     final segment = await curatorFor(
       _FakeNim(NimToolLoopResult(toolCalls: [_skipCall()])),
@@ -292,7 +303,8 @@ void main() {
 
     expect(segment, isNotNull);
     expect(segment!.metadata['skip'], isTrue);
-    expect(segment.metadata['usedFallback'], isTrue);
+    expect(segment.tracks, isEmpty);
+    expect(segment.metadata['usedFallback'], isFalse);
   });
 
   test('does not interpret skip this artist as skipping the current track',
@@ -319,6 +331,58 @@ void main() {
     expect(segment, isNotNull);
     expect(segment!.metadata['reply'], 'That song is by the current artist.');
     expect(segment.introText, 'That song is by the current artist.');
+  });
+
+  test('keeps explicit text-only replies from queuing unrelated fallback music',
+      () async {
+    final segment = await curatorFor(
+      _FakeNim(
+          NimToolLoopResult(finalText: 'That song is by the current artist.')),
+    ).nextSegment(_context(
+      candidates: const [],
+      userMessage: 'Who is singing this song?',
+    ));
+
+    expect(segment, isNotNull);
+    expect(segment!.tracks, isEmpty);
+    expect(segment.metadata['reply'], 'That song is by the current artist.');
+  });
+
+  test('persists a validated vibe only for an explicit listener request',
+      () async {
+    final memory = DjMemory();
+    final explicit = await AiDjCurator(
+      extractor: ExtractorService(client: FakeHttpClient(const [])),
+      nim: _FakeNim(NimToolLoopResult(
+        toolCalls: [_setVibeCall(energy: 20, tempo: 'rapid')],
+      )),
+      config: DjConfig(),
+      memory: memory,
+      fallback: _FakeFallback(),
+    ).nextSegment(_context(
+      candidates: const [],
+      userMessage: 'Make the next set more energetic.',
+    ));
+
+    expect(explicit!.metadata['vibe'], {
+      'energy': 10,
+      'mood': 'focused and energetic',
+      'tempo': 'same',
+    });
+    expect(memory.sessionPreferences['vibe_energy'], '10');
+    expect(memory.sessionPreferences['vibe_mood'], 'focused and energetic');
+    expect(memory.sessionPreferences['vibe_tempo'], 'same');
+
+    final automaticMemory = DjMemory();
+    await AiDjCurator(
+      extractor: ExtractorService(client: FakeHttpClient(const [])),
+      nim: _FakeNim(NimToolLoopResult(toolCalls: [_setVibeCall()])),
+      config: DjConfig(),
+      memory: automaticMemory,
+      fallback: _FakeFallback(),
+    ).nextSegment(_context(candidates: const []));
+
+    expect(automaticMemory.sessionPreferences, isEmpty);
   });
 
   test('cleanText caps two sentences and thirty words', () {

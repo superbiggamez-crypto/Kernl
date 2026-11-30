@@ -84,6 +84,7 @@ class DjController extends ChangeNotifier {
   Track? _lastPlayerTrack;
   StreamSubscription<double>? _voiceProgressSub;
   bool _chatInFlight = false;
+  Future<void>? _automaticRefillTask;
 
   DjState get state => _state;
   String get status => _status;
@@ -227,6 +228,8 @@ class DjController extends ChangeNotifier {
     _chatInFlight = true;
     notifyListeners();
     try {
+      final refill = _automaticRefillTask;
+      if (refill != null) await refill;
       await _sendChatMessage(text);
     } catch (error) {
       _logFailure('CHAT', error);
@@ -241,6 +244,9 @@ class DjController extends ChangeNotifier {
     } finally {
       _chatInFlight = false;
       notifyListeners();
+      if (isOn && _buffer.length < 3) {
+        unawaited(_refillAutomatic());
+      }
     }
   }
 
@@ -249,7 +255,8 @@ class DjController extends ChangeNotifier {
     notifyListeners();
 
     final intent = const OfflineIntentParser().parse(text);
-    if (intent.intent == OfflineDjIntent.blockArtist) {
+    if (intent.intent == OfflineDjIntent.blockArtist ||
+        intent.intent == OfflineDjIntent.skip) {
       await _handleOfflineIntent(text);
       return;
     }
@@ -416,7 +423,8 @@ class DjController extends ChangeNotifier {
     memory.addAssistantMessage(clean);
     if (config.voiceEnabled) await _speak(clean, shortOnly: true);
     await memory.save();
-    _setState(DjState.offline, 'Offline DJ');
+    final targetState = secrets.hasKey ? DjState.live : DjState.offline;
+    _setState(targetState, secrets.hasKey ? 'Live' : 'Offline DJ');
   }
 
   /// Queues up to [limit] locally searched matches, respecting the session's
@@ -471,6 +479,12 @@ class DjController extends ChangeNotifier {
   }
 
   Future<void> _refillAutomatic({bool force = false}) async {
+    if (_chatInFlight) return;
+    final activeRefill = _automaticRefillTask;
+    if (activeRefill != null) {
+      await activeRefill;
+      return;
+    }
     if (!force) {
       if (!isOn) return;
       if (_lastAutomaticCall != null &&
@@ -484,6 +498,18 @@ class DjController extends ChangeNotifier {
 
     _lastAutomaticCall = DateTime.now();
     _recordCall();
+    final task = _performAutomaticRefill();
+    _automaticRefillTask = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_automaticRefillTask, task)) {
+        _automaticRefillTask = null;
+      }
+    }
+  }
+
+  Future<void> _performAutomaticRefill() async {
     _setState(DjState.thinking, 'Picking your next songs…');
     try {
       final seed = _seedTrack();

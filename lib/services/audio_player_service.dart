@@ -290,6 +290,8 @@ class AudioPlayerService extends ChangeNotifier {
   Completer<void>? _readyCompleter;
   Timer? _sleepTimer;
   int _sleepTimerGeneration = 0;
+  Future<void>? _sleepFadeTask;
+  double? _sleepFadeStartVolume;
 
   static const String _testStreamUrl =
       'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3';
@@ -940,31 +942,49 @@ class AudioPlayerService extends ChangeNotifier {
   /// Starts a sleep timer that fades out playback over 10 seconds and then stops.
   /// Passing Duration.zero cancels any existing sleep timer.
   Future<void> startSleepTimer(Duration duration) async {
-    final generation = ++_sleepTimerGeneration;
-    _sleepTimer?.cancel();
-    _sleepTimer = null;
+    await cancelSleepTimer();
     if (duration <= Duration.zero) return;
+
+    final generation = ++_sleepTimerGeneration;
     _sleepTimer = Timer(duration, () async {
       if (generation != _sleepTimerGeneration) return;
       _sleepTimer = null;
-      if (_transitioning) {
-        await _settleDjTransition(keepIncoming: _djMetadataSwitched);
-      }
-      if (generation != _sleepTimerGeneration) return;
-      // Fade out over 10 seconds, then stop.
-      final steps = 20;
-      final stepDuration = Duration(seconds: 10) ~/ steps;
-      final startVolume = _player.volume;
-      for (int i = 1; i <= steps; i++) {
-        await Future.delayed(stepDuration);
-        if (generation != _sleepTimerGeneration) return;
-        await _player.setVolume(startVolume * (1.0 - i / steps));
-      }
-      if (generation != _sleepTimerGeneration) return;
-      await _player.setVolume(0);
-      if (generation != _sleepTimerGeneration) return;
-      await stop();
+      final fadeTask = _runSleepFade(generation);
+      _sleepFadeTask = fadeTask;
+      unawaited(fadeTask.then<void>(
+        (_) {
+          if (identical(_sleepFadeTask, fadeTask)) _sleepFadeTask = null;
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          _logError('SLEEP_FADE', error, stackTrace);
+          if (identical(_sleepFadeTask, fadeTask)) _sleepFadeTask = null;
+        },
+      ));
     });
+  }
+
+  Future<void> _runSleepFade(int generation) async {
+    if (_transitioning) {
+      await _settleDjTransition(keepIncoming: _djMetadataSwitched);
+    }
+    if (generation != _sleepTimerGeneration) return;
+
+    final startVolume = _player.volume;
+    _sleepFadeStartVolume = startVolume;
+    // Fade out over 10 seconds, then stop.
+    const steps = 20;
+    final stepDuration = const Duration(seconds: 10) ~/ steps;
+    for (var i = 1; i <= steps; i++) {
+      await Future<void>.delayed(stepDuration);
+      if (generation != _sleepTimerGeneration) return;
+      await _player.setVolume(startVolume * (1.0 - i / steps));
+    }
+    if (generation != _sleepTimerGeneration) return;
+    await _player.setVolume(0);
+    if (generation != _sleepTimerGeneration) return;
+    _sleepFadeStartVolume = null;
+    _sleepFadeTask = null;
+    await stop();
   }
 
   /// Cancels any active sleep timer.
@@ -972,6 +992,18 @@ class AudioPlayerService extends ChangeNotifier {
     _sleepTimerGeneration++;
     _sleepTimer?.cancel();
     _sleepTimer = null;
+    final fadeTask = _sleepFadeTask;
+    final restoreVolume = _sleepFadeStartVolume;
+    try {
+      if (fadeTask != null) await fadeTask;
+    } finally {
+      if (restoreVolume != null) {
+        await _player.setVolume(restoreVolume);
+        if (_sleepFadeStartVolume == restoreVolume) {
+          _sleepFadeStartVolume = null;
+        }
+      }
+    }
   }
 
   Future<void> stop() async {
