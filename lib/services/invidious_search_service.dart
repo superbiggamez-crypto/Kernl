@@ -1,8 +1,8 @@
 /// Instant Invidious search with cancellation and an LRU query cache.
 ///
-/// Uses [InstanceManager.executeWithFailover] so a dead mirror never stalls
-/// the search bar. Each new query cancels the previous in-flight request, and
-/// recent queries are cached in memory for instant repeat searches.
+/// Uses [MultiTierInstanceManager.executeWithFailover] so a dead mirror never
+/// stalls the search bar. Each new query cancels the previous in-flight
+/// request, and recent queries are cached in memory for instant repeat searches.
 library kernl.invidious_search_service;
 
 import 'dart:collection';
@@ -19,7 +19,7 @@ const int _maxCachedQueries = 50;
 class InvidiousSearchService {
   InvidiousSearchService(this._instanceManager);
 
-  final InstanceManager _instanceManager;
+  final MultiTierInstanceManager _instanceManager;
 
   final LinkedHashMap<String, List<Track>> _cache = LinkedHashMap<String, List<Track>>();
   CancelToken? _activeToken;
@@ -63,6 +63,7 @@ class InvidiousSearchService {
               .where((track) => track.id.isNotEmpty)
               .toList();
         },
+        tier: InstanceTier.invidious,
         cancelToken: token,
       );
 

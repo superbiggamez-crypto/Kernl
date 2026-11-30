@@ -20,6 +20,7 @@ import 'services/dj/dj_secret_service.dart';
 import 'services/extractor_service.dart';
 import 'services/instance_manager.dart';
 import 'services/invidious_search_service.dart';
+import 'services/stream_resolver_service.dart';
 import 'services/features/features.dart';
 import 'services/history_manager.dart';
 import 'services/import/import_service.dart';
@@ -59,12 +60,14 @@ Future<void> main() async {
   final extractor = ExtractorService();
   await extractor.loadSettings();
 
-  // Rank and persist Invidious mirrors before the first search so the fastest
-  // mirror is used with zero extra registry latency.
-  final instanceManager = InstanceManager.instance;
+  // Rank and persist Invidious/Piped/Cobalt mirrors before the first search
+  // so the fastest mirror is used with zero extra registry latency.
+  final instanceManager = MultiTierInstanceManager.instance;
   instanceManager.init();
   await instanceManager.initFromPreferences();
   final invidiousSearch = InvidiousSearchService(instanceManager);
+  final streamResolver = StreamResolverService(instanceManager, extractor);
+  await streamResolver.init();
 
   // Copy the bundled Kernl logo to app documents so it can be used as
   // lock-screen artwork when a track has no artwork.
@@ -133,8 +136,9 @@ Future<void> main() async {
         Provider<TempFileManager>.value(value: tempFiles),
         Provider<PlaylistStorage>.value(value: storage),
         Provider<ImportService>.value(value: importService),
-        Provider<InstanceManager>.value(value: instanceManager),
+        Provider<MultiTierInstanceManager>.value(value: instanceManager),
         Provider<InvidiousSearchService>.value(value: invidiousSearch),
+        Provider<StreamResolverService>.value(value: streamResolver),
         ChangeNotifierProvider<AudioPlayerService>.value(value: player),
         ChangeNotifierProvider<DjConfig>.value(value: djConfig),
         ChangeNotifierProvider<DjController>.value(value: dj),

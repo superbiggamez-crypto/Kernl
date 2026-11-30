@@ -63,52 +63,52 @@ void main() {
     });
   });
 
-  group('InstanceManager failover rotation', () {
+  group('MultiTierInstanceManager failover rotation', () {
     test('seeds are tried first and ranked list is available', () {
-      final mgr = InstanceManager.instance;
+      final mgr = MultiTierInstanceManager.instance;
       mgr.resetForTest();
       mgr.init();
 
-      final available = mgr.availableInstances;
+      final available = mgr.availableInvidious;
       expect(available, isNotEmpty);
       // Seeds lead the list.
       expect(available.first, kSeedInvidiousMirrors.first);
     });
 
     test('reportFailure demotes a mirror to the end', () {
-      final mgr = InstanceManager.instance;
+      final mgr = MultiTierInstanceManager.instance;
       mgr.resetForTest();
 
       final base = 'https://inv.test';
-      mgr.setRankedForTest(<String>[base, 'https://seed.test']);
+      mgr.setRankedForTest(InstanceTier.invidious, <String>[base, 'https://seed.test']);
 
       mgr.reportFailure(base);
 
       // Demoted to the end of the ranked list (and cooled down, so excluded
-      // from availableInstances).
-      expect(mgr.rankedInstances.last, base);
+      // from availableInvidious).
+      expect(mgr.rankedInvidious.last, base);
     });
 
-    test('cooled-down mirror is excluded from availableInstances', () {
-      final mgr = InstanceManager.instance;
+    test('cooled-down mirror is excluded from availableInvidious', () {
+      final mgr = MultiTierInstanceManager.instance;
       mgr.resetForTest();
 
       final base = 'https://inv.cool';
-      mgr.setRankedForTest(<String>[base, 'https://seed.test']);
+      mgr.setRankedForTest(InstanceTier.invidious, <String>[base, 'https://seed.test']);
       mgr.setCooldownForTest(base, DateTime.now().add(const Duration(seconds: 30)));
 
-      expect(mgr.availableInstances, isNot(contains(base)));
+      expect(mgr.availableInvidious, isNot(contains(base)));
     });
 
     test('cooldown expiry restores mirror to available', () {
-      final mgr = InstanceManager.instance;
+      final mgr = MultiTierInstanceManager.instance;
       mgr.resetForTest();
 
       final base = 'https://inv.expired';
-      mgr.setRankedForTest(<String>[base, 'https://seed.test']);
+      mgr.setRankedForTest(InstanceTier.invidious, <String>[base, 'https://seed.test']);
       mgr.setCooldownForTest(base, DateTime.now().subtract(const Duration(seconds: 1)));
 
-      expect(mgr.availableInstances, contains(base));
+      expect(mgr.availableInvidious, contains(base));
     });
   });
 }

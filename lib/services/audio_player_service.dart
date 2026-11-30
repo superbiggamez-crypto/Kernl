@@ -81,8 +81,16 @@ class _RealAudioPlayer implements AudioPlayerLike {
   final AudioPlayer _delegate = AudioPlayer(
     audioLoadConfiguration: const AudioLoadConfiguration(
       darwinLoadControl: DarwinLoadControl(
+        // Start immediately instead of waiting for a full buffer (iOS default
+        // is true, which adds 500ms–2s of pre-buffer before first sound).
         automaticallyWaitsToMinimizeStalling: false,
-        preferredForwardBufferDuration: Duration(seconds: 8),
+        // Small forward buffer: start fast, accept occasional re-buffer on weak
+        // networks. iOS may not honor this exactly (known just_audio #877), but
+        // it signals the intent.
+        preferredForwardBufferDuration: Duration(seconds: 2),
+        // Cap at 128kbps AAC-LC — iOS hardware-decodes AAC natively, and a
+        // lower bitrate fetches the first chunk sooner.
+        preferredPeakBitRate: 128000,
       ),
     ),
   );

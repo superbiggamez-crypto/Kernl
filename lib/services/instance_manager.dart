@@ -1,10 +1,10 @@
-/// Sub-second Invidious instance racer with circuit-breaking failover.
+/// Unified multi-tier instance manager for sub-second search and stream resolution.
 ///
-/// Keeps a persistent Dio client (HTTP keep-alive, max 6 connections per host)
-/// so repeated searches and stream probes reuse TLS connections. Known fast
-/// mirrors are seeded as instant zero-wait defaults; [api.invidious.io/instances.json]
-/// is then fetched asynchronously and healthy HTTPS mirrors are benchmarked in
-/// parallel against /api/v1/stats.
+/// Owns a single persistent Dio client (HTTP keep-alive, max 6 connections per
+/// host) shared across all metadata requests so TLS/TCP connections are reused.
+/// Manages three tiers — Invidious, Piped, Cobalt — with circuit-breaking
+/// failover: a failed instance is demoted + cooled down and the next fastest
+/// instance is tried immediately.
 library kernl.instance_manager;
 
 import 'dart:async';
@@ -16,40 +16,65 @@ const String _rankedInstancesKey = 'kernl_ranked_instances';
 const Duration _statsTimeout = Duration(milliseconds: 1500);
 const Duration _instanceCooldown = Duration(seconds: 30);
 
-/// Hardcoded known-fast HTTPS Invidious mirrors. These are tried immediately
-/// at startup, before the registry fetch completes, so search never waits on
-/// instances.json for the first query.
+/// Hardcoded known-fast HTTPS Invidious mirrors. Tried immediately before the
+/// registry fetch completes so search never waits on instances.json.
 const List<String> kSeedInvidiousMirrors = <String>[
-  'https://inv.nadeko.net',
-  'https://invidious.nerdvpn.de',
-  'https://yt.chocolatemoo53.com',
-  'https://invidious.f5.si',
   'https://yewtu.be',
+  'https://tube.connect.cafe',
+  'https://invidious.nerdvpn.de',
+  'https://inv.nadeko.net',
+  'https://invidious.f5.si',
 ];
 
-class InstanceManager {
-  InstanceManager._();
+/// Hardcoded known-fast HTTPS Piped mirrors. More surviving public instances
+/// than Invidious in 2026; Piped proxies streams so no Google request leaves
+/// the client.
+const List<String> kSeedPipedMirrors = <String>[
+  'https://piped.video',
+  'https://api.piped.video',
+  'https://piped.kavin.rocks',
+  'https://piped.adminforge.de',
+  'https://piped.mint.lgbt',
+  'https://piped.e4v5.com',
+];
 
-  static final InstanceManager instance = InstanceManager._();
+/// Hardcoded known-fast HTTPS Cobalt mirrors (from cobalt.directory).
+const List<String> kSeedCobaltMirrors = <String>[
+  'https://cobaltapi.cjs.nz',
+  'https://api.cobalt.liubquanti.click',
+  'https://rue-cobalt.xenon.zone',
+  'https://cobalt.eversiege.network',
+  'https://cobalt.tame.gg',
+  'https://capi.3kh0.net',
+];
+
+enum InstanceTier { invidious, piped, cobalt }
+
+class MultiTierInstanceManager {
+  MultiTierInstanceManager._();
+
+  static final MultiTierInstanceManager instance = MultiTierInstanceManager._();
 
   late final Dio _dio;
   bool _disposed = false;
 
-  /// Ranked working mirrors, fastest first. Seeded mirrors lead until the
-  /// registry benchmark replaces them.
-  List<String> _ranked = List<String>.from(kSeedInvidiousMirrors);
+  /// Ranked working mirrors per tier, fastest first.
+  final Map<InstanceTier, List<String>> _ranked = {
+    InstanceTier.invidious: List<String>.from(kSeedInvidiousMirrors),
+    InstanceTier.piped: List<String>.from(kSeedPipedMirrors),
+    InstanceTier.cobalt: List<String>.from(kSeedCobaltMirrors),
+  };
 
-  /// Mirrors currently in a short cooldown after a failure/timeout.
+  /// Mirrors currently cooling down after a failure/timeout.
   final Map<String, DateTime> _cooldowns = <String, DateTime>{};
 
   bool _refreshing = false;
   Future<void>? _refreshPromise;
 
   void init() {
-    // Dio reuses the platform HttpClient's persistent keep-alive connections.
-    // maxConnectionsPerHost is set on the shared client below through the
-    // Dio adapter when the platform adapter exposes it; the timeouts below
-    // bound every TLS/TCP handshake and read.
+    // Single shared Dio with persistent keep-alive connections reused across
+    // every metadata request so repeated searches/streams skip TLS handshakes.
+    // Dart's HttpClient pools connections by default (max 6 per host, 15s idle).
     _dio = Dio(BaseOptions(
       connectTimeout: const Duration(milliseconds: 1500),
       sendTimeout: const Duration(milliseconds: 2500),
@@ -64,63 +89,71 @@ class InstanceManager {
         'Referer': 'https://www.youtube.com/',
       },
     ));
+    // Keep-alive connection pooling is handled by Dart's HttpClient by
+    // default; the shared Dio instance reuses it across all requests.
   }
 
   Dio get dio => _dio;
 
-  /// Returns the current fastest healthy mirror, or the first seed if none is
-  /// ranked yet. Callers should still use [executeWithFailover] so a single
-  /// dead mirror never fails a search.
-  String get fastestInstance {
-    final available = _availableInstances();
-    return available.isNotEmpty ? available.first : kSeedInvidiousMirrors.first;
-  }
-
-  /// All ranked mirrors that are not currently cooling down, fastest first.
-  List<String> get availableInstances => _availableInstances();
-
-  List<String> _availableInstances() {
+  List<String> _availableInstances(InstanceTier tier) {
     final now = DateTime.now();
-    return _ranked.where((base) {
-      final until = _cooldowns[base];
-      return until == null || now.isAfter(until);
-    }).toList();
+    return _ranked[tier]!
+        .where((base) {
+          final until = _cooldowns[base];
+          return until == null || now.isAfter(until);
+        })
+        .toList();
   }
 
   /// Test hooks — expose/control ranking and cooldowns deterministically.
-  List<String> get rankedInstances => List.unmodifiable(_ranked);
+  List<String> get rankedInvidious => List.unmodifiable(_ranked[InstanceTier.invidious]!);
+  List<String> get rankedPiped => List.unmodifiable(_ranked[InstanceTier.piped]!);
+  List<String> get rankedCobalt => List.unmodifiable(_ranked[InstanceTier.cobalt]!);
+
+  List<String> get availableInvidious => _availableInstances(InstanceTier.invidious);
+  List<String> get availablePiped => _availableInstances(InstanceTier.piped);
+  List<String> get availableCobalt => _availableInstances(InstanceTier.cobalt);
 
   void resetForTest() {
-    _ranked = List<String>.from(kSeedInvidiousMirrors);
+    _ranked[InstanceTier.invidious] = List<String>.from(kSeedInvidiousMirrors);
+    _ranked[InstanceTier.piped] = List<String>.from(kSeedPipedMirrors);
+    _ranked[InstanceTier.cobalt] = List<String>.from(kSeedCobaltMirrors);
     _cooldowns.clear();
   }
 
-  void setRankedForTest(List<String> ranked) {
-    _ranked = List<String>.from(ranked);
+  void setRankedForTest(InstanceTier tier, List<String> ranked) {
+    _ranked[tier] = List<String>.from(ranked);
   }
 
   void setCooldownForTest(String url, DateTime until) {
     _cooldowns[url.trim().replaceAll(RegExp(r'/+$'), '')] = until;
   }
 
-  /// Mark [baseUrl] as failed: move it to the end of the ranked list and cool
-  /// it down so the next failover attempt tries a different mirror first.
+  /// Mark [baseUrl] as failed: move it to the end of its tier list and cool it
+  /// down so the next failover attempt tries a different instance first.
   void reportFailure(String baseUrl) {
     final normalized = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-    _ranked.remove(normalized);
-    _ranked.add(normalized);
     _cooldowns[normalized] = DateTime.now().add(_instanceCooldown);
+    for (final tier in InstanceTier.values) {
+      final list = _ranked[tier]!;
+      if (list.remove(normalized)) {
+        list.add(normalized);
+        break;
+      }
+    }
     unawaited(_persist());
   }
 
-  /// Load the persisted ranked list, then start an asynchronous registry
+  /// Load the persisted ranked lists, then start an asynchronous registry
   /// refresh. Safe to call from main before the first frame.
   Future<void> initFromPreferences() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final json = prefs.getStringList(_rankedInstancesKey);
-      if (json != null && json.isNotEmpty) {
-        _ranked = List<String>.from(json);
+      for (final tier in InstanceTier.values) {
+        final json = prefs.getStringList('${_rankedInstancesKey}_${tier.index}');
+        if (json != null && json.isNotEmpty) {
+          _ranked[tier] = List<String>.from(json);
+        }
       }
     } catch (_) {
       // SharedPreferences may be unavailable in tests.
@@ -140,8 +173,7 @@ class InstanceManager {
     final completer = Completer<void>();
     _refreshPromise = completer.future;
     try {
-      final candidates = <String>{...kSeedInvidiousMirrors, ..._ranked};
-
+      // Invidious registry.
       try {
         final response = await _dio.get(
           'https://api.invidious.io/instances.json?sort_by=health',
@@ -149,6 +181,7 @@ class InstanceManager {
         if (response.statusCode == 200) {
           final decoded = response.data;
           if (decoded is List) {
+            final fresh = <String>[];
             for (final entry in decoded) {
               if (entry is! List || entry.length < 2 || entry[1] is! Map) {
                 continue;
@@ -160,40 +193,43 @@ class InstanceManager {
               if (info['api'] == true &&
                   (info['type'] ?? '').toString() == 'https' &&
                   uri.isNotEmpty &&
-                  !down) {
-                candidates.add(uri);
+                  !down &&
+                  !fresh.contains(uri)) {
+                fresh.add(uri);
               }
             }
+            _ranked[InstanceTier.invidious] = [
+              ...fresh,
+              ..._ranked[InstanceTier.invidious]!.where((b) => !fresh.contains(b)),
+            ];
           }
         }
       } catch (_) {
         // Keep the last known-good/seeded mirrors when the registry is down.
       }
 
-      final measured = <MapEntry<String, Duration>>[];
-      await Future.wait(candidates.toList().map((base) async {
-        final stopwatch = Stopwatch()..start();
-        try {
-          await _dio.get('$base/api/v1/stats').timeout(_statsTimeout);
-          measured.add(MapEntry(base, stopwatch.elapsed));
-        } catch (_) {
-          // Dead or slow mirror: keep it demoted at the end.
-        }
-      }));
-
-      measured.sort((a, b) => a.value.compareTo(b.value));
-      final working = measured.map((e) => e.key).toList();
-
-      // Keep any previously ranked mirrors that didn't answer /stats this
-      // round behind the newly measured ones, then seeds last as fallback.
-      final deduped = <String>{}
-        ..addAll(working)
-        ..addAll(_ranked.where((b) => !working.contains(b)))
-        ..addAll(kSeedInvidiousMirrors.where((b) => !working.contains(b)));
-      _ranked = deduped.toList();
-      _ranked = _ranked
-          .where((b) => _cooldowns[b] == null || DateTime.now().isAfter(_cooldowns[b]!))
-          .toList();
+      // Benchmark /api/v1/stats in parallel for each tier.
+      for (final tier in InstanceTier.values) {
+        final candidates = List<String>.from(_ranked[tier]!);
+        final measured = <MapEntry<String, Duration>>[];
+        await Future.wait(candidates.map((base) async {
+          final path = tier == InstanceTier.cobalt ? '/' : '/api/v1/stats';
+          final stopwatch = Stopwatch()..start();
+          try {
+            await _dio.get('$base$path').timeout(_statsTimeout);
+            measured.add(MapEntry(base, stopwatch.elapsed));
+          } catch (_) {
+            // Dead or slow instance: keep demoted.
+          }
+        }));
+        measured.sort((a, b) => a.value.compareTo(b.value));
+        final working = measured.map((e) => e.key).toList();
+        final deduped = <String>{}
+          ..addAll(working)
+          ..addAll(_ranked[tier]!.where((b) => !working.contains(b)));
+        _ranked[tier] = deduped.toList()
+          ..where((b) => _cooldowns[b] == null || DateTime.now().isAfter(_cooldowns[b]!));
+      }
 
       await _persist();
     } finally {
@@ -202,15 +238,17 @@ class InstanceManager {
     }
   }
 
-  /// Run [task] against ranked mirrors, retrying on the next fastest mirror on
-  /// timeout or HTTP error. A cancelled request stops immediately.
+  /// Run [task] against ranked instances of [tier], retrying on the next
+  /// fastest instance on timeout or HTTP error. A cancelled request stops
+  /// immediately.
   Future<T> executeWithFailover<T>(
     Future<T> Function(String baseUrl) task, {
+    required InstanceTier tier,
     CancelToken? cancelToken,
   }) async {
-    final bases = _availableInstances();
+    final bases = _availableInstances(tier);
     if (bases.isEmpty) {
-      throw StateError('No Invidious instances are available.');
+      throw StateError('No ${tier.name} instances are available.');
     }
 
     Object? lastError;
@@ -232,13 +270,18 @@ class InstanceManager {
         lastError = e is Exception ? e : Exception(e.toString());
       }
     }
-    throw lastError ?? StateError('All Invidious mirrors failed.');
+    throw lastError ?? StateError('All ${tier.name} instances failed.');
   }
 
   Future<void> _persist() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_rankedInstancesKey, _ranked);
+      for (final tier in InstanceTier.values) {
+        await prefs.setStringList(
+          '${_rankedInstancesKey}_${tier.index}',
+          _ranked[tier]!,
+        );
+      }
     } catch (_) {
       // Ignore in test/preview environments.
     }
