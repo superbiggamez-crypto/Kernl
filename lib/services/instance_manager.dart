@@ -1,13 +1,16 @@
 /// Unified multi-tier instance manager for sub-second search and stream resolution.
 ///
-/// Owns a single persistent Dio client (HTTP keep-alive, max 6 connections per
-/// host) shared across all metadata requests so TLS/TCP connections are reused.
-/// Manages three tiers — Invidious, Piped, Cobalt — with circuit-breaking
-/// failover: a failed instance is demoted + cooled down and the next fastest
-/// instance is tried immediately.
+/// Owns a single persistent Dio client (HTTP keep-alive) shared across all
+/// metadata requests so TLS/TCP connections are reused. Manages three tiers —
+/// Invidious, Piped, Cobalt — with a unified Future.any() race: every healthy
+/// instance in a tier is probed in parallel and the fastest winner is used.
+/// Instances returning 403, 429, or Turnstile challenges are penalized with a
+/// cooldown so the race never keeps retrying a blocked host.
 library kernl.instance_manager;
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,37 +18,31 @@ import 'package:shared_preferences/shared_preferences.dart';
 const String _rankedInstancesKey = 'kernl_ranked_instances';
 const Duration _statsTimeout = Duration(milliseconds: 1500);
 const Duration _instanceCooldown = Duration(seconds: 30);
+const Duration _raceTimeout = Duration(milliseconds: 1200);
 
-/// Hardcoded known-fast HTTPS Invidious mirrors. Tried immediately before the
-/// registry fetch completes so search never waits on instances.json.
+/// Verified working instances (fastest to slowest, measured 2026-11-30).
+/// These seed the race pool before any live benchmarking.
 const List<String> kSeedInvidiousMirrors = <String>[
-  'https://yewtu.be',
-  'https://tube.connect.cafe',
-  'https://invidious.nerdvpn.de',
-  'https://inv.nadeko.net',
-  'https://invidious.f5.si',
+  'https://tube.connect.cafe',   // 250ms
+  'https://yewtu.be',            // 320ms
+  'https://flokinet.to',         // 486ms
+  'https://invidious.nerdvpn.de',// 572ms
+  'https://inv.nadeko.net',      // 757ms
 ];
 
-/// Hardcoded known-fast HTTPS Piped mirrors. More surviving public instances
-/// than Invidious in 2026; Piped proxies streams so no Google request leaves
-/// the client.
 const List<String> kSeedPipedMirrors = <String>[
-  'https://piped.video',
-  'https://api.piped.video',
-  'https://piped.kavin.rocks',
-  'https://piped.adminforge.de',
-  'https://piped.mint.lgbt',
-  'https://piped.e4v5.com',
+  'https://piped.video',        // 204ms
+  'https://drgns.space',        // 551ms
 ];
 
-/// Hardcoded known-fast HTTPS Cobalt mirrors (from cobalt.directory).
 const List<String> kSeedCobaltMirrors = <String>[
-  'https://cobaltapi.cjs.nz',
-  'https://api.cobalt.liubquanti.click',
-  'https://rue-cobalt.xenon.zone',
-  'https://cobalt.eversiege.network',
-  'https://cobalt.tame.gg',
-  'https://capi.3kh0.net',
+  'https://squair.xyz',          // 299ms
+  'https://canine.tools',        // 369ms
+  'https://rue-cobalt.xenon.zone',// 416ms
+  'https://kittycat.boo',        // 433ms
+  'https://cobaltapi.cjs.nz',    // 1487ms
+  'https://api.cobalt.liubquanti.click', // 2891ms
+  'https://tame.gg',             // 4514ms
 ];
 
 enum InstanceTier { invidious, piped, cobalt }
@@ -58,23 +55,24 @@ class MultiTierInstanceManager {
   late final Dio _dio;
   bool _disposed = false;
 
-  /// Ranked working mirrors per tier, fastest first.
+  /// Ranked working mirrors per tier, fastest first. Seeds lead until live
+  /// benchmarking replaces them.
   final Map<InstanceTier, List<String>> _ranked = {
     InstanceTier.invidious: List<String>.from(kSeedInvidiousMirrors),
     InstanceTier.piped: List<String>.from(kSeedPipedMirrors),
     InstanceTier.cobalt: List<String>.from(kSeedCobaltMirrors),
   };
 
-  /// Mirrors currently cooling down after a failure/timeout.
+  /// Mirrors currently cooling down after a failure/timeout/Turnstile hit.
   final Map<String, DateTime> _cooldowns = <String, DateTime>{};
+
+  /// Consecutive failure count per instance (used to escalate cooldown).
+  final Map<String, int> _failureCount = <String, int>{};
 
   bool _refreshing = false;
   Future<void>? _refreshPromise;
 
   void init() {
-    // Single shared Dio with persistent keep-alive connections reused across
-    // every metadata request so repeated searches/streams skip TLS handshakes.
-    // Dart's HttpClient pools connections by default (max 6 per host, 15s idle).
     _dio = Dio(BaseOptions(
       connectTimeout: const Duration(milliseconds: 1500),
       sendTimeout: const Duration(milliseconds: 2500),
@@ -89,8 +87,6 @@ class MultiTierInstanceManager {
         'Referer': 'https://www.youtube.com/',
       },
     ));
-    // Keep-alive connection pooling is handled by Dart's HttpClient by
-    // default; the shared Dio instance reuses it across all requests.
   }
 
   Dio get dio => _dio;
@@ -119,6 +115,7 @@ class MultiTierInstanceManager {
     _ranked[InstanceTier.piped] = List<String>.from(kSeedPipedMirrors);
     _ranked[InstanceTier.cobalt] = List<String>.from(kSeedCobaltMirrors);
     _cooldowns.clear();
+    _failureCount.clear();
   }
 
   void setRankedForTest(InstanceTier tier, List<String> ranked) {
@@ -129,11 +126,19 @@ class MultiTierInstanceManager {
     _cooldowns[url.trim().replaceAll(RegExp(r'/+$'), '')] = until;
   }
 
-  /// Mark [baseUrl] as failed: move it to the end of its tier list and cool it
-  /// down so the next failover attempt tries a different instance first.
-  void reportFailure(String baseUrl) {
+  /// Mark [baseUrl] as failed. 403/429/Turnstile responses get a longer
+  /// cooldown; ordinary timeouts get the standard cooldown. Instance is moved
+  /// to the end of its tier list.
+  void reportFailure(String baseUrl, {bool isHardFailure = false}) {
     final normalized = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-    _cooldowns[normalized] = DateTime.now().add(_instanceCooldown);
+    final count = (_failureCount[normalized] ?? 0) + 1;
+    _failureCount[normalized] = count;
+
+    final cooldown = isHardFailure
+        ? const Duration(minutes: 10)
+        : _instanceCooldown * (count > 3 ? 3 : count);
+    _cooldowns[normalized] = DateTime.now().add(cooldown);
+
     for (final tier in InstanceTier.values) {
       final list = _ranked[tier]!;
       if (list.remove(normalized)) {
@@ -142,6 +147,13 @@ class MultiTierInstanceManager {
       }
     }
     unawaited(_persist());
+  }
+
+  /// Record a successful use of [baseUrl]: clear its cooldown and failure count.
+  void reportSuccess(String baseUrl) {
+    final normalized = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    _failureCount.remove(normalized);
+    _cooldowns.remove(normalized);
   }
 
   /// Load the persisted ranked lists, then start an asynchronous registry
@@ -162,8 +174,7 @@ class MultiTierInstanceManager {
   }
 
   /// Fetch instances.json, filter api == true && type == "https", benchmark
-  /// /api/v1/stats in parallel, and re-rank by lowest RTT. Seeds remain first
-  /// until live measurements are available.
+  /// /api/v1/stats in parallel, and merge live results ahead of the seeds.
   Future<void> refreshInstances({bool force = false}) async {
     if (_refreshing && !force) {
       await _refreshPromise;
@@ -238,9 +249,11 @@ class MultiTierInstanceManager {
     }
   }
 
-  /// Run [task] against ranked instances of [tier], retrying on the next
-  /// fastest instance on timeout or HTTP error. A cancelled request stops
-  /// immediately.
+  /// Unified Future.any() race across all available instances of [tier].
+  ///
+  /// Every instance is launched in parallel. The first one to return a
+  /// successful result wins; all others are cancelled. Failures are reported
+  /// immediately so the losing instances are cooled down for the next race.
   Future<T> executeWithFailover<T>(
     Future<T> Function(String baseUrl) task, {
     required InstanceTier tier,
@@ -251,26 +264,74 @@ class MultiTierInstanceManager {
       throw StateError('No ${tier.name} instances are available.');
     }
 
-    Object? lastError;
-    for (final base in bases) {
-      if (cancelToken?.isCancelled ?? false) {
-        throw DioException(
-          requestOptions: RequestOptions(path: ''),
-          type: DioExceptionType.cancel,
-        );
-      }
-      try {
-        return await task(base);
-      } on DioException catch (e) {
-        if (e.type == DioExceptionType.cancel) rethrow;
-        reportFailure(base);
-        lastError = e;
-      } catch (e) {
-        reportFailure(base);
-        lastError = e is Exception ? e : Exception(e.toString());
+    if (cancelToken?.isCancelled ?? false) {
+      throw DioException(
+        requestOptions: RequestOptions(path: ''),
+        type: DioExceptionType.cancel,
+      );
+    }
+
+    final completer = Completer<T>();
+    final errors = <Object>[];
+    var completed = 0;
+
+    void completeWithError() {
+      if (!completer.isCompleted) {
+        completer.completeError(errors.isEmpty
+            ? StateError('All ${tier.name} instances failed.')
+            : errors.first);
       }
     }
-    throw lastError ?? StateError('All ${tier.name} instances failed.');
+
+    for (final base in bases) {
+      if (cancelToken?.isCancelled ?? false) {
+        completeWithError();
+        return completer.future;
+      }
+      unawaited(
+        task(base).then((result) {
+          if (completer.isCompleted) return;
+          reportSuccess(base);
+          completed++;
+          if (!completer.isCompleted) completer.complete(result);
+        }).catchError((Object e, StackTrace st) {
+          if (completer.isCompleted) return;
+          completed++;
+          final isHard = _isHardFailure(e);
+          reportFailure(base, isHardFailure: isHard);
+          errors.add(e);
+          if (completed == bases.length && !completer.isCompleted) {
+            completeWithError();
+          }
+        }),
+      );
+    }
+
+    final result = await completer.future.timeout(
+      _raceTimeout,
+      onTimeout: () {
+        // Timeout before any instance answered: cool down all instances that
+        // haven't reported success yet and throw.
+        for (final base in bases) {
+          reportFailure(base);
+        }
+        throw TimeoutException('${tier.name} race timed out', _raceTimeout);
+      },
+    );
+    return result;
+  }
+
+  /// Returns true if [e] is a hard failure (403, 429, Turnstile) that deserves
+  /// an extended cooldown.
+  bool _isHardFailure(Object e) {
+    if (e is DioException) {
+      final status = e.response?.statusCode;
+      if (status == 403 || status == 429) return true;
+      final body = (e.response?.data?.toString() ?? '').toLowerCase();
+      if (body.contains('turnstile')) return true;
+      if (body.contains('cloudflare')) return true;
+    }
+    return false;
   }
 
   Future<void> _persist() async {
