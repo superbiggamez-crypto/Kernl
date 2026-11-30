@@ -76,6 +76,72 @@ class Track {
     );
   }
 
+  /// Builds a song from an Invidious search/video response. Selects the best
+  /// available thumbnail (largest width x height, preferring explicit
+  /// high/medium quality) and falls back to the standard YouTube thumbnail.
+  factory Track.fromInvidiousJson(Map<String, dynamic> json) {
+    final id = (json['videoId'] ?? '').toString();
+    final thumbnails = json['videoThumbnails'];
+    final artworkUrl = _bestInvidiousThumbnail(thumbnails, id);
+    return Track(
+      id: id,
+      source: 'youtube',
+      title: (json['title'] ?? 'Untitled').toString(),
+      artist: (json['authorName'] ?? json['author'] ?? 'Unknown artist').toString(),
+      artistId: (json['authorId'] ?? json['channelId'] ?? '').toString(),
+      artworkUrl: artworkUrl,
+      streamUrl: '',
+      duration: Duration(seconds: _toInt(json['lengthSeconds'])),
+      isSuggested: false,
+    );
+  }
+
+  static int _toInt(dynamic value) {
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value) ?? 0;
+    return 0;
+  }
+
+  static String? _bestInvidiousThumbnail(dynamic thumbnails, String videoId) {
+    if (thumbnails is List) {
+      final candidates = <Map<String, dynamic>>[];
+      for (final item in thumbnails) {
+        if (item is Map && (item['url'] ?? '').toString().isNotEmpty) {
+          candidates.add(item.cast<String, dynamic>());
+        }
+      }
+      if (candidates.isNotEmpty) {
+        candidates.sort((a, b) {
+          final aQuality = _thumbnailQuality(a);
+          final bQuality = _thumbnailQuality(b);
+          if (aQuality != bQuality) return bQuality.compareTo(aQuality);
+          final aArea = (_toInt(a['width']) * _toInt(a['height']));
+          final bArea = (_toInt(b['width']) * _toInt(b['height']));
+          return bArea.compareTo(aArea);
+        });
+        return candidates.first['url'] as String?;
+      }
+    }
+    return 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg';
+  }
+
+  static int _thumbnailQuality(Map<String, dynamic> thumbnail) {
+    final quality = (thumbnail['quality'] ?? '').toString().toLowerCase();
+    switch (quality) {
+      case 'maxres':
+        return 4;
+      case 'high':
+        return 3;
+      case 'medium':
+        return 2;
+      case 'default':
+        return 1;
+      default:
+        return 0;
+    }
+  }
+
   Track copyWith({
     String? id,
     String? source,
