@@ -21,7 +21,14 @@ void main() {
 
   test('parses skip and more-like-this', () {
     expect(parser.parse('skip').intent, OfflineDjIntent.skip);
-    expect(parser.parse('more like this').intent,
-        OfflineDjIntent.moreLikeThis);
+    expect(parser.parse('skip this song').intent, OfflineDjIntent.skip);
+    expect(parser.parse('more like this').intent, OfflineDjIntent.moreLikeThis);
+  });
+
+  test('skip this artist blocks the artist instead of skipping the track', () {
+    final result = parser.parse('skip this artist');
+    expect(result.intent, OfflineDjIntent.blockArtist);
+    expect(result.query, isEmpty);
+    expect(parser.parse('skip artist Drake').query, 'drake');
   });
 }

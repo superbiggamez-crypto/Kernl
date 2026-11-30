@@ -230,7 +230,8 @@ class DjController extends ChangeNotifier {
       await _sendChatMessage(text);
     } catch (error) {
       _logFailure('CHAT', error);
-      memory.addAssistantMessage('I couldn’t reach the DJ just now. Try again.');
+      memory
+          .addAssistantMessage('I couldn’t reach the DJ just now. Try again.');
       _setState(DjState.offline, 'Offline DJ');
       try {
         await memory.save();
@@ -246,6 +247,12 @@ class DjController extends ChangeNotifier {
   Future<void> _sendChatMessage(String text) async {
     memory.addUserMessage(text);
     notifyListeners();
+
+    final intent = const OfflineIntentParser().parse(text);
+    if (intent.intent == OfflineDjIntent.blockArtist) {
+      await _handleOfflineIntent(text);
+      return;
+    }
 
     if (!secrets.hasKey) {
       await _handleOfflineIntent(text);
@@ -271,10 +278,25 @@ class DjController extends ChangeNotifier {
       }
     }
 
-    if (segment == null ||
-        (segment.tracks.isEmpty && !skipRequested)) {
+    if (segment == null) {
       await _speak(_scripts.fallback());
       _setState(DjState.offline, 'Reconnecting…');
+      await memory.save();
+      return;
+    }
+
+    if (segment.tracks.isEmpty && !skipRequested) {
+      final response = AiDjCurator.cleanText(
+        segment.metadata['reply']?.toString() ?? segment.introText ?? '',
+      );
+      if (response.isEmpty) {
+        await _speak(_scripts.fallback());
+        _setState(DjState.offline, 'Reconnecting…');
+      } else {
+        memory.addAssistantMessage(response);
+        if (config.voiceEnabled) await _speak(response, shortOnly: true);
+        _setState(DjState.live, 'Live');
+      }
       await memory.save();
       return;
     }
@@ -369,15 +391,22 @@ class DjController extends ChangeNotifier {
               ? '${_scripts.surprise()} I added $added surprise${added == 1 ? '' : 's'}.'
               : _scripts.surprise();
         case OfflineDjIntent.blockArtist:
-          memory.setPreference('no_artist', intent.query);
-          final lowerArtist = intent.query.toLowerCase();
-          for (final queued in List<Track>.from(player.queue)) {
-            if (queued.displayArtist.toLowerCase().contains(lowerArtist)) {
-              player.removeFromQueue(queued);
+          final artist = intent.query.isNotEmpty
+              ? intent.query
+              : player.currentTrack?.displayArtist ?? '';
+          if (artist.trim().isEmpty) {
+            answer = 'Tell me which artist you want me to skip.';
+          } else {
+            memory.setPreference('no_artist', artist);
+            final lowerArtist = artist.toLowerCase();
+            for (final queued in List<Track>.from(player.queue)) {
+              if (queued.displayArtist.toLowerCase().contains(lowerArtist)) {
+                player.removeFromQueue(queued);
+              }
             }
+            await memory.save();
+            answer = _scripts.skipArtist(artist);
           }
-          await memory.save();
-          answer = _scripts.skipArtist(intent.query);
         case OfflineDjIntent.unknown:
           answer = _scripts.fallback();
       }

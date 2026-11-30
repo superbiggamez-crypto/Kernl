@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../services/audio_player_service.dart';
 import '../../services/dj/dj_controller.dart';
 import '../../services/dj/dj_memory.dart';
 import '../app_theme.dart';
@@ -128,8 +129,7 @@ class _DjPanelState extends State<DjPanel> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.send),
-                        onPressed:
-                            dj.isProcessingChat ? null : () => _send(dj),
+                        onPressed: dj.isProcessingChat ? null : () => _send(dj),
                       ),
                     ],
                   ),
@@ -198,13 +198,14 @@ class _DjPanelState extends State<DjPanel> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: [
-            for (final chip in const [
+            for (final chip in [
               'More like this',
               'Chill',
               'Hype',
               'Throwbacks',
               'Surprise me',
-              'Skip this artist',
+              if (context.read<AudioPlayerService>().currentTrack != null)
+                'Skip this artist',
             ])
               Padding(
                 padding: const EdgeInsets.only(right: 8),

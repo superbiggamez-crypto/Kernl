@@ -6,6 +6,7 @@ import 'dj_context.dart';
 import 'dj_memory.dart';
 import 'dj_prompts.dart';
 import 'nim_client.dart';
+import 'offline_intent_parser.dart';
 
 /// Uses NIM tools to curate a segment, falling back to the section I
 /// rule-based curator on any failure, timeout, or invalid output.
@@ -170,7 +171,8 @@ class AiDjCurator implements QueueCurator {
 
           case 'skip_current':
             final allowed = explicitRequest &&
-                ctx.userMessage!.toLowerCase().contains('skip');
+                const OfflineIntentParser().parse(ctx.userMessage!).intent ==
+                    OfflineDjIntent.skip;
             effects['skip'] = allowed;
             return {'ok': allowed};
 
@@ -197,15 +199,19 @@ class AiDjCurator implements QueueCurator {
       },
     );
 
+    final finalText = cleanText(loop.finalText ?? '');
+    if (finalText.isNotEmpty) {
+      effects.putIfAbsent('reply', () => finalText);
+    }
+
     if (loop.fellBack || selected.isEmpty) {
       final fallbackSegment = await _fallback.nextSegment(ctx);
       if (fallbackSegment == null) {
         if (effects.isEmpty) return null;
         return CuratedSegment(
           tracks: const <Track>[],
-          introText: effects['reply']?.toString() ??
-              effects['say']?.toString() ??
-              '',
+          introText:
+              effects['reply']?.toString() ?? effects['say']?.toString() ?? '',
           reasons: const <String, String>{},
           metadata: Map.unmodifiable({
             ...effects,

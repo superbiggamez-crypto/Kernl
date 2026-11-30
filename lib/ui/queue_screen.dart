@@ -29,7 +29,7 @@ class QueueScreen extends StatelessWidget {
             child: Column(
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 6),
                   child: Row(
                     children: [
                       IconButton(
@@ -37,20 +37,25 @@ class QueueScreen extends StatelessWidget {
                         onPressed: () => Navigator.of(context).maybePop(),
                       ),
                       const Expanded(
-                        child: Text(
-                          'Queue',
-                          style: TextStyle(
-                            fontFamily: AppFont.family,
-                            fontSize: 18,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.text,
-                          ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Up next', style: AppFont.heading),
+                            SizedBox(height: 2),
+                            Text(
+                              'Your listening session',
+                              style: AppFont.caption,
+                            ),
+                          ],
                         ),
                       ),
                       if (current != null)
                         IconButton(
                           tooltip: 'Now playing',
-                          icon: const Icon(Icons.play_circle_outline),
+                          style: IconButton.styleFrom(
+                            backgroundColor: AppColors.highlight,
+                          ),
+                          icon: const Icon(Icons.equalizer_rounded),
                           onPressed:
                               onOpenPlayer ?? () => Navigator.of(context).pop(),
                         ),
@@ -64,30 +69,28 @@ class QueueScreen extends StatelessWidget {
                       if (current != null)
                         SliverToBoxAdapter(
                           child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                            padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
                             child: PressableCard(
-                              color: AppColors.surface,
+                              color: const Color(0xFF1E3026),
+                              radius: 16,
                               onTap: onOpenPlayer,
                               child: Row(
                                 children: [
                                   CachedArtwork(
                                     url: current.artworkUrl,
-                                    size: 48,
-                                    radius: AppRadius.small,
+                                    size: 58,
+                                    radius: 10,
                                   ),
-                                  const SizedBox(width: 12),
+                                  const SizedBox(width: 14),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment:
                                           CrossAxisAlignment.start,
                                       children: [
                                         Text(
-                                          player.uiState.label,
+                                          'NOW PLAYING',
                                           style: AppFont.eyebrow.copyWith(
-                                            color: player.uiState ==
-                                                    PlaybackUiState.error
-                                                ? AppColors.danger
-                                                : AppColors.green,
+                                            color: AppColors.greenPressed,
                                           ),
                                         ),
                                         const SizedBox(height: 4),
@@ -109,7 +112,7 @@ class QueueScreen extends StatelessWidget {
                                     ),
                                   ),
                                   const Icon(
-                                    Icons.equalizer,
+                                    Icons.graphic_eq_rounded,
                                     color: AppColors.green,
                                     size: 20,
                                   ),
@@ -118,36 +121,95 @@ class QueueScreen extends StatelessWidget {
                             ),
                           ),
                         ),
-                      const SectionTitle(
-                        title: 'Next in queue',
-                        padding: EdgeInsets.fromLTRB(16, 22, 16, 8),
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 20, 16, 0),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Next in queue',
+                                  style: AppFont.title.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                '${queue.length} ${queue.length == 1 ? 'track' : 'tracks'}',
+                                style: AppFont.caption,
+                              ),
+                            ],
+                          ),
+                        ),
                       ),
+                      if (queue.isNotEmpty)
+                        SliverToBoxAdapter(
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                            child: Row(
+                              children: [
+                                _QueueAction(
+                                  icon: player.shuffleOn
+                                      ? Icons.shuffle_on_rounded
+                                      : Icons.shuffle_rounded,
+                                  label: player.shuffleOn
+                                      ? 'Shuffle on'
+                                      : 'Shuffle',
+                                  active: player.shuffleOn,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    player.toggleShuffle();
+                                  },
+                                ),
+                                const SizedBox(width: 8),
+                                _QueueAction(
+                                  icon: Icons.delete_sweep_outlined,
+                                  label: 'Clear queue',
+                                  onTap: () => unawaited(
+                                    _confirmClearQueue(context, player),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       if (queue.isEmpty)
                         SliverToBoxAdapter(
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 16,
-                              vertical: 24,
+                              vertical: 28,
                             ),
                             child: Container(
-                              padding: const EdgeInsets.all(20),
+                              width: double.infinity,
+                              padding:
+                                  const EdgeInsets.fromLTRB(22, 28, 22, 30),
                               decoration: BoxDecoration(
                                 color: AppColors.surface,
-                                borderRadius:
-                                    BorderRadius.circular(AppRadius.card),
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.06),
+                                ),
                               ),
-                              child: const Row(
+                              child: const Column(
                                 children: [
                                   Icon(
-                                    Icons.queue_music,
+                                    Icons.queue_music_rounded,
+                                    size: 38,
                                     color: AppColors.tertiaryText,
                                   ),
-                                  SizedBox(width: 12),
-                                  Expanded(
-                                    child: Text(
-                                      'Nothing up next. Autoplay will find a song when this one ends.',
-                                      style: AppFont.caption,
-                                    ),
+                                  SizedBox(height: 12),
+                                  Text(
+                                    'Your queue is taking a breather',
+                                    style: AppFont.rowTitle,
+                                    textAlign: TextAlign.center,
+                                  ),
+                                  SizedBox(height: 6),
+                                  Text(
+                                    'Add tracks from Search or your Library '
+                                    'and they’ll show up here.',
+                                    style: AppFont.caption,
+                                    textAlign: TextAlign.center,
                                   ),
                                 ],
                               ),
@@ -195,6 +257,64 @@ class QueueScreen extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+
+  Future<void> _confirmClearQueue(
+    BuildContext context,
+    AudioPlayerService player,
+  ) async {
+    final clear = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear your queue?'),
+        content: const Text('This removes all tracks waiting to play.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Keep queue'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Clear queue'),
+          ),
+        ],
+      ),
+    );
+    if (clear == true) player.clearQueue();
+  }
+}
+
+class _QueueAction extends StatelessWidget {
+  const _QueueAction({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    return ActionChip(
+      onPressed: onTap,
+      avatar: Icon(
+        icon,
+        size: 16,
+        color: active ? AppColors.green : AppColors.secondaryText,
+      ),
+      label: Text(label),
+      backgroundColor: active ? const Color(0xFF20352A) : AppColors.highlight,
+      side: BorderSide.none,
+      labelStyle: AppFont.caption.copyWith(
+        color: active ? AppColors.green : AppColors.secondaryText,
+        fontWeight: FontWeight.w600,
+      ),
+      visualDensity: VisualDensity.compact,
     );
   }
 }

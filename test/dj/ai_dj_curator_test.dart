@@ -295,6 +295,32 @@ void main() {
     expect(segment.metadata['usedFallback'], isTrue);
   });
 
+  test('does not interpret skip this artist as skipping the current track',
+      () async {
+    final segment = await curatorFor(
+      _FakeNim(NimToolLoopResult(toolCalls: [_skipCall()])),
+    ).nextSegment(
+      _context(candidates: const [], userMessage: 'skip this artist'),
+    );
+
+    expect(segment, isNotNull);
+    expect(segment!.metadata['skip'], isFalse);
+    expect(segment.metadata['usedFallback'], isTrue);
+  });
+
+  test('preserves a normal assistant text response after the tool loop',
+      () async {
+    final segment = await curatorFor(
+      _FakeNim(
+        NimToolLoopResult(finalText: 'That song is by the current artist.'),
+      ),
+    ).nextSegment(_context(candidates: const []));
+
+    expect(segment, isNotNull);
+    expect(segment!.metadata['reply'], 'That song is by the current artist.');
+    expect(segment.introText, 'That song is by the current artist.');
+  });
+
   test('cleanText caps two sentences and thirty words', () {
     final text = '${List.filled(40, 'word').join(' ')}. Second! Third?';
     final clean = AiDjCurator.cleanText(text);
