@@ -200,6 +200,10 @@ class SearchCancelled implements Exception {
   String toString() => 'SearchCancelled';
 }
 
+class _EmptyYouTubeSearchResult implements Exception {
+  const _EmptyYouTubeSearchResult();
+}
+
 /// A personal Invidious/Piped/cobalt server added by the user in Settings.
 class PersonalServer {
   final String url;
@@ -1544,38 +1548,44 @@ class ExtractorService {
     int maxInstances = 2,
   }) async {
     final active = client ?? _client;
-    return _withInstance((base) async {
-      if (session?.isCancelled ?? false) throw const SearchCancelled();
-      final uri = Uri.parse(
-        '$base/api/v1/search?q=${Uri.encodeComponent(query)}&type=video',
-      );
-      final response = await active
-          .get(uri, headers: _youtubeHeaders())
-          .timeout(const Duration(seconds: 10));
-      if (session?.isCancelled ?? false) throw const SearchCancelled();
-      if (response.statusCode != 200) {
-        throw ExtractionException(
-          'YouTube search failed (HTTP ${response.statusCode})',
+    try {
+      return await _withInstance((base) async {
+        if (session?.isCancelled ?? false) throw const SearchCancelled();
+        final uri = Uri.parse(
+          '$base/api/v1/search?q=${Uri.encodeComponent(query)}&type=video',
         );
-      }
-      final items = parseYouTubeSearch(response.body);
-      return items
-          .map((item) {
-            final id = item['videoId'] ?? '';
-            if (id.isEmpty) return null;
-            return Track(
-              id: id,
-              source: 'youtube',
-              title: item['title'] ?? 'Untitled',
-              artist: item['author'] ?? 'Unknown artist',
-              artistId: (item['authorId'] ?? '').toString(),
-              artworkUrl: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
-              duration: Duration(seconds: item['lengthSeconds'] ?? 0),
-            );
-          })
-          .whereType<Track>()
-          .toList();
-    }, session: session, maxInstances: maxInstances);
+        final response = await active
+            .get(uri, headers: _youtubeHeaders())
+            .timeout(const Duration(seconds: 10));
+        if (session?.isCancelled ?? false) throw const SearchCancelled();
+        if (response.statusCode != 200) {
+          throw ExtractionException(
+            'YouTube search failed (HTTP ${response.statusCode})',
+          );
+        }
+        final items = parseYouTubeSearch(response.body);
+        final tracks = items
+            .map((item) {
+              final id = item['videoId'] ?? '';
+              if (id.isEmpty) return null;
+              return Track(
+                id: id,
+                source: 'youtube',
+                title: item['title'] ?? 'Untitled',
+                artist: item['author'] ?? 'Unknown artist',
+                artistId: (item['authorId'] ?? '').toString(),
+                artworkUrl: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
+                duration: Duration(seconds: item['lengthSeconds'] ?? 0),
+              );
+            })
+            .whereType<Track>()
+            .toList();
+        if (tracks.isEmpty) throw const _EmptyYouTubeSearchResult();
+        return tracks;
+      }, session: session, maxInstances: maxInstances);
+    } on _EmptyYouTubeSearchResult {
+      return const <Track>[];
+    }
   }
 
   /// Proxy-only tier chain, all tiers started together so the fastest working
