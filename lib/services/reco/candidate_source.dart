@@ -21,6 +21,50 @@ class CandidateTrack {
   });
 }
 
+bool isSameSong(Track first, Track second) {
+  final firstTitle = _normalizedSongTitle(first.title, first.artist);
+  final secondTitle = _normalizedSongTitle(second.title, second.artist);
+  if (firstTitle.isEmpty || secondTitle.isEmpty) return false;
+  if (firstTitle == secondTitle) return true;
+
+  final firstWords = firstTitle.split(' ').toSet();
+  final secondWords = secondTitle.split(' ').toSet();
+  if (firstWords.length < 2 || secondWords.length < 2) return false;
+  final overlap = firstWords.intersection(secondWords).length;
+  final union = firstWords.union(secondWords).length;
+  return overlap / union >= 0.85;
+}
+
+String _normalizedSongTitle(String title, String artist) {
+  var value = title.toLowerCase();
+  value = value.replaceAll(RegExp(r'\([^)]*\)|\[[^\]]*\]|\{[^}]*\}'), ' ');
+  final normalizedArtist =
+      artist.toLowerCase().replaceAll(RegExp(r'[^a-z0-9 ]'), ' ').trim();
+  if (normalizedArtist.isNotEmpty &&
+      value.trimLeft().startsWith(normalizedArtist)) {
+    value = value.trimLeft().substring(normalizedArtist.length);
+  }
+  return value
+      .replaceAll(
+        RegExp(
+          r'\s*[-|:]\s*(official audio|official video|lyrics?|remaster(ed)?|cover|karaoke|remix|slowed|sped up|nightcore|live)\b.*$',
+          caseSensitive: false,
+        ),
+        ' ',
+      )
+      .replaceAll(
+        RegExp(
+          r'\b(official|audio|video|lyrics?|hd|4k|visualizer|remaster(ed)?|version)\b',
+          caseSensitive: false,
+        ),
+        ' ',
+      )
+      .replaceAll(RegExp(r'\b(feat\.?|ft\.?|featuring)\b.*$'), ' ')
+      .replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+}
+
 /// Abstract base for candidate sources that provide tracks for recommendations.
 abstract class CandidateSource {
   /// Name of the source for logging/debugging.
@@ -57,24 +101,22 @@ class YouTubeCandidateSource extends CandidateSource {
     if (seedSource != 'youtube' || seedTrackId == null) return <CandidateTrack>[];
 
     try {
-      final results = await extractor.getRelated(
-        Track(
-          id: seedTrackId,
-          source: 'youtube',
-          title: seedTitle,
-          artist: seedArtist,
-          duration: const Duration(minutes: 3),
-        ),
-        limit: limit * 2, // fetch extra to filter
+      final seed = Track(
+        id: seedTrackId,
+        source: 'youtube',
+        title: seedTitle,
+        artist: seedArtist,
+        duration: const Duration(minutes: 3),
       );
+      final results = await extractor.getRelated(seed, limit: limit * 3);
 
       return results
-          .where((t) => _isSongTrack(t))
+          .where((t) => _isSongTrack(t) && !isSameSong(t, seed))
           .take(limit)
           .map((t) => CandidateTrack(
             track: t,
-            score: 0.8, // YouTube related videos are high confidence
-            reason: 'Related to "$seedTitle"',
+            score: 0.8,
+            reason: 'Recommended from "$seedTitle"',
             source: 'youtube',
           ))
           .toList();
@@ -85,11 +127,10 @@ class YouTubeCandidateSource extends CandidateSource {
 
   bool _isSongTrack(Track track) {
     final title = track.title.toLowerCase();
-    final artist = track.artist.toLowerCase();
     const notSongs = [
       'trailer', 'teaser', 'tutorial', 'podcast', 'interview', 'reaction',
       'review', 'shorts', 'vlog', 'commentary', 'behind the scenes',
-      'making of',
+      'making of', 'karaoke', 'cover', 'instrumental', 'nightcore',
     ];
     if (notSongs.any(title.contains)) return false;
     return track.duration >= const Duration(seconds: 45) &&

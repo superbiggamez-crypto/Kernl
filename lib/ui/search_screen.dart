@@ -39,12 +39,12 @@ class _SearchScreenState extends State<SearchScreen> {
 
   final _history = HistoryManager.instance;
   List<String> _recent = <String>[];
+  SearchSession? _searchSession;
 
   List<Track> _songs = <Track>[];
   List<Track> _videos = <Track>[];
   bool _searching = false;
-  bool _hasSearched = false;
-  String _lastQuery = '';
+  bool _debouncing = false;
   int _generation = 0;
   int _pendingSearches = 0;
   final List<String> _searchErrors = <String>[];
@@ -69,6 +69,7 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void initState() {
     super.initState();
+    _focus.addListener(_onFocusChange);
     unawaited(_loadRecent());
     if (widget.seed.trim().isNotEmpty) {
       _controller.text = widget.seed.trim();
@@ -90,9 +91,15 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void dispose() {
     _debounce?.cancel();
+    _cancelSearchSession();
+    _focus.removeListener(_onFocusChange);
     _controller.dispose();
     _focus.dispose();
     super.dispose();
+  }
+
+  void _onFocusChange() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _loadRecent() async {
@@ -103,6 +110,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   void _onChanged(String value) {
     _debounce?.cancel();
+    _cancelSearchSession();
     final term = value.trim();
     if (term.isEmpty) {
       _generation++;
@@ -111,33 +119,42 @@ class _SearchScreenState extends State<SearchScreen> {
           _songs = <Track>[];
           _videos = <Track>[];
           _searching = false;
-          _hasSearched = false;
-          _lastQuery = '';
+          _debouncing = false;
           _pendingSearches = 0;
           _searchErrors.clear();
         });
       }
       return;
     }
+    ++_generation;
+    setState(() {
+      _debouncing = true;
+      _searching = true;
+      _songs = <Track>[];
+      _videos = <Track>[];
+      _filter = 0;
+      _pendingSearches = 2;
+      _searchErrors.clear();
+    });
     _debounce = Timer(const Duration(milliseconds: 320), () {
-      if (term.toLowerCase() == _lastQuery.toLowerCase() && _hasSearched) {
-        return;
-      }
       _runSearch(term);
     });
   }
 
   Future<void> _runSearch(String query) async {
     final extractor = context.read<ExtractorService>();
+    _debounce?.cancel();
+    _cancelSearchSession();
     final generation = ++_generation;
     final term = query.trim();
     if (term.isEmpty) return;
+    final session = extractor.beginSearch();
+    _searchSession = session;
 
-    _lastQuery = term;
     if (mounted) {
       setState(() {
+        _debouncing = false;
         _searching = true;
-        _hasSearched = true;
         _songs = <Track>[];
         _videos = <Track>[];
         _filter = 0;
@@ -150,22 +167,33 @@ class _SearchScreenState extends State<SearchScreen> {
     // Progressive: each source paints its results as soon as it answers.
     // A new search bumps _generation, so stale results are ignored.
     unawaited(_collect(
-      extractor.searchYouTubeMusic(term),
+      extractor.searchYouTubeMusic(term, session: session),
       generation,
+      session: session,
       songs: true,
       sourceName: 'YouTube',
     ));
     unawaited(_collect(
-      extractor.searchYouTubeMusic('$term official video'),
+      extractor.searchYouTubeMusic(
+        '$term official video',
+        session: session,
+      ),
       generation,
+      session: session,
       songs: false,
       sourceName: 'YouTube videos',
     ));
   }
 
+  void _cancelSearchSession() {
+    _searchSession?.cancel();
+    _searchSession = null;
+  }
+
   Future<void> _collect(
     Future<List<Track>> source,
     int generation, {
+    required SearchSession session,
     required bool songs,
     required String sourceName,
   }) async {
@@ -195,6 +223,10 @@ class _SearchScreenState extends State<SearchScreen> {
           _pendingSearches = (_pendingSearches - 1).clamp(0, 2);
           _searching = _pendingSearches > 0;
         });
+        if (_pendingSearches == 0 && identical(_searchSession, session)) {
+          session.close();
+          _searchSession = null;
+        }
       }
     }
   }
@@ -273,19 +305,35 @@ class _SearchScreenState extends State<SearchScreen> {
       body: SafeArea(
         child: Column(
           children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Search', style: AppFont.heading),
+              ),
+            ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
               child: Container(
-                height: 42,
+                height: 48,
                 decoration: BoxDecoration(
-                  color: Colors.white,
+                  color: AppColors.highlight,
                   borderRadius: BorderRadius.circular(AppRadius.pill),
+                  border: Border.all(
+                    color: _focus.hasFocus
+                        ? AppColors.secondaryText.withValues(alpha: 0.6)
+                        : Colors.white.withValues(alpha: 0.06),
+                  ),
                 ),
                 child: Row(
                   children: [
                     const Padding(
                       padding: EdgeInsets.only(left: 14),
-                      child: Icon(Icons.search, color: Colors.black, size: 20),
+                      child: Icon(
+                        Icons.search,
+                        color: AppColors.secondaryText,
+                        size: 20,
+                      ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -299,34 +347,50 @@ class _SearchScreenState extends State<SearchScreen> {
                         },
                         style: const TextStyle(
                           fontFamily: AppFont.family,
-                          color: Colors.black,
+                          color: AppColors.text,
                           fontSize: 13,
                           fontWeight: FontWeight.w500,
                         ),
-                        cursorColor: Colors.black,
+                        cursorColor: AppColors.green,
                         decoration: const InputDecoration(
                           hintText: 'What do you want to play?',
                           hintStyle: TextStyle(
                             fontFamily: AppFont.family,
-                            color: Color(0xFF6A6A6A),
+                            color: AppColors.tertiaryText,
                             fontSize: 13,
                           ),
                           border: InputBorder.none,
                         ),
                       ),
                     ),
+                    if (_searching)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: AppColors.green,
+                            semanticsLabel:
+                                _debouncing ? 'Preparing search' : 'Searching',
+                          ),
+                        ),
+                      ),
                     if (_controller.text.isNotEmpty)
                       IconButton(
-                        icon: const Icon(Icons.close,
-                            color: Colors.black, size: 18),
+                        tooltip: 'Clear search',
+                        icon: const Icon(
+                          Icons.close,
+                          color: AppColors.secondaryText,
+                          size: 18,
+                        ),
                         onPressed: () {
                           _controller.clear();
                           _onChanged('');
                           _focus.unfocus();
                         },
-                      )
-                    else
-                      const SizedBox(width: 8),
+                      ),
                   ],
                 ),
               ),
@@ -475,14 +539,14 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Widget _resultsView() {
-    if (_searching && _results.isEmpty) {
+    if ((_searching || _debouncing) && _results.isEmpty) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 18, 16, 4),
             child: Text(
-              'Searching sources…',
+              _debouncing ? 'Getting things ready…' : 'Searching sources…',
               style: AppFont.caption.copyWith(
                 color: AppColors.secondaryText,
               ),

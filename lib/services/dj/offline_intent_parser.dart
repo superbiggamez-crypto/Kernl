@@ -32,28 +32,43 @@ class OfflineIntentParser {
         query: _cleanQuery(match.group(2) ?? ''),
       );
     }
-    if (text == 'skip' || text.startsWith('skip this') ||
-        text.startsWith('next song')) {
-      return const ParsedDjIntent(OfflineDjIntent.skip);
+    if (RegExp(r'^skip (?:this|the) artist(?: please)?[.!?]*$')
+        .hasMatch(text)) {
+      return const ParsedDjIntent(OfflineDjIntent.blockArtist);
     }
-    if (text.contains('more like this') || text.contains('similar')) {
-      return const ParsedDjIntent(OfflineDjIntent.moreLikeThis);
+    final namedArtist =
+        RegExp(r'^(?:skip|avoid|block) artist\s+(.+)$').firstMatch(text);
+    if (namedArtist != null) {
+      return ParsedDjIntent(
+        OfflineDjIntent.blockArtist,
+        query: _cleanQuery(namedArtist.group(1) ?? ''),
+      );
     }
-    final artist = RegExp(r'no more ([A-Za-z0-9 ._-]+)').firstMatch(text);
+    final artist = RegExp(r'^no more ([A-Za-z0-9 ._-]+)$').firstMatch(text);
     if (artist != null) {
       return ParsedDjIntent(
         OfflineDjIntent.blockArtist,
         query: _cleanQuery(artist.group(1) ?? ''),
       );
     }
+    if (RegExp(
+      r'^(?:skip(?:\s+(?:it|this|that|current|(?:this|the|current)\s+(?:song|track)))?|next(?:\s+(?:song|track))?)(?:\s+(?:please|now))?[.!?]*$',
+    ).hasMatch(text)) {
+      return const ParsedDjIntent(OfflineDjIntent.skip);
+    }
+    if (text.contains('more like this') || text.contains('similar')) {
+      return const ParsedDjIntent(OfflineDjIntent.moreLikeThis);
+    }
     if (text.contains('throwback') || text.contains('classic')) {
       return const ParsedDjIntent(OfflineDjIntent.throwbacks);
     }
-    if (text.contains('chill') || text.contains('calm') ||
+    if (text.contains('chill') ||
+        text.contains('calm') ||
         text.contains('study')) {
       return const ParsedDjIntent(OfflineDjIntent.chill);
     }
-    if (text.contains('hype') || text.contains('energy') ||
+    if (text.contains('hype') ||
+        text.contains('energy') ||
         text.contains('workout')) {
       return const ParsedDjIntent(OfflineDjIntent.hype);
     }

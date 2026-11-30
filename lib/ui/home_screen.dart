@@ -124,9 +124,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final top = _recent.take(8).map(_track).toList();
-    final jump = _recent.skip(4).take(8).map(_track).toList();
-
     return Scaffold(
       backgroundColor: AppColors.background,
       body: Stack(
@@ -153,20 +150,38 @@ class _HomeScreenState extends State<HomeScreen> {
               slivers: [
                 SliverToBoxAdapter(
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 14, 10, 0),
+                    padding: const EdgeInsets.fromLTRB(16, 18, 12, 4),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
+                        KernlLogo(size: 32, rounded: false),
+                        const SizedBox(width: 12),
                         Expanded(
-                          child: Row(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              KernlLogo(size: 24, rounded: false),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(_greeting, style: AppFont.heading),
+                              Text(
+                                _greeting,
+                                style: AppFont.heading.copyWith(fontSize: 23),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'A little something for your ears.',
+                                style: AppFont.caption,
                               ),
                             ],
                           ),
                         ),
+                        IconButton.filledTonal(
+                          tooltip: 'Search music',
+                          style: IconButton.styleFrom(
+                            backgroundColor: AppColors.highlight,
+                            foregroundColor: AppColors.text,
+                          ),
+                          icon: const Icon(Icons.search_rounded),
+                          onPressed: widget.onOpenSearch,
+                        ),
+                        const SizedBox(width: 4),
                         IconButton(
                           tooltip: 'Settings',
                           icon: const Icon(Icons.settings_outlined),
@@ -176,126 +191,93 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                 ),
-                const SliverToBoxAdapter(
+                SliverToBoxAdapter(
                   child: Padding(
-                    padding: EdgeInsets.fromLTRB(16, 10, 16, 0),
-                    child: DjOrb(),
-                  ),
-                ),
-                const SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.fromLTRB(16, 4, 16, 2),
-                    child: Text(
-                      'What do you want to hear?',
-                      style: AppFont.subtitle,
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 2),
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (final mood in const <(String, String, IconData)>[
+                            ('Made for you', 'music', Icons.auto_awesome),
+                            ('Chill', 'lofi chill', Icons.nightlight_round),
+                            ('Focus', 'focus music', Icons.bolt_rounded),
+                            ('New music', 'new music', Icons.fiber_new),
+                          ])
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: ActionChip(
+                                avatar: Icon(mood.$3, size: 16),
+                                label: Text(mood.$1),
+                                onPressed: () => widget.onQuickSearch(mood.$2),
+                                backgroundColor: AppColors.highlight,
+                                side: BorderSide.none,
+                                shape: const StadiumBorder(),
+                                labelStyle: AppFont.caption.copyWith(
+                                  color: AppColors.text,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-
-                // 2-column compact recent grid.
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
-                    child: !_loaded || _recent.isEmpty
-                        ? EmptyState(
-                            logo: KernlLogo(size: 80, rounded: false),
-                            title: 'Your history starts here',
-                            message:
-                                'Play a song and it will appear instantly.',
-                            action: GreenButton(
-                              label: 'Find music',
-                              icon: Icons.search,
-                              compact: true,
-                              onPressed: widget.onOpenSearch,
-                            ),
+                    child: !_loaded
+                        ? const SizedBox(
+                            height: 212,
+                            child: Center(child: CircularProgressIndicator()),
                           )
-                        : GridView.builder(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            itemCount: _recent.take(6).length,
-                            gridDelegate:
-                                const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 2,
-                              mainAxisSpacing: 8,
-                              crossAxisSpacing: 8,
-                              childAspectRatio: 3.1,
-                            ),
-                            itemBuilder: (context, index) {
-                              final entry = _recent[index];
-                              return PressableCard(
-                                color: AppColors.highlight,
-                                padding: const EdgeInsets.only(right: 6),
-                                onTap: () => unawaited(_play(entry)),
-                                child: Row(
-                                  children: [
-                                    CachedArtwork(
-                                      url: entry.artworkUrl,
-                                      size: 44,
-                                      radius: AppRadius.small - 1,
-                                    ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        entry.title,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: AppFont.rowTitle,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
+                        : _recent.isEmpty
+                            ? _FirstListenCard(
+                                onTap: widget.onOpenSearch,
+                              )
+                            : _ContinueListeningCard(
+                                track: _track(_recent.first),
+                                onTap: () => unawaited(_play(_recent.first)),
+                              ),
                   ),
                 ),
-
                 SliverToBoxAdapter(
-                  child: Shelf(
-                    title: 'Recently played',
-                    cards: top
-                        .map(
-                          (track) => ShelfCard(
-                            artworkUrl: track.artworkUrl,
-                            title: track.displayTitle,
-                            subtitle: track.displayArtist,
-                            accent: const Color(0xFF1DB954),
-                            onTap: () => unawaited(
-                              _play(_recent.firstWhere(
-                                (e) =>
-                                    e.id == track.id &&
-                                    e.source == track.source,
-                              )),
-                            ),
-                          ),
-                        )
-                        .toList(),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
+                      ),
+                      decoration: BoxDecoration(
+                        color: AppColors.surface,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.06),
+                        ),
+                      ),
+                      child: const DjOrb(),
+                    ),
                   ),
                 ),
-
-                SliverToBoxAdapter(
-                  child: Shelf(
-                    title: 'Jump back in',
-                    cards: jump
-                        .map(
-                          (track) => ShelfCard(
-                            artworkUrl: track.artworkUrl,
-                            title: track.displayTitle,
-                            subtitle: track.displayArtist,
-                            accent: const Color(0xFF8D67AB),
-                            onTap: () => unawaited(
-                              _play(_recent.firstWhere(
-                                (e) =>
-                                    e.id == track.id &&
-                                    e.source == track.source,
-                              )),
-                            ),
-                          ),
-                        )
-                        .toList(),
+                if (_recent.length > 1)
+                  SliverToBoxAdapter(
+                    child: Shelf(
+                      title: 'Recently played',
+                      cards: _recent.skip(1).take(12).map((entry) {
+                        final track = _track(entry);
+                        return ShelfCard(
+                          artworkUrl: track.artworkUrl,
+                          title: track.displayTitle,
+                          subtitle: track.displayArtist,
+                          accent: AppColors.highlight,
+                          onTap: () => unawaited(_play(entry)),
+                        );
+                      }).toList(),
+                    ),
                   ),
-                ),
-
                 SliverToBoxAdapter(
                   child: RecoShelves(
                     player: context.read<AudioPlayerService>(),
@@ -304,9 +286,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     onPlay: _playTrack,
                   ),
                 ),
-
-                const SliverToBoxAdapter(
-                  child: SectionTitle(title: 'Browse all'),
+                SliverToBoxAdapter(
+                  child: SectionTitle(
+                    title: 'Explore by mood',
+                    padding: const EdgeInsets.fromLTRB(16, 26, 16, 12),
+                  ),
                 ),
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 110),
@@ -358,6 +342,191 @@ class _HomeScreenState extends State<HomeScreen> {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ContinueListeningCard extends StatelessWidget {
+  const _ContinueListeningCard({
+    required this.track,
+    required this.onTap,
+  });
+
+  final Track track;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Color>(
+      future: ArtworkPalette.instance.colorFor(track.artworkUrl),
+      initialData: AppColors.highlight,
+      builder: (context, snapshot) {
+        final tint = ArtworkPalette.instance.tint(
+          snapshot.data ?? AppColors.highlight,
+          0.72,
+        );
+        return PressableCard(
+          color: tint,
+          padding: EdgeInsets.zero,
+          radius: 18,
+          onTap: onTap,
+          child: SizedBox(
+            height: 204,
+            width: double.infinity,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(18),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final artworkSize = (constraints.maxWidth * 0.4)
+                      .clamp(112.0, 144.0)
+                      .toDouble();
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [
+                              Color.lerp(tint, Colors.white, 0.08)!,
+                              AppColors.background,
+                            ],
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        right: 12,
+                        top: (constraints.maxHeight - artworkSize) / 2,
+                        child: Transform.rotate(
+                          angle: 0.055,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.32),
+                                  blurRadius: 18,
+                                  offset: const Offset(0, 10),
+                                ),
+                              ],
+                            ),
+                            child: CachedArtwork(
+                              url: track.artworkUrl,
+                              size: artworkSize,
+                              radius: 10,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          18,
+                          16,
+                          artworkSize + 18,
+                          16,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'YOUR RECENT ROTATION',
+                              style: AppFont.eyebrow.copyWith(
+                                color: Colors.white.withValues(alpha: 0.76),
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              track.displayTitle,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppFont.heading.copyWith(
+                                fontSize: 22,
+                                height: 1.05,
+                              ),
+                            ),
+                            const SizedBox(height: 5),
+                            Text(
+                              track.displayArtist,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppFont.caption.copyWith(
+                                color: Colors.white.withValues(alpha: 0.8),
+                              ),
+                            ),
+                            const Spacer(),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(
+                                  Icons.play_circle_fill_rounded,
+                                  color: AppColors.greenPressed,
+                                  size: 30,
+                                ),
+                                const SizedBox(width: 7),
+                                Text(
+                                  'Play again',
+                                  style:
+                                      AppFont.rowTitle.copyWith(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _FirstListenCard extends StatelessWidget {
+  const _FirstListenCard({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return PressableCard(
+      color: AppColors.highlight,
+      padding: const EdgeInsets.all(18),
+      radius: 16,
+      onTap: onTap,
+      child: Row(
+        children: [
+          Container(
+            width: 52,
+            height: 52,
+            decoration: BoxDecoration(
+              color: AppColors.green.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: const Icon(
+              Icons.headphones_rounded,
+              color: AppColors.green,
+              size: 28,
+            ),
+          ),
+          const SizedBox(width: 14),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Your next favorite starts here', style: AppFont.rowTitle),
+                SizedBox(height: 4),
+                Text('Search millions of tracks and press play.',
+                    style: AppFont.caption),
+              ],
+            ),
+          ),
+          const Icon(Icons.arrow_forward, color: AppColors.secondaryText),
         ],
       ),
     );

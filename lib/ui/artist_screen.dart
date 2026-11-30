@@ -34,11 +34,19 @@ class _ArtistScreenState extends State<ArtistScreen> {
   List<Track> _tracks = <Track>[];
   bool _loading = true;
   String? _error;
+  final _searchController = TextEditingController();
+  String _searchQuery = '';
 
   @override
   void initState() {
     super.initState();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -127,13 +135,20 @@ class _ArtistScreenState extends State<ArtistScreen> {
     final avatar = (artist['avatarUrl'] ?? '').toString();
     final banner = (artist['bannerUrl'] ?? '').toString();
     final subscribers = artist['subscribers'] as int? ?? 0;
+    final query = _searchQuery.trim().toLowerCase();
+    final visibleTracks = query.isEmpty
+        ? _tracks
+        : _tracks.where((track) {
+            return track.displayTitle.toLowerCase().contains(query) ||
+                track.displayArtist.toLowerCase().contains(query);
+          }).toList();
 
     return Scaffold(
       backgroundColor: AppColors.background,
       body: CustomScrollView(
         slivers: <Widget>[
           SliverAppBar(
-            expandedHeight: 280,
+            expandedHeight: 320,
             pinned: true,
             backgroundColor: AppColors.background,
             flexibleSpace: FlexibleSpaceBar(
@@ -173,7 +188,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
                       children: [
                         CachedArtwork(
                           url: avatar,
-                          size: 84,
+                          size: 104,
                           radius: 999,
                         ),
                         const SizedBox(width: 14),
@@ -190,9 +205,11 @@ class _ArtistScreenState extends State<ArtistScreen> {
                               const SizedBox(height: 4),
                               Text(
                                 subscribers > 0
-                                    ? '$subscribers subscribers · ${_tracks.length} songs'
-                                    : '${_tracks.length} songs',
-                                style: AppFont.caption,
+                                    ? '${_formatSubscribers(subscribers)} subscribers · ${_tracks.length} tracks'
+                                    : '${_tracks.length} tracks',
+                                style: AppFont.subtitle.copyWith(
+                                  color: Colors.white.withValues(alpha: 0.82),
+                                ),
                               ),
                             ],
                           ),
@@ -206,46 +223,124 @@ class _ArtistScreenState extends State<ArtistScreen> {
           ),
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
               child: Row(
                 children: [
-                  GreenButton(
-                    label: 'Play',
-                    icon: Icons.play_arrow,
+                  FilledButton.icon(
                     onPressed:
                         _tracks.isEmpty ? null : () => unawaited(_playAll()),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 22),
+                    label: const Text('Play'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: AppColors.green,
+                      foregroundColor: Colors.black,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 18,
+                        vertical: 12,
+                      ),
+                      textStyle: AppFont.rowTitle,
+                    ),
                   ),
                   const SizedBox(width: 10),
                   OutlinedButton.icon(
                     style: OutlinedButton.styleFrom(
                       foregroundColor: AppColors.text,
-                      side: const BorderSide(color: AppColors.divider),
+                      side: BorderSide(
+                        color: Colors.white.withValues(alpha: 0.16),
+                      ),
                       shape: const StadiumBorder(),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
                     ),
                     onPressed: _tracks.isEmpty
                         ? null
                         : () => unawaited(_playAll(shuffle: true)),
-                    icon: const Icon(Icons.shuffle, size: 18),
+                    icon: const Icon(Icons.shuffle_rounded, size: 18),
                     label: const Text('Shuffle'),
                   ),
                 ],
               ),
             ),
           ),
-          if (_tracks.isEmpty)
-            const SliverFillRemaining(
+          if (_tracks.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+                child: TextField(
+                  controller: _searchController,
+                  onChanged: (value) => setState(() => _searchQuery = value),
+                  style: AppFont.subtitle.copyWith(color: AppColors.text),
+                  decoration: InputDecoration(
+                    hintText: 'Find a track',
+                    hintStyle: AppFont.subtitle.copyWith(
+                      color: AppColors.tertiaryText,
+                    ),
+                    prefixIcon: const Icon(
+                      Icons.search_rounded,
+                      color: AppColors.secondaryText,
+                    ),
+                    suffixIcon: _searchQuery.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Clear filter',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _searchQuery = '');
+                            },
+                          ),
+                    filled: true,
+                    fillColor: AppColors.highlight,
+                    contentPadding: const EdgeInsets.symmetric(vertical: 12),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(AppRadius.pill),
+                      borderSide: BorderSide.none,
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(AppRadius.pill),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_tracks.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text('Tracks', style: AppFont.title),
+                    ),
+                    Text(
+                      query.isEmpty
+                          ? '${_tracks.length} tracks'
+                          : '${visibleTracks.length} found',
+                      style: AppFont.caption,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (visibleTracks.isEmpty)
+            SliverFillRemaining(
               hasScrollBody: false,
               child: EmptyState(
                 icon: Icons.music_off_outlined,
-                title: 'No songs yet',
-                message: 'This artist has no playable uploads right now.',
+                title: _tracks.isEmpty ? 'No songs yet' : 'No matches',
+                message: _tracks.isEmpty
+                    ? 'This artist has no playable uploads right now.'
+                    : 'Try a different title or artist name.',
               ),
             )
           else
             SliverList.builder(
-              itemCount: _tracks.length,
+              itemCount: visibleTracks.length,
               itemBuilder: (context, index) {
-                final track = _tracks[index];
+                final track = visibleTracks[index];
                 final player = context.read<AudioPlayerService>();
                 return TrackTile(
                   track: track,
@@ -272,5 +367,15 @@ class _ArtistScreenState extends State<ArtistScreen> {
         ],
       ),
     );
+  }
+
+  String _formatSubscribers(int count) {
+    if (count >= 1000000) {
+      return '${(count / 1000000).toStringAsFixed(1)}M';
+    }
+    if (count >= 1000) {
+      return '${(count / 1000).toStringAsFixed(1)}K';
+    }
+    return count.toString();
   }
 }

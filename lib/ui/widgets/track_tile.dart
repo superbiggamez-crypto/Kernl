@@ -48,6 +48,11 @@ class _TrackTileState extends State<TrackTile> {
   @override
   Widget build(BuildContext context) {
     final subtitle = widget.track.displayArtist;
+    final hasActions = widget.onPlayNow != null ||
+        widget.onPlayNext != null ||
+        widget.onAddToQueue != null ||
+        widget.onOpenArtist != null ||
+        widget.onWatch != null;
     return AnimatedScale(
       scale: _pressed ? 0.97 : 1.0,
       duration: AppMotion.fast,
@@ -125,42 +130,59 @@ class _TrackTileState extends State<TrackTile> {
                 ],
               ],
             ),
-            trailing: PopupMenuButton<String>(
-              color: AppColors.highlight,
-              icon: const Icon(Icons.more_vert, color: AppColors.secondaryText),
-              onSelected: (value) {
-                HapticFeedback.lightImpact();
-                switch (value) {
-                  case 'next':
-                    widget.onPlayNext?.call();
-                  case 'queue':
-                    widget.onAddToQueue?.call();
-                  case 'play':
-                    widget.onPlayNow?.call();
-                  case 'artist':
-                    widget.onOpenArtist?.call();
-                  case 'watch':
-                    widget.onWatch?.call();
-                }
-              },
-              itemBuilder: (context) => [
-                const PopupMenuItem(value: 'next', child: Text('Play next')),
-                const PopupMenuItem(
-                    value: 'queue', child: Text('Add to queue')),
-                const PopupMenuItem(value: 'play', child: Text('Play now')),
-                if (widget.onOpenArtist != null)
-                  const PopupMenuItem(
-                    value: 'artist',
-                    child: Text('Go to artist'),
-                  ),
-                if (widget.track.source == 'youtube' && widget.onWatch != null)
-                  const PopupMenuItem(
-                    value: 'watch',
-                    child: Text('Watch video'),
-                  ),
-              ],
-            ),
-            onTap: _handleTap,
+            trailing: hasActions
+                ? PopupMenuButton<String>(
+                    color: AppColors.highlight,
+                    icon: const Icon(
+                      Icons.more_vert,
+                      color: AppColors.secondaryText,
+                    ),
+                    onSelected: (value) {
+                      HapticFeedback.lightImpact();
+                      switch (value) {
+                        case 'next':
+                          widget.onPlayNext?.call();
+                        case 'queue':
+                          widget.onAddToQueue?.call();
+                        case 'play':
+                          widget.onPlayNow?.call();
+                        case 'artist':
+                          widget.onOpenArtist?.call();
+                        case 'watch':
+                          widget.onWatch?.call();
+                      }
+                    },
+                    itemBuilder: (context) => [
+                      if (widget.onPlayNext != null)
+                        const PopupMenuItem(
+                          value: 'next',
+                          child: Text('Play next'),
+                        ),
+                      if (widget.onAddToQueue != null)
+                        const PopupMenuItem(
+                          value: 'queue',
+                          child: Text('Add to queue'),
+                        ),
+                      if (widget.onPlayNow != null)
+                        const PopupMenuItem(
+                          value: 'play',
+                          child: Text('Play now'),
+                        ),
+                      if (widget.onOpenArtist != null)
+                        const PopupMenuItem(
+                          value: 'artist',
+                          child: Text('Go to artist'),
+                        ),
+                      if (widget.track.source == 'youtube' &&
+                          widget.onWatch != null)
+                        const PopupMenuItem(
+                          value: 'watch',
+                          child: Text('Watch video'),
+                        ),
+                    ],
+                  )
+                : null,
+            onTap: widget.onTap == null ? null : _handleTap,
             splashColor: Colors.transparent,
           ),
         ),

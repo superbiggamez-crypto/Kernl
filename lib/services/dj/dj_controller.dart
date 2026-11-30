@@ -84,6 +84,7 @@ class DjController extends ChangeNotifier {
   Track? _lastPlayerTrack;
   StreamSubscription<double>? _voiceProgressSub;
   bool _chatInFlight = false;
+  Future<void>? _automaticRefillTask;
 
   DjState get state => _state;
   String get status => _status;
@@ -227,10 +228,13 @@ class DjController extends ChangeNotifier {
     _chatInFlight = true;
     notifyListeners();
     try {
+      final refill = _automaticRefillTask;
+      if (refill != null) await refill;
       await _sendChatMessage(text);
     } catch (error) {
       _logFailure('CHAT', error);
-      memory.addAssistantMessage('I couldn’t reach the DJ just now. Try again.');
+      memory
+          .addAssistantMessage('I couldn’t reach the DJ just now. Try again.');
       _setState(DjState.offline, 'Offline DJ');
       try {
         await memory.save();
@@ -240,12 +244,22 @@ class DjController extends ChangeNotifier {
     } finally {
       _chatInFlight = false;
       notifyListeners();
+      if (isOn && _buffer.length < 3) {
+        unawaited(_refillAutomatic());
+      }
     }
   }
 
   Future<void> _sendChatMessage(String text) async {
     memory.addUserMessage(text);
     notifyListeners();
+
+    final intent = const OfflineIntentParser().parse(text);
+    if (intent.intent == OfflineDjIntent.blockArtist ||
+        intent.intent == OfflineDjIntent.skip) {
+      await _handleOfflineIntent(text);
+      return;
+    }
 
     if (!secrets.hasKey) {
       await _handleOfflineIntent(text);
@@ -271,10 +285,25 @@ class DjController extends ChangeNotifier {
       }
     }
 
-    if (segment == null ||
-        (segment.tracks.isEmpty && !skipRequested)) {
+    if (segment == null) {
       await _speak(_scripts.fallback());
       _setState(DjState.offline, 'Reconnecting…');
+      await memory.save();
+      return;
+    }
+
+    if (segment.tracks.isEmpty && !skipRequested) {
+      final response = AiDjCurator.cleanText(
+        segment.metadata['reply']?.toString() ?? segment.introText ?? '',
+      );
+      if (response.isEmpty) {
+        await _speak(_scripts.fallback());
+        _setState(DjState.offline, 'Reconnecting…');
+      } else {
+        memory.addAssistantMessage(response);
+        if (config.voiceEnabled) await _speak(response, shortOnly: true);
+        _setState(DjState.live, 'Live');
+      }
       await memory.save();
       return;
     }
@@ -369,15 +398,22 @@ class DjController extends ChangeNotifier {
               ? '${_scripts.surprise()} I added $added surprise${added == 1 ? '' : 's'}.'
               : _scripts.surprise();
         case OfflineDjIntent.blockArtist:
-          memory.setPreference('no_artist', intent.query);
-          final lowerArtist = intent.query.toLowerCase();
-          for (final queued in List<Track>.from(player.queue)) {
-            if (queued.displayArtist.toLowerCase().contains(lowerArtist)) {
-              player.removeFromQueue(queued);
+          final artist = intent.query.isNotEmpty
+              ? intent.query
+              : player.currentTrack?.displayArtist ?? '';
+          if (artist.trim().isEmpty) {
+            answer = 'Tell me which artist you want me to skip.';
+          } else {
+            memory.setPreference('no_artist', artist);
+            final lowerArtist = artist.toLowerCase();
+            for (final queued in List<Track>.from(player.queue)) {
+              if (queued.displayArtist.toLowerCase().contains(lowerArtist)) {
+                player.removeFromQueue(queued);
+              }
             }
+            await memory.save();
+            answer = _scripts.skipArtist(artist);
           }
-          await memory.save();
-          answer = _scripts.skipArtist(intent.query);
         case OfflineDjIntent.unknown:
           answer = _scripts.fallback();
       }
@@ -387,7 +423,8 @@ class DjController extends ChangeNotifier {
     memory.addAssistantMessage(clean);
     if (config.voiceEnabled) await _speak(clean, shortOnly: true);
     await memory.save();
-    _setState(DjState.offline, 'Offline DJ');
+    final targetState = secrets.hasKey ? DjState.live : DjState.offline;
+    _setState(targetState, secrets.hasKey ? 'Live' : 'Offline DJ');
   }
 
   /// Queues up to [limit] locally searched matches, respecting the session's
@@ -442,6 +479,12 @@ class DjController extends ChangeNotifier {
   }
 
   Future<void> _refillAutomatic({bool force = false}) async {
+    if (_chatInFlight) return;
+    final activeRefill = _automaticRefillTask;
+    if (activeRefill != null) {
+      await activeRefill;
+      return;
+    }
     if (!force) {
       if (!isOn) return;
       if (_lastAutomaticCall != null &&
@@ -455,6 +498,18 @@ class DjController extends ChangeNotifier {
 
     _lastAutomaticCall = DateTime.now();
     _recordCall();
+    final task = _performAutomaticRefill();
+    _automaticRefillTask = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_automaticRefillTask, task)) {
+        _automaticRefillTask = null;
+      }
+    }
+  }
+
+  Future<void> _performAutomaticRefill() async {
     _setState(DjState.thinking, 'Picking your next songs…');
     try {
       final seed = _seedTrack();
