@@ -4,13 +4,13 @@
 /// metadata requests so TLS/TCP connections are reused. Manages three tiers —
 /// Invidious, Piped, Cobalt — with a unified Future.any() race: every healthy
 /// instance in a tier is probed in parallel and the fastest winner is used.
-/// Instances returning 403, 429, or Turnstile challenges are penalized with a
-/// cooldown so the race never keeps retrying a blocked host.
+/// Instances returning 403, 429, Turnstile/Cloudflare challenges, or invalid
+/// (non-JSON) responses are penalized with a cooldown so the race never keeps
+/// retrying a blocked host.
 library kernl.instance_manager;
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -18,10 +18,15 @@ import 'package:shared_preferences/shared_preferences.dart';
 const String _rankedInstancesKey = 'kernl_ranked_instances';
 const Duration _statsTimeout = Duration(milliseconds: 1500);
 const Duration _instanceCooldown = Duration(seconds: 30);
-const Duration _raceTimeout = Duration(milliseconds: 1200);
 
-/// Verified working instances (fastest to slowest, measured 2026-11-30).
-/// These seed the race pool before any live benchmarking.
+/// Per-tier race timeouts. Cobalt POST / is slower (transcoding) so it gets a
+/// longer window; Invidious/Piped stats are fast GETs.
+const Duration _raceTimeoutInvidious = Duration(milliseconds: 1200);
+const Duration _raceTimeoutPiped = Duration(milliseconds: 1200);
+const Duration _raceTimeoutCobalt = Duration(seconds: 6);
+
+/// Verified working API endpoints (fastest to slowest, measured 2026-11-30).
+/// All are the actual API hosts, not root web portals.
 const List<String> kSeedInvidiousMirrors = <String>[
   'https://tube.connect.cafe',   // 250ms
   'https://yewtu.be',            // 320ms
@@ -31,21 +36,32 @@ const List<String> kSeedInvidiousMirrors = <String>[
 ];
 
 const List<String> kSeedPipedMirrors = <String>[
-  'https://piped.video',        // 204ms
-  'https://drgns.space',        // 551ms
+  'https://kavin.rocks',         // API host (multi-region CDN)
+  'https://drgns.space',         // 551ms
 ];
 
 const List<String> kSeedCobaltMirrors = <String>[
-  'https://squair.xyz',          // 299ms
-  'https://canine.tools',        // 369ms
-  'https://rue-cobalt.xenon.zone',// 416ms
-  'https://kittycat.boo',        // 433ms
-  'https://cobaltapi.cjs.nz',    // 1487ms
+  'https://cobaltapi.squair.xyz',      // 299ms (API subdomain)
+  'https://cobaltapi.kittycat.boo',    // 433ms (API subdomain)
+  'https://cobalt.canine.tools',       // 369ms (API subdomain)
+  'https://rue-cobalt.xenon.zone',     // 416ms
+  'https://cobalt.tame.gg',            // 4514ms (API subdomain)
+  'https://cobaltapi.cjs.nz',          // 1487ms
   'https://api.cobalt.liubquanti.click', // 2891ms
-  'https://tame.gg',             // 4514ms
 ];
 
 enum InstanceTier { invidious, piped, cobalt }
+
+Duration _raceTimeoutFor(InstanceTier tier) {
+  switch (tier) {
+    case InstanceTier.invidious:
+      return _raceTimeoutInvidious;
+    case InstanceTier.piped:
+      return _raceTimeoutPiped;
+    case InstanceTier.cobalt:
+      return _raceTimeoutCobalt;
+  }
+}
 
 class MultiTierInstanceManager {
   MultiTierInstanceManager._();
@@ -126,9 +142,9 @@ class MultiTierInstanceManager {
     _cooldowns[url.trim().replaceAll(RegExp(r'/+$'), '')] = until;
   }
 
-  /// Mark [baseUrl] as failed. 403/429/Turnstile responses get a longer
-  /// cooldown; ordinary timeouts get the standard cooldown. Instance is moved
-  /// to the end of its tier list.
+  /// Mark [baseUrl] as failed. 403/429/Turnstile/Cloudflare responses get a
+  /// longer cooldown; ordinary timeouts get the standard cooldown. Instance is
+  /// moved to the end of its tier list.
   void reportFailure(String baseUrl, {bool isHardFailure = false}) {
     final normalized = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
     final count = (_failureCount[normalized] ?? 0) + 1;
@@ -254,6 +270,7 @@ class MultiTierInstanceManager {
   /// Every instance is launched in parallel. The first one to return a
   /// successful result wins; all others are cancelled. Failures are reported
   /// immediately so the losing instances are cooled down for the next race.
+  /// A per-tier timeout caps the worst case.
   Future<T> executeWithFailover<T>(
     Future<T> Function(String baseUrl) task, {
     required InstanceTier tier,
@@ -308,21 +325,21 @@ class MultiTierInstanceManager {
     }
 
     final result = await completer.future.timeout(
-      _raceTimeout,
+      _raceTimeoutFor(tier),
       onTimeout: () {
         // Timeout before any instance answered: cool down all instances that
         // haven't reported success yet and throw.
         for (final base in bases) {
           reportFailure(base);
         }
-        throw TimeoutException('${tier.name} race timed out', _raceTimeout);
+        throw TimeoutException('${tier.name} race timed out', _raceTimeoutFor(tier));
       },
     );
     return result;
   }
 
-  /// Returns true if [e] is a hard failure (403, 429, Turnstile) that deserves
-  /// an extended cooldown.
+  /// Returns true if [e] is a hard failure (403, 429, Turnstile/Cloudflare)
+  /// that deserves an extended cooldown.
   bool _isHardFailure(Object e) {
     if (e is DioException) {
       final status = e.response?.statusCode;
@@ -332,6 +349,26 @@ class MultiTierInstanceManager {
       if (body.contains('cloudflare')) return true;
     }
     return false;
+  }
+
+  /// Validates that an HTTP response body is JSON (not HTML/Cloudflare).
+  /// Throws if the body looks like HTML, so the racer branch loses and the
+  /// next instance gets a chance.
+  static void assertJsonBody(dynamic data, String tierName) {
+    if (data == null) {
+      throw Exception('${tierName.capitalize()} returned empty body');
+    }
+    final str = data.toString().trim();
+    if (str.isEmpty) {
+      throw Exception('${tierName.capitalize()} returned empty body');
+    }
+    final first = str[0];
+    if (first != '{' && first != '[') {
+      throw Exception(
+        '${tierName.capitalize()} returned non-JSON (likely HTML or '
+        'Cloudflare challenge): ${str.length > 80 ? str.substring(0, 80) : str}',
+      );
+    }
   }
 
   Future<void> _persist() async {
@@ -352,4 +389,8 @@ class MultiTierInstanceManager {
     _disposed = true;
     _dio.close();
   }
+}
+
+extension _StringX on String {
+  String capitalize() => isEmpty ? this : '${this[0].toUpperCase()}${substring(1)}';
 }

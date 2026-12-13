@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
-import '../../services/audio_player_service.dart';
+import '../../services/audio_player_service.dart' show AudioPlayerService, PlaybackUiState;
 import '../../services/dj/dj_controller.dart';
 import '../app_theme.dart';
 import 'artwork.dart';

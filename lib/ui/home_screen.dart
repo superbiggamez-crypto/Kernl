@@ -315,7 +315,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       (context, index) {
                         final category = _categories[index];
                         return PressableCard(
-                          color: category.$3.withValues(alpha: 0.85),
+                          color: category.$3.withOpacity(0.85),
                           onTap: () => widget.onQuickSearch(category.$4),
                           child: SizedBox(
                             height: 76,
@@ -327,7 +327,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                   child: Icon(
                                     category.$2,
                                     size: 82,
-                                    color: Colors.black.withValues(alpha: 0.28),
+                                    color: Colors.black.withOpacity(0.28),
                                   ),
                                 ),
                                 Text(

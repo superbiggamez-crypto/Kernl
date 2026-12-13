@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -21,6 +22,13 @@ import 'offline_intent_parser.dart';
 
 enum DjState { off, starting, live, thinking, speaking, offline, error }
 
+/// Transition type for Smart DJ transitions.
+enum DjTransitionType {
+  cut,
+  crossfade,
+  quickBlend,
+}
+
 class DjPick {
   final Track track;
   final String reason;
@@ -42,7 +50,10 @@ class DjController extends ChangeNotifier {
     QueueCurator? fallbackCurator,
     Future<void> Function(double)? duckMusic,
   })  : _scripts = scripts ?? DjScripts(),
-        _voice = voice ?? DeviceDjVoice(duckMusic: duckMusic),
+        _voice = voice ??
+            (Platform.isIOS || Platform.isAndroid
+                ? DeviceDjVoice(duckMusic: duckMusic)
+                : SilentDjVoice()),
         _nim = nim ?? NimClient(secrets: secrets, config: config) {
     _curator = AiDjCurator(
       extractor: extractor,
@@ -475,22 +486,18 @@ class DjController extends ChangeNotifier {
     var type = switch (raw.first.toString()) {
       'crossfade' => DjTransitionType.crossfade,
       'quick_blend' => DjTransitionType.quickBlend,
-      'fade_out_in' => DjTransitionType.fadeOutIn,
-      'talk_over' => DjTransitionType.talkOver,
       'cut' => DjTransitionType.cut,
-      _ => null,
+      _ => DjTransitionType.crossfade,
     };
     if (type == null) return;
     if (config.transitionStyle == DjTransitionStyle.smoothOnly &&
         type == DjTransitionType.crossfade) {
       type = DjTransitionType.quickBlend;
     }
-    player.requestDjTransition(
-      type,
-      seconds: type == DjTransitionType.crossfade
-          ? (config.crossfadeSeconds > 0 ? config.crossfadeSeconds : 4.0)
-          : null,
-    );
+    player.requestDjTransition(segment.tracks.first,
+        transitionType: type == DjTransitionType.crossfade
+            ? TransitionType.crossfade
+            : TransitionType.cut);
   }
 
   Future<void> _applySegment(CuratedSegment segment,

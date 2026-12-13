@@ -94,6 +94,21 @@ class TempFileManager {
     _cleanupTimer = null;
     _started = false;
   }
+
+  /// Delete the most recently created temp file (the current playback file).
+  Future<void> deleteCurrentTempFile() async {
+    try {
+      final files = await _kernlFiles();
+      if (files.isEmpty) return;
+      // Sort by modified time, newest first
+      files.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
+      if (files.isNotEmpty) {
+        await files.first.delete();
+      }
+    } catch (_) {
+      // Best effort cleanup
+    }
+  }
 }
 
 class _TempFileStat {

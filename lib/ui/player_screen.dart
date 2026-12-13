@@ -2,13 +2,13 @@
 
 import 'dart:async';
 
-import 'package:flutter/material.dart' hide RepeatMode;
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
-import '../models/playback_queue.dart';
+import '../models/playback_queue.dart' hide RepeatMode;
 import '../models/track.dart';
-import '../services/audio_player_service.dart';
+import '../services/audio_player_service.dart' show AudioPlayerService, RepeatMode, PlaybackUiState;
 import '../services/dj/dj_controller.dart';
 import '../services/extractor_service.dart';
 import '../services/features/share_service.dart';

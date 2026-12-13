@@ -440,7 +440,7 @@ class _SearchScreenState extends State<SearchScreen> {
           itemBuilder: (context, index) {
             final item = _categories[index];
             return PressableCard(
-              color: item.$3.withValues(alpha: 0.9),
+              color: item.$3.withOpacity(0.9),
               onTap: () {
                 _controller.text = item.$4;
                 unawaited(_runSearch(item.$4));
@@ -453,7 +453,7 @@ class _SearchScreenState extends State<SearchScreen> {
                     child: Icon(
                       item.$2,
                       size: 78,
-                      color: Colors.black.withValues(alpha: 0.26),
+                      color: Colors.black.withOpacity(0.26),
                     ),
                   ),
                   Text(

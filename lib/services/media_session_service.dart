@@ -1,10 +1,10 @@
 import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
-import 'package:just_audio/just_audio.dart' as ja;
+import 'package:just_audio/just_audio.dart' as ja hide ProcessingState;
 
 import '../models/track.dart';
-import 'audio_player_service.dart';
+import 'audio_player_service.dart' as kernl;
 import 'extractor_service.dart';
 import 'history_manager.dart';
 
@@ -23,7 +23,7 @@ class KernlAudioHandler extends BaseAudioHandler
     _sync();
   }
 
-  final AudioPlayerService player;
+  final kernl.AudioPlayerService player;
   final ExtractorService extractor;
   final HistoryManager history;
 
@@ -76,7 +76,7 @@ class KernlAudioHandler extends BaseAudioHandler
     final playing = player.isPlaying;
     playbackState.add(
       PlaybackState(
-        processingState: state == PlaybackUiState.error
+        processingState: state == kernl.PlaybackUiState.error
             ? AudioProcessingState.error
             : _map(player.processingState),
         playing: playing,
@@ -92,12 +92,13 @@ class KernlAudioHandler extends BaseAudioHandler
     );
   }
 
-  AudioProcessingState _map(ja.ProcessingState state) => switch (state) {
-        ja.ProcessingState.idle => AudioProcessingState.idle,
-        ja.ProcessingState.loading => AudioProcessingState.loading,
-        ja.ProcessingState.buffering => AudioProcessingState.buffering,
-        ja.ProcessingState.ready => AudioProcessingState.ready,
-        ja.ProcessingState.completed => AudioProcessingState.completed,
+  AudioProcessingState _map(kernl.ProcessingState state) => switch (state) {
+        kernl.ProcessingState.idle => AudioProcessingState.idle,
+        kernl.ProcessingState.loading => AudioProcessingState.loading,
+        kernl.ProcessingState.buffering => AudioProcessingState.buffering,
+        kernl.ProcessingState.ready => AudioProcessingState.ready,
+        kernl.ProcessingState.paused => AudioProcessingState.ready,
+        kernl.ProcessingState.completed => AudioProcessingState.completed,
       };
 
   /// Detach from the player when the app shell is disposed.

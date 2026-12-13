@@ -229,8 +229,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     child: Text('Auto'),
                   ),
                   DropdownMenuItem(
+                    value: AudioQuality.lossless,
+                    child: Text('Lossless (FLAC)'),
+                  ),
+                  DropdownMenuItem(
+                    value: AudioQuality.high320,
+                    child: Text('320 kbps'),
+                  ),
+                  DropdownMenuItem(
                     value: AudioQuality.high,
                     child: Text('High'),
+                  ),
+                  DropdownMenuItem(
+                    value: AudioQuality.medium,
+                    child: Text('Medium'),
+                  ),
+                  DropdownMenuItem(
+                    value: AudioQuality.low,
+                    child: Text('Low'),
                   ),
                   DropdownMenuItem(
                     value: AudioQuality.dataSaver,
@@ -508,7 +524,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   String _qualityLabel(AudioQuality quality) => switch (quality) {
         AudioQuality.auto => 'Auto (recommended)',
+        AudioQuality.lossless => 'Lossless (FLAC)',
+        AudioQuality.high320 => '320 kbps',
         AudioQuality.high => 'Prefer highest bitrate',
+        AudioQuality.medium => 'Prefer medium bitrate',
+        AudioQuality.low => 'Prefer lower bitrate',
         AudioQuality.dataSaver => 'Prefer smallest bitrate',
       };
 

@@ -8,6 +8,7 @@ import '../models/track.dart';
 import 'dj/dj_controller.dart';
 import 'extractor_service.dart';
 import 'history_manager.dart';
+import 'sponsorblock_service.dart';
 
 /// Real playback engine using media_kit (libmpv) for cross-platform audio.
 ///
@@ -31,6 +32,12 @@ class AudioPlayerService extends ChangeNotifier {
 
   /// Local tracking of playlist mode since media_kit doesn't expose it via configuration getter
   media_kit.PlaylistMode _playlistMode = media_kit.PlaylistMode.none;
+
+  // SponsorBlock integration
+  final SponsorBlockService _sponsorBlock = SponsorBlockService();
+  List<SponsorSegment> _currentSegments = [];
+  Timer? _segmentSkipTimer;
+  bool _skipSegmentsEnabled = true;
 
   // Stream-based accessors for UI binding
   final StreamController<Duration> _positionController = StreamController<Duration>.broadcast();
@@ -243,12 +250,70 @@ class AudioPlayerService extends ChangeNotifier {
         debugPrint('[AudioPlayerService] Player buffering: $buffering');
         notifyListeners();
       });
+
+      // Fetch and setup SponsorBlock segments for YouTube tracks
+      if (_skipSegmentsEnabled && track.source == 'youtube') {
+        _loadSponsorSegments(track.id);
+      }
     } catch (e, st) {
       debugPrint('[AudioPlayerService] media_kit play failed: $e\n$st');
       rethrow;
     }
 
     notifyListeners();
+  }
+
+  /// Load SponsorBlock segments for a video and setup auto-skip
+  Future<void> _loadSponsorSegments(String videoId) async {
+    try {
+      final segments = await _sponsorBlock.getSegments(videoId);
+      _currentSegments = segments;
+      debugPrint('[AudioPlayerService] Loaded ${segments.length} SponsorBlock segments for $videoId');
+      
+      // Setup segment skip timer
+      _setupSegmentSkipTimer();
+    } catch (e) {
+      debugPrint('[AudioPlayerService] SponsorBlock error: $e');
+    }
+  }
+
+  /// Setup timer to skip sponsored segments
+  void _setupSegmentSkipTimer() {
+    _segmentSkipTimer?.cancel();
+    
+    if (_currentSegments.isEmpty) return;
+    
+    // Check current position against segments periodically
+    _segmentSkipTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
+      if (!_skipSegmentsEnabled || _currentSegments.isEmpty || !isPlaying) {
+        timer.cancel();
+        return;
+      }
+      
+      final currentPos = position.inMilliseconds.toDouble();
+      
+      for (final segment in _currentSegments) {
+        final startMs = (segment.startTime * 1000).round();
+        final endMs = (segment.endTime * 1000).round();
+        
+        if (currentPos >= startMs && currentPos < endMs) {
+          // We're in a sponsored segment - skip to end
+          debugPrint('[AudioPlayerService] Skipping SponsorBlock segment: ${segment.type} at ${segment.startTime}s-${segment.endTime}s');
+          seekTo(Duration(milliseconds: endMs));
+          break;
+        }
+      }
+    });
+  }
+
+  /// Toggle SponsorBlock segment skipping
+  void setSkipSegmentsEnabled(bool enabled) {
+    _skipSegmentsEnabled = enabled;
+    if (!enabled) {
+      _segmentSkipTimer?.cancel();
+    } else if (_currentSegments.isNotEmpty) {
+      _setupSegmentSkipTimer();
+    }
   }
 
   /// Alias for [playTrack] for API compatibility.
@@ -385,6 +450,8 @@ class AudioPlayerService extends ChangeNotifier {
   @override
   Future<void> dispose() async {
     _stopAutoSkipTimer();
+    _segmentSkipTimer?.cancel();
+    _sponsorBlock.dispose();
     await _player.dispose();
     super.dispose();
   }

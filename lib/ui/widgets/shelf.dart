@@ -32,7 +32,7 @@ class ShelfCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(AppRadius.card),
         child: PressableCard(
           padding: const EdgeInsets.all(10),
-          color: accent.withValues(alpha: 0.35),
+          color: accent.withOpacity(0.35),
           onTap: onTap,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

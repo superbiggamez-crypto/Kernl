@@ -14,14 +14,17 @@ import 'dj/dj_controller.dart';
 import 'history_manager.dart';
 import 'instance_manager.dart';
 import 'temp_file_manager.dart';
+import 'youtube_stream_extractor.dart';
 
 /// Audio quality preference for stream selection.
 enum AudioQuality {
   auto,
-  high,
-  medium,
-  low,
-  dataSaver,
+  lossless,      // FLAC/lossless (requires source support)
+  high,          // Opus 251/256 AAC ~160-256kbps
+  high320,       // 320kbps AAC/MP3 (requires source support)
+  medium,        // ~128kbps
+  low,           // ~70kbps
+  dataSaver,     // Opus 249 ~50kbps
 }
 
 /// Internal store for server secrets (API keys, etc.).
@@ -209,6 +212,7 @@ class ExtractorService {
         _firstBusyRetryDelay = firstBusyRetryDelay,
         _secondBusyRetryDelay = secondBusyRetryDelay,
         _candidateResolveBudget = candidateResolveBudget,
+        _youtubeExtractor = YouTubeStreamExtractor(),
         _busyRetryController = StreamController<BusyRetryStatus>.broadcast() {
     _busyRetryController.add(const BusyRetryStatus(
       attempt: 0,
@@ -266,6 +270,9 @@ class ExtractorService {
   // Player JS cache for n-parameter signature transformation
   _PlayerJsCache? _playerJsCache;
   static const Duration _playerJsCacheTtl = Duration(hours: 6);
+
+  /// YouTube stream extractor with full yt-dlp/zemer-cipher logic
+  late final YouTubeStreamExtractor _youtubeExtractor;
 
   // Busy retry status
   final StreamController<BusyRetryStatus> _busyRetryController;
@@ -1033,80 +1040,8 @@ class ExtractorService {
   Future<String> getStreamUrl(Track track) => resolveStreamUrl(track);
 
   Future<String?> _resolveYouTubeMusicStream(String videoId) async {
-    final body = {
-      'context': _ytMusicContext(),
-      'videoId': videoId,
-      'playbackContext': {
-        'contentPlaybackContext': {
-          'html5Preference': 'HTML5_PREF_WANTS',
-          'signatureTimestamp': (DateTime.now().millisecondsSinceEpoch / 1000).round().toString(),
-        },
-      },
-      'params': 'gAAA', // Music player params
-    };
-
-    final response = await _postInnerTube('player', body);
-    if (response == null) return null;
-
-    final streamingData = response['streamingData'] as Map<String, dynamic>?;
-    if (streamingData == null) return null;
-
-    // Extract audio-only adaptive formats (skip progressive/video formats)
-    final adaptiveFormats = (streamingData['adaptiveFormats'] as List<dynamic>?) ?? <dynamic>[];
-    final audioFormats = adaptiveFormats
-        .whereType<Map<String, dynamic>>()
-        .where((f) => (f['mimeType'] as String? ?? '').startsWith('audio/'))
-        .toList();
-
-    if (audioFormats.isEmpty) return null;
-
-    // Pre-filter by quality setting to avoid sorting unwanted formats
-    final qualityFiltered = _filterByQuality(audioFormats);
-    if (qualityFiltered.isEmpty) return null;
-
-    // Pre-compute bitrate once per format for sorting efficiency
-    final formatsWithMeta = qualityFiltered.map((f) {
-      final itag = (f['itag'] as num?)?.toInt() ?? 0;
-      final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
-      final rank = _formatRank(itag);
-      return _FormatCandidate(f, itag, bitrate, rank);
-    }).toList();
-
-    // Sort by rank desc, then bitrate desc
-    formatsWithMeta.sort((a, b) {
-      if (a.rank != b.rank) return b.rank.compareTo(a.rank);
-      return b.bitrate.compareTo(a.bitrate);
-    });
-
-    // Try each candidate: direct URL first, then signature cipher, then n-parameter
-    for (final candidate in formatsWithMeta) {
-      final format = candidate.format;
-
-      // 1. Direct URL (no signature)
-      final url = format['url'] as String?;
-      if (url != null && url.isNotEmpty) {
-        return url;
-      }
-
-      // 2. Signature cipher (pre-signed 's' or 'sig' parameter)
-      final cipher = format['signatureCipher'] as String?;
-      if (cipher != null && cipher.isNotEmpty) {
-        final params = Uri.splitQueryString(cipher);
-        final sigUrl = params['url'];
-        final sig = params['s'] ?? params['sig'];
-        if (sigUrl != null && sig != null) {
-          return '$sigUrl&sig=$sig';
-        }
-      }
-
-      // 3. n-parameter (requires JS descrambling) - attempt with extracted player
-      final nParam = format['n'] as String?;
-      if (nParam != null && nParam.isNotEmpty) {
-        final descrambled = await _descrambleSignature(videoId, nParam, format);
-        if (descrambled != null) return descrambled;
-      }
-    }
-    return null;
+    // Use the new YouTubeStreamExtractor with full yt-dlp/zemer-cipher logic
+    return _youtubeExtractor.extractStreamUrl(videoId, quality: quality);
   }
 
   /// Filter formats by current quality setting.
@@ -1115,6 +1050,15 @@ class ExtractorService {
       case AudioQuality.auto:
       case AudioQuality.high:
         return formats; // All formats
+      case AudioQuality.lossless:
+        // Prefer FLAC lossless itags
+        return formats.where((f) => (f['itag'] as num?)?.toInt() == 337 || (f['itag'] as num?)?.toInt() == 338).toList();
+      case AudioQuality.high320:
+        // Prefer 320kbps itags
+        return formats.where((f) {
+          final itag = (f['itag'] as num?)?.toInt() ?? 0;
+          return itag == 325 || itag == 328 || ((f['bitrate'] as num?)?.toInt() ?? 0) >= 256000;
+        }).toList();
       case AudioQuality.medium:
         // Cap at ~128kbps (AAC 140, Opus 250/249)
         return formats.where((f) {
@@ -1918,6 +1862,7 @@ class ExtractorService {
     _client.close();
     _searchCache.clear();
     _streamCache.clear();
+    _youtubeExtractor.dispose();
   }
 }
 

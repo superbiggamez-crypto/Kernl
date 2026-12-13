@@ -7,7 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/track.dart';
-import '../services/audio_player_service.dart';
+import '../services/audio_player_service.dart' show AudioPlayerService, PlaybackUiState;
 import 'app_theme.dart';
 import 'widgets/artwork.dart';
 
@@ -157,7 +157,7 @@ class QueueScreen extends StatelessWidget {
                       else
                         SliverReorderableList(
                           itemCount: queue.length,
-                          onReorderItem: (oldIndex, newIndex) {
+                          onReorder: (oldIndex, newIndex) {
                             HapticFeedback.selectionClick();
                             player.moveTrackTo(oldIndex, newIndex);
                           },
