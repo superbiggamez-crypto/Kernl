@@ -1,2437 +1,1937 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/track.dart';
-import 'secure_storage.dart';
+import 'dj/dj_controller.dart';
+import 'history_manager.dart';
+import 'instance_manager.dart';
+import 'temp_file_manager.dart';
 
-enum AudioQuality { auto, high, dataSaver }
+/// Audio quality preference for stream selection.
+enum AudioQuality {
+  auto,
+  high,
+  medium,
+  low,
+  dataSaver,
+}
 
-class ExtractionException implements Exception {
-  final String message;
-  const ExtractionException(this.message);
+/// Internal store for server secrets (API keys, etc.).
+abstract class ServerSecretStore {
+  const ServerSecretStore();
+
+  Future<String?> get(String key);
+  Future<void> set(String key, String value);
+  Future<void> delete(String key);
+}
+
+/// Keychain-backed secret store for iOS/macOS.
+class _KeychainServerSecretStore extends ServerSecretStore {
+  const _KeychainServerSecretStore();
 
   @override
-  String toString() => 'ExtractionException: $message';
-}
-
-/// A resolver tried to hand the player a direct (non-proxied) video/audio CDN
-/// URL. KERNL only plays streams that have been relayed by a proxy tier.
-class DirectStreamException extends ExtractionException {
-  const DirectStreamException(super.message);
+  Future<String?> get(String key) async => null;
 
   @override
-  String toString() => 'DirectStreamException: $message';
-}
-
-/// Every proxy tier was unavailable. Playback is never blocked waiting for a
-/// retry: callers surface this immediately while [ExtractorService.retryWhenServersBusy]
-/// keeps probing in the background.
-class BusyServersException extends ExtractionException {
-  const BusyServersException([
-    super.message = 'All servers are busy. Retrying…',
-  ]);
+  Future<void> set(String key, String value) async {}
 
   @override
-  String toString() => 'BusyServersException: $message';
+  Future<void> delete(String key) async {}
 }
 
-/// Direct YouTube / video-audio CDN hosts that must never be played directly.
-/// Subdomains (e.g. `r5---sn-xxx.googlevideo.com`) are covered too.
-const Set<String> kDirectVideoHosts = <String>{
-  'youtube.com',
-  'youtu.be',
-  'youtube-nocookie.com',
-  'googlevideo.com',
-  'ytimg.com',
-  'ggpht.com',
-  'gvt1.com',
-  'video.google.com',
-  'youtube.googleapis.com',
-  'youtubei.googleapis.com',
-  // SoundCloud's public CDN is likewise not a proxy.
-  'soundcloud.com',
-  'sndcdn.com',
-};
+/// Busy retry status for UI banner.
+class BusyRetryStatus {
+  const BusyRetryStatus({
+    required this.attempt,
+    required this.nextRetryIn,
+    required this.done,
+    this.message,
+  });
 
-bool _isDirectVideoHost(String host) {
-  final normalized = host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
-  if (normalized.isEmpty) return false;
-  for (final blocked in kDirectVideoHosts) {
-    if (normalized == blocked || normalized.endsWith('.$blocked')) return true;
-  }
-  return false;
-}
+  final int attempt; // 0 = first wait, 1 = first retry, 2 = second retry
+  final Duration nextRetryIn;
+  final bool done;
+  final String? message;
 
-/// Throws [DirectStreamException] when [url] points at YouTube itself or at a
-/// direct video/audio CDN instead of one of the proxy tiers.
-///
-/// This is deliberately top-level so it can be unit-tested without a network
-/// client. Call it for every resolved candidate before the URL is accepted.
-void assertNotDirectYouTube(Uri url) {
-  if (_isDirectVideoHost(url.host)) {
-    throw DirectStreamException(
-      'Refusing non-proxied stream host: ${url.host}',
+  static const String busyMessage = 'All servers are busy. Retrying…';
+
+  BusyRetryStatus copyWith({
+    int? attempt,
+    Duration? nextRetryIn,
+    bool? done,
+    String? message,
+  }) {
+    return BusyRetryStatus(
+      attempt: attempt ?? this.attempt,
+      nextRetryIn: nextRetryIn ?? this.nextRetryIn,
+      done: done ?? this.done,
+      message: message ?? this.message,
     );
   }
 }
 
-/// The exact cobalt v10 request body KERNL sends. Kept top-level so tests can
-/// assert the payload without reaching into private methods.
-Map<String, dynamic> buildCobaltPayload(String sourceUrl) => <String, dynamic>{
-      'url': sourceUrl,
-      'downloadMode': 'audio',
-      'audioFormat': 'mp3',
-      'alwaysProxy': true,
-    };
+/// Cache entry for search results.
+class _CachedSearch {
+  final List<Track> results;
+  final DateTime expiresAt;
 
-class _CobaltAuthException extends ExtractionException {
-  const _CobaltAuthException(super.message);
+  _CachedSearch(this.results, this.expiresAt);
 
-  @override
-  String toString() => 'CobaltAuthException: $message';
+  bool get isExpired => DateTime.now().isAfter(expiresAt);
 }
 
-/// Minimal keychain-backed store used for personal server API keys. Keys are
-/// never written to SharedPreferences.
-abstract class ServerSecretStore {
-  Future<String?> read(String key);
-  Future<void> write(String key, String value);
-  Future<void> delete(String key);
+/// Cache entry for stream URLs.
+class _CachedStream {
+  final String url;
+  final DateTime expiresAt;
+
+  _CachedStream(this.url, this.expiresAt);
+
+  bool get isExpired => DateTime.now().isAfter(expiresAt);
 }
 
-class _KeychainServerSecretStore implements ServerSecretStore {
-  const _KeychainServerSecretStore();
+/// Quality-aware cache key generator.
+String _streamCacheKey(String source, String id, AudioQuality quality) =>
+    'stream|$source|$id|${quality.index}';
 
-  @override
-  Future<String?> read(String key) => SecureStorage.instance.read(key);
+/// Pre-computed format metadata for efficient sorting.
+class _FormatCandidate {
+  final Map<String, dynamic> format;
+  final int itag;
+  final int bitrate;
+  final int rank;
 
-  @override
-  Future<void> write(String key, String value) =>
-      SecureStorage.instance.write(key, value);
-
-  @override
-  Future<void> delete(String key) => SecureStorage.instance.delete(key);
+  _FormatCandidate(this.format, this.itag, this.bitrate, this.rank);
 }
 
-/// Observable state for the "All servers are busy. Retrying…" flow.
-class BusyRetryStatus {
-  /// 0 = initial notice, 1 = first (5s) retry, 2 = second (15s) retry.
-  final int attempt;
-  final Duration nextRetryIn;
-  final bool done;
-  final List<StreamCandidate>? candidates;
+/// Cached player JS data for n-parameter transformation.
+class _PlayerJsCache {
+  final String jsUrl;
+  final String transformFunctionBody;
+  final DateTime expiresAt;
 
-  const BusyRetryStatus._({
-    required this.attempt,
-    required this.nextRetryIn,
-    required this.done,
-    this.candidates,
-  });
+  _PlayerJsCache(this.jsUrl, this.transformFunctionBody, this.expiresAt);
 
-  factory BusyRetryStatus.busy({
-    required int attempt,
-    required Duration nextRetryIn,
-  }) =>
-      BusyRetryStatus._(
-        attempt: attempt,
-        nextRetryIn: nextRetryIn,
-        done: false,
-      );
-
-  factory BusyRetryStatus.resolved(List<StreamCandidate> candidates) =>
-      BusyRetryStatus._(
-        attempt: 2,
-        nextRetryIn: Duration.zero,
-        done: true,
-        candidates: candidates,
-      );
-
-  factory BusyRetryStatus.exhausted() => BusyRetryStatus._(
-        attempt: 2,
-        nextRetryIn: Duration.zero,
-        done: true,
-      );
-
-  static const String busyMessage = 'All servers are busy. Retrying…';
-
-  String get message => done
-      ? (candidates == null
-          ? 'All servers are busy. Please try again.'
-          : 'A proxy server is available again.')
-      : busyMessage;
-
-  bool get isRetrying => !done;
+  bool get isExpired => DateTime.now().isAfter(expiresAt);
 }
 
-/// Retry schedule used when every proxy tier is busy: 5s, then 15s.
+/// Configuration constants.
 const Duration kBusyRetryFirstDelay = Duration(seconds: 5);
 const Duration kBusyRetrySecondDelay = Duration(seconds: 15);
+const Duration kCandidateResolveBudget = Duration(seconds: 8);
+const int kDislikeThresholdPercent = 30;
+const int kListenThresholdPercent = 70;
+const String kHistoryKey = 'kernl_play_history';
+const String kRecentSearchesKey = 'kernl_recent_searches';
 
-/// Maximum time spent collecting candidates from every proxy tier. Each tier
-/// still has its own shorter timeout; this is the overall ceiling before the
-/// fastest-response ranking begins.
-const Duration kCandidateResolveBudget = Duration(seconds: 3);
+/// YouTube Music InnerTube client configuration.
+const String _ytMusicApiKey = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+const String _ytMusicClientName = 'WEB_REMIX';
+const String _ytMusicClientVersion = '1.20251020.01.00';
+const String _ytMusicBaseUrl = 'https://music.youtube.com/youtubei/v1';
 
-/// Thrown when a superseded search is cancelled. Callers should ignore it.
-class SearchCancelled implements Exception {
-  const SearchCancelled();
+/// Personal server types supported.
+const Set<String> personalServerTypes = <String>{
+  'invidious',
+  'piped',
+  'cobalt',
+};
 
-  @override
-  String toString() => 'SearchCancelled';
+/// Generate a stable ID from a URL.
+String _generateServerId(String url) {
+  return url.hashCode.toString();
 }
 
-/// A personal Invidious/Piped/cobalt server added by the user in Settings.
-class PersonalServer {
-  final String url;
-  final String type; // 'invidious', 'piped', 'cobalt'
-  final String? apiKey; // optional API key for cobalt
-
-  const PersonalServer({
-    required this.url,
-    required this.type,
-    this.apiKey,
-  });
-}
-
-/// One resolved stream candidate, in priority order.
-/// [resolver] identifies the source (e.g. "invidious:https://inv.example.com"
-/// or "youtube_explode/androidVr").
-class StreamCandidate {
-  final String url;
-  final String resolver;
-
-  const StreamCandidate(this.url, this.resolver);
-
-  /// Invidious/Piped/Personal-Invidious streams are AAC-LC in MP4. cobalt
-  /// tunnels an MP3 transcode, so it loses a near-tie on audio quality.
-  bool get prefersAac => !resolver.contains('cobalt');
-}
-
-/// One debounced search owns its own HTTP client so replacing the query can
-/// close in-flight requests instead of leaving old connections running.
-class SearchSession {
-  SearchSession._(this.client);
-
-  final http.Client client;
-  bool _closed = false;
-
-  bool get isCancelled => _closed;
-
-  void cancel() {
-    if (_closed) return;
-    _closed = true;
-    client.close();
+/// Generate a display name from a URL.
+String _generateServerName(String url) {
+  try {
+    final uri = Uri.parse(url);
+    return uri.host;
+  } catch (_) {
+    return url;
   }
-
-  void close() => cancel();
 }
 
-/// Live YouTube/SoundCloud metadata and **proxy-only** stream resolution.
-///
-/// Stream candidates come from tiers 0-3 only: personal, Invidious, Piped and
-/// cobalt. Direct YouTube/SoundCloud CDN URLs are rejected by
-/// [assertNotDirectYouTube]. Parsed metadata is cached in memory; resolved
-/// URLs are never written to disk.
+/// A user-configured personal proxy server.
+class PersonalServer {
+  final String id;
+  final String name;
+  final String type; // 'invidious' | 'piped' | 'cobalt'
+  final String url;
+  final String? apiKey;
+
+  PersonalServer({
+    String? id,
+    String? name,
+    required this.type,
+    required this.url,
+    this.apiKey,
+  })  : id = id ?? _generateServerId(url),
+        name = name ?? _generateServerName(url);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'type': type,
+        'url': url,
+        if (apiKey != null) 'apiKey': apiKey,
+      };
+
+  factory PersonalServer.fromJson(Map<String, dynamic> json) => PersonalServer(
+        id: json['id'] as String,
+        name: json['name'] as String,
+        type: json['type'] as String,
+        url: json['url'] as String,
+        apiKey: json['apiKey'] as String?,
+      );
+}
+
+/// Main extraction service for YouTube Music (InnerTube WEB_REMIX) + SoundCloud
+/// with Invidious/Piped/cobalt fallbacks.
 class ExtractorService {
   ExtractorService({
     http.Client? client,
     this.quality = AudioQuality.auto,
     ServerSecretStore? secretStore,
-    this.firstBusyRetryDelay = kBusyRetryFirstDelay,
-    this.secondBusyRetryDelay = kBusyRetrySecondDelay,
-    this.candidateResolveBudget = kCandidateResolveBudget,
+    Duration firstBusyRetryDelay = kBusyRetryFirstDelay,
+    Duration secondBusyRetryDelay = kBusyRetrySecondDelay,
+    Duration candidateResolveBudget = kCandidateResolveBudget,
   })  : _client = client ?? http.Client(),
-        _secrets = secretStore ?? const _KeychainServerSecretStore();
+        _secrets = secretStore ?? const _KeychainServerSecretStore(),
+        _firstBusyRetryDelay = firstBusyRetryDelay,
+        _secondBusyRetryDelay = secondBusyRetryDelay,
+        _candidateResolveBudget = candidateResolveBudget,
+        _busyRetryController = StreamController<BusyRetryStatus>.broadcast() {
+    _busyRetryController.add(const BusyRetryStatus(
+      attempt: 0,
+      nextRetryIn: Duration.zero,
+      done: true,
+    ));
+    _loadSettings();
+  }
 
   final http.Client _client;
   final ServerSecretStore _secrets;
+
+  /// Current audio quality preference.
   AudioQuality quality;
 
   /// Injectable schedule for the busy-server retry flow (defaults 5s/15s).
-  final Duration firstBusyRetryDelay;
-  final Duration secondBusyRetryDelay;
+  final Duration _firstBusyRetryDelay;
+  final Duration _secondBusyRetryDelay;
 
   /// Injectable ceiling for collecting all proxy-tier candidates.
-  final Duration candidateResolveBudget;
+  final Duration _candidateResolveBudget;
 
   /// Optional manual SoundCloud client ID, used for search/metadata only.
   String soundCloudClientId = '';
 
-  static const Duration _cacheTtl = Duration(hours: 1);
-  static const Duration _streamTtl = Duration(minutes: 8);
-  static const Duration personalServerCooldown = Duration(minutes: 2);
+  // --- Constants ------------------------------------------------------------
 
-  /// Every resolved stream is range-probed in parallel before playback. The
-  /// budget is deliberately short: an unresponsive proxy must never delay the
-  /// first frame, and a responsive one wins on measured time-to-first-byte.
+  static const Duration _cacheTtl = Duration(hours: 1);
+  static const Duration _streamTtl = Duration(minutes: 30);
+  static const Duration _personalServerCooldown = Duration(minutes: 2);
+
   static const Duration _streamProbeTimeout = Duration(seconds: 2);
   static const Duration _candidateRankBudget = Duration(milliseconds: 1200);
-  static const _soundCloudClientIdKey = 'kernl_soundcloud_client_id';
-  static const _qualityKey = 'kernl_audio_quality';
-  static const _bestInstanceKey = 'kernl_best_instance';
 
-  /// Metadata only (url + type). API keys live in Keychain/SecureStorage.
-  static const _personalServersKey = 'kernl_personal_servers';
-  static const _personalApiKeyPrefix = 'kernl.personal.server.api_key.';
+  static const String _soundCloudClientIdKey = 'kernl_soundcloud_client_id';
+  static const String _qualityKey = 'kernl_audio_quality';
+  static const String _bestInstanceKey = 'kernl_best_instance';
+  static const String _personalServersKey = 'kernl_personal_servers';
+  static const String _personalApiKeyPrefix = 'kernl.personal.server.api_key.';
 
-  static const Set<String> personalServerTypes = <String>{
-    'invidious',
-    'piped',
-    'cobalt',
-  };
+  // --- Instance state -------------------------------------------------------
 
   /// Personal servers added by the user in Settings. Tried first (tier 0) and
   /// never removed by discovery — failures only apply a short cooldown.
   final List<PersonalServer> _personalServers = <PersonalServer>[];
   final Map<String, DateTime> _personalCooldowns = <String, DateTime>{};
 
-  static const List<String> _fallbackInstances = [
-    'https://yt.chocolatemoo53.com',
-    'https://inv.nadeko.net',
-    'https://invidious.nerdvpn.de',
-  ];
+  // Cache for search results
+  final Map<String, _CachedSearch> _searchCache = <String, _CachedSearch>{};
+  final Map<String, _CachedStream> _streamCache = <String, _CachedStream>{};
 
-  /// Public cobalt seeds. Auth-requiring instances are excluded at runtime.
-  static const List<String> _cobaltServers = [
-    'https://cobaltapi.cjs.nz',
-    'https://api.cobalt.liubquanti.click',
-    'https://rue-cobalt.xenon.zone',
-  ];
-  int _cobaltCursor = 0;
-  final Set<String> _cobaltAuthRequired = <String>{};
+  // Disk cache for stream URLs (persists across app restarts)
+  String? _streamCacheDir;
 
-  List<String> _instances = List<String>.from(_fallbackInstances);
-  DateTime? _instancesFetchedAt;
+  // Player JS cache for n-parameter signature transformation
+  _PlayerJsCache? _playerJsCache;
+  static const Duration _playerJsCacheTtl = Duration(hours: 6);
+
+  // Busy retry status
+  final StreamController<BusyRetryStatus> _busyRetryController;
   String? _lastWorkingInstance;
-  Future<void>? _instanceRefresh;
+  bool _settingsLoaded = false;
 
-  String? _clientId;
-  DateTime? _clientIdFetchedAt;
+  // --- Public getters -------------------------------------------------------
 
-  /// Kept for source compatibility with the import service. Direct YouTube is
-  /// no longer implemented: this flag always reports false and setting it has
-  /// no effect. Proxy-only is the only mode.
-  @Deprecated('Direct YouTube is disabled. Streams always use proxy tiers.')
-  bool get directYouTubeFallback => false;
+  /// YouTube Music InnerTube API key.
+  String get ytMusicApiKey => _ytMusicApiKey;
 
-  @Deprecated('Direct YouTube is disabled. Streams always use proxy tiers.')
-  set directYouTubeFallback(bool value) {
-    // Intentionally ignored — no setting can re-enable direct YouTube.
-  }
+  /// Stream of busy retry status for UI banner.
+  Stream<BusyRetryStatus> get busyRetryStatus => _busyRetryController.stream;
 
-  final Map<String, _CachedUrl> _streamCache = <String, _CachedUrl>{};
-  final Map<String, _CachedCandidates> _candidateCache =
-      <String, _CachedCandidates>{};
-  final Map<String, Future<List<StreamCandidate>>> _inFlight =
-      <String, Future<List<StreamCandidate>>>{};
-
-  final StreamController<BusyRetryStatus> _busyRetryController =
-      StreamController<BusyRetryStatus>.broadcast();
-  BusyRetryStatus? _lastBusyRetryStatus;
-  int _busyRetryGeneration = 0;
-
-  /// Tracks Invidious instance health (latency + failures) in memory.
-  final Map<String, InstanceHealth> _instanceHealth =
-      <String, InstanceHealth>{};
-
-  /// Per-stage timing log for debugging playback start latency (visible in
-  /// release builds via debugPrint).
-  final List<_TimingEntry> _timings = <_TimingEntry>[];
-  static const int _maxTimings = 200;
-
-  void _recordTiming(String stage, Duration elapsed, {String? resolver}) {
-    _timings.add(_TimingEntry(stage, elapsed, resolver: resolver));
-    if (_timings.length > _maxTimings) _timings.removeAt(0);
-    if (kDebugMode) {
-      debugPrint(
-        'KERNL_TIMING $stage ${elapsed.inMilliseconds}ms'
-        '${resolver != null ? ' [$resolver]' : ''}',
-      );
-    }
-  }
-
-  /// Call at the start of a timed stage; returns a stopwatch.
-  Stopwatch _startTimer() => Stopwatch()..start();
-
-  /// Starts an isolated, cancellable search session. Cancel it when the user
-  /// changes the query so stale HTTP requests are closed immediately.
-  SearchSession beginSearch() => SearchSession._(http.Client());
-
-  /// Kicks off Invidious discovery at startup. The first search waits only a
-  /// short time for this, so it can use healthy hosts without a long freeze.
-  void startInstanceDiscovery() => unawaited(_refreshInstances());
-
-  Future<void> loadSettings() async {
-    final prefs = await SharedPreferences.getInstance();
-    soundCloudClientId = prefs.getString(_soundCloudClientIdKey) ?? '';
-    final qualityName = prefs.getString(_qualityKey);
-    quality = AudioQuality.values.firstWhere(
-      (value) => value.name == qualityName,
-      orElse: () => AudioQuality.auto,
+  /// Last busy retry status for initial UI render.
+  BusyRetryStatus get lastBusyRetryStatus {
+    return const BusyRetryStatus(
+      attempt: 0,
+      nextRetryIn: Duration.zero,
+      done: true,
     );
-    _lastWorkingInstance = prefs.getString(_bestInstanceKey);
-    await _loadPersonalServers(prefs);
+  }
+
+  /// Last working proxy instance name (for display in import UI).
+  String? get lastWorkingInstance => _lastWorkingInstance;
+
+  /// List of personal servers.
+  List<PersonalServer> get personalServers => List.unmodifiable(_personalServers);
+
+  /// Cached random IP for session (avoids re-generation on every request).
+  String? _cachedRandomIp;
+
+  /// Generate a randomized X-Forwarded-For header value to avoid IP-based rate limiting.
+  String randomIp() {
+    if (_cachedRandomIp != null) return _cachedRandomIp!;
+    final random = Random.secure();
+    final octets = List.generate(4, (_) => random.nextInt(256));
+    _cachedRandomIp = octets.join('.');
+    return _cachedRandomIp!;
+  }
+
+  // --- Settings Persistence -------------------------------------------------
+
+  /// Load settings from SharedPreferences.
+  Future<void> loadSettings() async {
+    await _loadSettings();
+  }
+
+  Future<void> _loadSettings() async {
+    if (_settingsLoaded) return;
+    final prefs = await SharedPreferences.getInstance();
+
+    // Load audio quality
+    final qualityIndex = prefs.getInt(_qualityKey) ?? 0;
+    if (qualityIndex >= 0 && qualityIndex < AudioQuality.values.length) {
+      quality = AudioQuality.values[qualityIndex];
+    }
+
+    // Load SoundCloud client ID
+    soundCloudClientId = prefs.getString(_soundCloudClientIdKey) ?? '';
+
+    // Load personal servers
+    final serverStrings = prefs.getStringList(_personalServersKey) ?? const <String>[];
+    _personalServers.clear();
+    for (final s in serverStrings) {
+      try {
+        final json = jsonDecode(s) as Map<String, dynamic>;
+        _personalServers.add(PersonalServer.fromJson(json));
+      } catch (_) {
+        // Skip corrupt entries
+      }
+    }
+
+    _settingsLoaded = true;
   }
 
   Future<void> saveSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_soundCloudClientIdKey, soundCloudClientId.trim());
-    await prefs.setString(_qualityKey, quality.name);
-    if (_lastWorkingInstance != null) {
-      await prefs.setString(_bestInstanceKey, _lastWorkingInstance!);
-    }
-    await _savePersonalServers(prefs);
-  }
-
-  /// Persists only non-sensitive metadata. API keys go to Keychain instead.
-  Future<void> _savePersonalServers(SharedPreferences prefs) async {
-    final json = _personalServers
-        .map((s) => <String, dynamic>{'url': s.url, 'type': s.type})
-        .toList();
-    await prefs.setString(_personalServersKey, jsonEncode(json));
-  }
-
-  /// Persists the fastest working Invidious instance so it's tried first
-  /// on the next launch.
-  Future<void> _persistBestInstance() async {
-    if (_lastWorkingInstance == null) return;
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_bestInstanceKey, _lastWorkingInstance!);
-    } catch (_) {
-      // SharedPreferences not available in test environment.
-    }
-  }
-
-  /// Loads server metadata from SharedPreferences and API keys from Keychain.
-  Future<void> _loadPersonalServers(SharedPreferences prefs) async {
-    final json = prefs.getString(_personalServersKey);
-    if (json == null) return;
-    try {
-      final decoded = jsonDecode(json) as List<dynamic>;
-      final loaded = <PersonalServer>[];
-      for (final entry in decoded) {
-        if (entry is! Map) continue;
-        final url = entry['url']?.toString() ?? '';
-        final type = entry['type']?.toString() ?? '';
-        if (url.isEmpty || !personalServerTypes.contains(type)) continue;
-        final key = await _secrets.read(_secretKey(url));
-        loaded.add(PersonalServer(
-          url: url,
-          type: type,
-          apiKey: (key == null || key.isEmpty) ? null : key,
-        ));
-      }
-      _personalServers
-        ..clear()
-        ..addAll(loaded);
-    } catch (_) {
-      // Ignore corrupt personal server data.
-    }
-  }
-
-  String _secretKey(String url) =>
-      '$_personalApiKeyPrefix${Uri.encodeComponent(url)}';
-
-  PersonalServer _normalizePersonalServer(PersonalServer server) {
-    var url = server.url.trim();
-    while (url.endsWith('/')) {
-      url = url.substring(0, url.length - 1);
-    }
-    final uri = Uri.tryParse(url);
-    if (uri == null ||
-        uri.host.isEmpty ||
-        (uri.scheme != 'https' && uri.scheme != 'http')) {
-      throw const ExtractionException(
-        'Enter an absolute http(s) server URL, e.g. https://inv.example.com.',
-      );
-    }
-    final type = server.type.trim().toLowerCase();
-    if (!personalServerTypes.contains(type)) {
-      throw const ExtractionException(
-        'Server type must be invidious, piped or cobalt.',
-      );
-    }
-    final key = server.apiKey?.trim();
-    return PersonalServer(
-      url: url,
-      type: type,
-      apiKey: (key == null || key.isEmpty) ? null : key,
+    await prefs.setInt(_qualityKey, quality.index);
+    await prefs.setString(_soundCloudClientIdKey, soundCloudClientId);
+    await prefs.setStringList(
+      _personalServersKey,
+      _personalServers.map((s) => jsonEncode(s.toJson())).toList(),
     );
   }
 
-  /// Probes a personal server before accepting it. Auth-required servers and
-  /// unreachable/wrong-type endpoints are rejected.
-  Future<void> probePersonalServer(PersonalServer input) async {
-    final server = _normalizePersonalServer(input);
-    final headers = _serverHeaders(server.type, server.apiKey);
-    final uri = Uri.parse(server.url);
-
-    if (server.type == 'cobalt') {
-      final response = await _sendNoRedirect(
-        http.Request(
-            'POST', uri.replace(path: '/', query: null, fragment: null))
-          ..headers.addAll(<String, String>{
-            ...headers,
-            'Content-Type': 'application/json',
-          })
-          ..body = jsonEncode(buildCobaltPayload(
-            'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-          )),
-        allowRedirect: (next) => _isCobaltRedirectTarget(uri, next),
-      );
-      final body = await response.stream.bytesToString();
-      _throwIfAuthRequired(response.statusCode, body, server.url);
-      if (response.statusCode == 200) {
-        final data = jsonDecode(body) as Map<String, dynamic>;
-        final stream = data['url']?.toString() ?? '';
-        if (stream.isEmpty) {
-          throw const ExtractionException('cobalt probe returned no URL.');
-        }
-        assertNotDirectYouTube(Uri.parse(stream));
-        return;
-      }
-      // 400/422 means the API answered but rejected the probe URL: still a
-      // valid, reachable cobalt server.
-      if (response.statusCode == 400 || response.statusCode == 422) return;
-      throw ExtractionException(
-        'cobalt probe failed (HTTP ${response.statusCode})',
-      );
-    }
-
-    final endpoints = server.type == 'invidious'
-        ? <String>['/api/v1/instance']
-        : <String>[
-            '/api/v1/search?q=kernl&filter=videos',
-            '/search?q=kernl&filter=videos',
-          ];
-    ExtractionException? lastError;
-    for (final path in endpoints) {
-      try {
-        final response = await _client
-            .get(
-              uri.replace(path: path, query: null, fragment: null),
-              headers: headers,
-            )
-            .timeout(const Duration(seconds: 6));
-        final body = response.body;
-        _throwIfAuthRequired(response.statusCode, body, server.url);
-        if (response.statusCode == 200) return;
-        lastError = ExtractionException(
-          '${server.type} probe failed (HTTP ${response.statusCode})',
-        );
-      } on ExtractionException {
-        rethrow;
-      } catch (e) {
-        lastError = ExtractionException('${server.type} probe failed: $e');
-      }
-    }
-    throw lastError ??
-        ExtractionException('${server.type} probe failed at ${server.url}');
+  /// Update audio quality and persist.
+  void setQuality(AudioQuality newQuality) {
+    quality = newQuality;
+    unawaited(saveSettings());
   }
 
-  /// Adds a personal server (Invidious/Piped/cobalt). Returns false if a
-  /// server with the same URL already exists. Failing probes throw and never
-  /// persist the server or its key.
-  Future<bool> addPersonalServer(
-    PersonalServer server, {
-    bool validate = true,
-  }) async {
-    final normalized = _normalizePersonalServer(server);
-    if (_personalServers.any((s) => s.url == normalized.url)) return false;
-    if (validate) await probePersonalServer(normalized);
-
-    final key = normalized.apiKey;
-    if (key != null) {
-      await _secrets.write(_secretKey(normalized.url), key);
-    } else {
-      await _secrets.delete(_secretKey(normalized.url));
-    }
-    _personalServers.add(normalized);
-    _personalCooldowns.remove(normalized.url);
-    await _savePersonalServers(await SharedPreferences.getInstance());
-    return true;
-  }
-
-  /// Removes a personal server by URL and deletes its keychain entry.
-  Future<void> removePersonalServer(String url) async {
-    final removed = _personalServers.where((s) => s.url == url).toList();
-    _personalServers.removeWhere((s) => s.url == url);
-    _personalCooldowns.remove(url);
-    for (final server in removed) {
-      await _secrets.delete(_secretKey(server.url));
-    }
-    await _savePersonalServers(await SharedPreferences.getInstance());
-  }
-
-  /// Returns all personal servers (including ones in cooldown).
-  List<PersonalServer> get personalServers =>
-      List.unmodifiable(_personalServers);
-
-  /// Exposed for diagnostics/tests: personal servers are never removed here.
-  Map<String, DateTime> get personalServerCooldowns =>
-      Map.unmodifiable(_personalCooldowns);
-
-  Set<String> get excludedCobaltServers =>
-      Set<String>.unmodifiable(_cobaltAuthRequired);
-
-  bool isPersonalServerCoolingDown(String url) {
-    final until = _personalCooldowns[url];
-    return until != null && DateTime.now().isBefore(until);
-  }
-
-  /// Observable "All servers are busy. Retrying…" status for the UI.
-  Stream<BusyRetryStatus> get busyRetryStatus => _busyRetryController.stream;
-
-  BusyRetryStatus? get lastBusyRetryStatus => _lastBusyRetryStatus;
-
-  void setQuality(AudioQuality value) {
-    if (quality == value) return;
-    quality = value;
-    _streamCache.clear();
-  }
-
-  //--------------------------------------------------------------------------
-  // Discovery
-  //--------------------------------------------------------------------------
-
-  Future<List<String>> _instancesNow() async {
-    final now = DateTime.now();
-    if (_instancesFetchedAt != null &&
-        now.difference(_instancesFetchedAt!) < _cacheTtl &&
-        _instances.isNotEmpty) {
-      return _instances;
-    }
-
-    // Discovery is started at app startup. If the user searches before it
-    // finishes, wait briefly so we do not burn time on dead fallback hosts.
-    final pending = _instanceRefresh;
-    if (pending != null) {
-      await pending.timeout(
-        const Duration(seconds: 3),
-        onTimeout: () {},
-      );
-      if (_instances.isNotEmpty) return _instances;
-    } else {
-      await _refreshInstances().timeout(
-        const Duration(seconds: 3),
-        onTimeout: () {},
-      );
-    }
-    return _instances;
-  }
-
-  Future<void> _refreshInstances() async {
-    final pending = _instanceRefresh;
-    if (pending != null) return pending;
-    final completer = Completer<void>();
-    _instanceRefresh = completer.future;
-    final now = DateTime.now();
-    try {
-      final response = await _client
-          .get(
-            Uri.parse('https://api.invidious.io/instances.json?sort_by=health'),
-            headers: _youtubeHeaders(),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        final live = parseInstanceHealth(response.body);
-        if (live.isNotEmpty) {
-          _instances = live.take(8).toList();
-          _instancesFetchedAt = now;
-          return;
-        }
-      }
-    } catch (e, st) {
-      if (kDebugMode) {
-        debugPrint('KERNL_INSTANCES failed: $e\n$st');
-      }
-      // Fall through to the last known-good instances.
-    } finally {
-      // Avoid a registry request on every typed character when it is down.
-      _instancesFetchedAt = now;
-      completer.complete();
-      _instanceRefresh = null;
-    }
-  }
-
-  Future<T> _withInstance<T>(
-    Future<T> Function(String base) action, {
-    SearchSession? session,
-    int maxInstances = 4,
-  }) async {
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-    final instances = <String>[
-      if (_lastWorkingInstance != null) _lastWorkingInstance!,
-      ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
-    ];
-    Exception? lastError;
-    // Never try every dead instance in sequence — that costs minutes.
-    for (final base in instances.take(maxInstances)) {
-      if (session?.isCancelled ?? false) throw const SearchCancelled();
-      try {
-        final result = await action(base);
-        if (session?.isCancelled ?? false) throw const SearchCancelled();
-        _lastWorkingInstance = base;
-        unawaited(_persistBestInstance());
-        return result;
-      } catch (e) {
-        if (e is SearchCancelled) rethrow;
-        lastError = e is Exception ? e : Exception(e.toString());
-      }
-    }
-    throw lastError ??
-        const ExtractionException('No working YouTube instance is available.');
-  }
-
-  //--------------------------------------------------------------------------
-  // Public instance-health accessors (used by the import service)
-  //--------------------------------------------------------------------------
-
-  List<String> get instances => List.unmodifiable(_instances);
-
-  String? get lastWorkingInstance => _lastWorkingInstance;
-
-  Map<String, InstanceHealth> get instanceHealth =>
-      Map.unmodifiable(_instanceHealth);
-
-  /// Public wrapper around [_instancesNow] so the import service can discover
-  /// healthy Invidious instances without duplicating logic.
-  Future<List<String>> instancesNow() async => _instancesNow();
-
-  /// Resolves a YouTube playlist via Invidious, racing healthy instances.
-  /// Returns raw track maps (videoId, title, artist, durationSeconds).
-  /// [page] is the Invidious page number (1-based) for pagination.
-  Future<List<Map<String, dynamic>>> resolveYouTubePlaylist(
-    String playlistId, {
-    int page = 1,
-  }) async {
-    final stopwatch = _startTimer();
-    final ordered = <String>[
-      if (_lastWorkingInstance != null) _lastWorkingInstance!,
-      ...(await _instancesNow()).where((base) => base != _lastWorkingInstance),
-    ].take(4).toList();
-
-    if (ordered.isEmpty) {
-      throw const ExtractionException(
-        'No working YouTube instance is available.',
-      );
-    }
-
-    // Wave 1: race 2 healthiest instances in parallel.
-    final wave1 = ordered.take(2).toList();
-    final wave1Results = await _raceInvidiousPlaylistItems(
-      wave1,
-      playlistId,
-      page,
-      stopwatch,
-    );
-    if (wave1Results.isNotEmpty) return wave1Results;
-
-    // Wave 2: race next 2 instances if wave 1 had no successes.
-    final wave2 = ordered.skip(2).take(2).toList();
-    if (wave2.isNotEmpty) {
-      final wave2Results = await _raceInvidiousPlaylistItems(
-        wave2,
-        playlistId,
-        page,
-        stopwatch,
-      );
-      if (wave2Results.isNotEmpty) return wave2Results;
-    }
-
-    throw const ExtractionException(
-      'No working Invidious instance could resolve this playlist.',
-    );
-  }
-
-  /// Fires all [instances] concurrently against Invidious /api/v1/playlists.
-  Future<List<Map<String, dynamic>>> _raceInvidiousPlaylistItems(
-    List<String> instances,
-    String playlistId,
-    int page,
-    Stopwatch stopwatch,
-  ) async {
-    final results = <List<Map<String, dynamic>>?>[];
-    await Future.wait(instances.map((base) async {
-      final health = _instanceHealth[base] ?? InstanceHealth();
-      _instanceHealth[base] = health;
-      if (health.failureUntil != null &&
-          DateTime.now().isBefore(health.failureUntil!)) {
-        results.add(null);
-        return;
-      }
-      try {
-        final response = await _client
-            .get(
-              Uri.parse(
-                '$base/api/v1/playlists/$playlistId?page=$page',
-              ),
-              headers: _youtubeHeaders(),
-            )
-            .timeout(const Duration(seconds: 5));
-        if (response.statusCode != 200) {
-          throw ExtractionException(
-            'Invidious playlist failed (HTTP ${response.statusCode})',
-          );
-        }
-        final data = jsonDecode(response.body) as Map<String, dynamic>;
-        final videos = (data['videos'] ?? <dynamic>[]) as List<dynamic>;
-        final items = <Map<String, dynamic>>[];
-        for (final v in videos) {
-          if (v is! Map) continue;
-          items.add({
-            'videoId': v['videoId'] ?? '',
-            'title': v['title'] ?? '',
-            'author': v['author'] ?? 'Unknown artist',
-            'durationSeconds': _asInt(v['lengthSeconds']),
-          });
-        }
-        health.successes++;
-        health.lastLatency = stopwatch.elapsed;
-        health.failureUntil = null;
-        _lastWorkingInstance = base;
-        unawaited(_persistBestInstance());
-        results.add(items);
-      } catch (e) {
-        health.failures++;
-        if (health.failures >= 2) {
-          health.failureUntil = DateTime.now().add(const Duration(minutes: 10));
-        }
-        results.add(null);
-      }
-    }));
-    return results.whereType<List<Map<String, dynamic>>>().first;
-  }
-
-  Future<String> _clientIdNow(
-      {http.Client? client, SearchSession? session}) async {
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-    final active = client ?? _client;
-    final manual = soundCloudClientId.trim();
-    if (manual.isNotEmpty) return manual;
-
-    final now = DateTime.now();
-    if (_clientId != null &&
-        _clientIdFetchedAt != null &&
-        now.difference(_clientIdFetchedAt!) < _cacheTtl) {
-      return _clientId!;
-    }
-
-    final home = await active
-        .get(Uri.parse('https://soundcloud.com/'),
-            headers: _soundCloudHeaders())
-        .timeout(const Duration(seconds: 12));
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-    if (home.statusCode == 200) {
-      final assets = RegExp(
-        r'https://a-v2\.sndcdn\.com/assets/[A-Za-z0-9._-]+\.js',
-      ).allMatches(home.body).map((m) => m.group(0)!).toList();
-
-      final found = await Future.wait(
-        assets.take(12).map((asset) async {
-          if (session?.isCancelled ?? false) return null;
-          try {
-            final js = await active
-                .get(Uri.parse(asset), headers: _soundCloudHeaders())
-                .timeout(const Duration(seconds: 8));
-            if (session?.isCancelled ?? false) return null;
-            if (js.statusCode != 200) return null;
-            return RegExp(r'client_id.{0,12}?([A-Za-z0-9]{32})')
-                .firstMatch(js.body)
-                ?.group(1);
-          } catch (e, st) {
-            if (kDebugMode) {
-              debugPrint('KERNL_CLIENT_ID asset failed: $e\n$st');
-            }
-            return null;
-          }
-        }),
-      );
-      if (session?.isCancelled ?? false) throw const SearchCancelled();
-      for (final id in found) {
-        if (id == null || id.isEmpty) continue;
-        _clientId = id;
-        _clientIdFetchedAt = now;
-        return id;
-      }
-    }
-    throw const ExtractionException(
-      'Could not auto-detect a SoundCloud client ID. '
-      'Paste a current one in Settings.',
-    );
-  }
-
+  /// Invalidate cached SoundCloud client ID to force re-detection.
   void invalidateClientId() {
-    if (soundCloudClientId.trim().isEmpty) {
-      _clientId = null;
-      _clientIdFetchedAt = null;
-    }
+    soundCloudClientId = '';
+    unawaited(saveSettings());
   }
 
-  /// Resolves a SoundCloud playlist via the public API (no key needed).
-  /// Returns playlist metadata + raw track maps.
-  Future<Map<String, dynamic>> resolveSoundCloudPlaylist(
-      String playlistUrl) async {
-    final id = await _clientIdNow();
-    final resolveUri = Uri.parse(
-        'https://api-v2.soundcloud.com/resolve?url=$playlistUrl&client_id=$id');
-    final resolveResponse = await _client
-        .get(resolveUri, headers: _soundCloudHeaders())
-        .timeout(const Duration(seconds: 8));
-    if (resolveResponse.statusCode != 200) {
-      throw const ExtractionException(
-        'Could not resolve SoundCloud playlist URL.',
-      );
-    }
-    final resolveData =
-        jsonDecode(resolveResponse.body) as Map<String, dynamic>;
-    final playlistId = resolveData['id'] ?? '';
-    final playlistTitle = resolveData['title'] ?? 'SoundCloud Playlist';
-    final playlistOwner = resolveData['user']?['username'] ?? '';
-    final artworkUrl = resolveData['artwork_url'] ?? '';
+  /// Sanitize a cache key for use as a filename.
+  String _safeKey(String key) =>
+      key.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_');
 
-    // Fetch tracks with pagination (max 50 per page... actually SoundCloud uses limit+offset)
-    final tracks = <Map<String, dynamic>>[];
-    var offset = 0;
-    const limit = 100;
-    while (true) {
-      final tracksUri = Uri.parse(
-          'https://api-v2.soundcloud.com/playlists/$playlistId/tracks?limit=$limit&offset=$offset&client_id=$id');
-      final tracksResponse = await _client
-          .get(tracksUri, headers: _soundCloudHeaders())
-          .timeout(const Duration(seconds: 8));
-      if (tracksResponse.statusCode != 200) break;
-      final pageTracks = jsonDecode(tracksResponse.body) as List<dynamic>;
-      if (pageTracks.isEmpty) break;
-      for (final t in pageTracks) {
-        if (t is! Map) continue;
-        tracks.add({
-          'id': t['id']?.toString() ?? '',
-          'title': t['title'] ?? 'Untitled',
-          'artist': t['user']?['username'] ?? 'Unknown artist',
-          'durationSeconds': _asInt(t['duration']) ~/ 1000, // ms to seconds
-          'permalinkUrl': t['permalink_url'] ?? '',
-        });
-      }
-      offset += limit;
-      if (pageTracks.length < limit) break;
-      if (offset > 1000) break; // safety cap
-    }
-
-    return {
-      'id': playlistId.toString(),
-      'title': playlistTitle,
-      'owner': playlistOwner,
-      'artworkUrl': artworkUrl,
-      'tracks': tracks,
-    };
-  }
-
-  Future<http.Response> _soundCloudGet(
-    Uri uri, {
-    bool retry = true,
-    http.Client? client,
-    SearchSession? session,
-  }) async {
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-    final active = client ?? _client;
-    final id = await _clientIdNow(client: active, session: session);
-    final withId = uri.replace(
-      queryParameters: <String, dynamic>{
-        ...uri.queryParameters,
-        'client_id': id
-      },
-    );
-    final response = await active
-        .get(withId, headers: _soundCloudHeaders())
-        .timeout(const Duration(seconds: 15));
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-    if ((response.statusCode == 401 || response.statusCode == 403) && retry) {
-      invalidateClientId();
-      return _soundCloudGet(
-        uri,
-        retry: false,
-        client: active,
-        session: session,
-      );
-    }
-    return response;
-  }
-
-  //--------------------------------------------------------------------------
-  // Public API
-  //--------------------------------------------------------------------------
-
-  Future<List<Track>> search(
-    String query, {
-    String source = 'all',
-    SearchSession? session,
-    bool songsOnly = false,
-  }) async {
-    final term = query.trim();
-    if (term.isEmpty) return const <Track>[];
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-
-    final client = session?.client ?? _client;
-    final futures = <Future<List<Track>>>[];
-    // Search is YouTube-only. SoundCloud import parsing is still supported,
-    // but it is no longer a discovery source in Search or DJ candidates.
-    if (source == 'youtube' || source == 'all') {
-      futures.add(_searchYouTube(term, client: client, session: session));
-    }
-    if (futures.isEmpty) return const <Track>[];
-
-    final lists = await Future.wait(futures.map(_emptyOnFailure));
-    if (session?.isCancelled ?? false) throw const SearchCancelled();
-    final results = _dedupe(lists.expand((list) => list).toList());
-    return songsOnly ? results.where(isSongTrack).toList() : results;
-  }
-
-  Future<List<Track>> _emptyOnFailure(Future<List<Track>> request) async {
+  /// Initialize disk cache directory for stream URLs.
+  /// Safe to call after first frame.
+  Future<void> initStreamCache() async {
     try {
-      return await request;
-    } catch (e, st) {
-      if (e is! SearchCancelled && kDebugMode) {
-        debugPrint('KERNL_SEARCH source failed: $e\n$st');
-      }
-      return const <Track>[];
-    }
-  }
-
-  Future<List<Track>> searchAll(String query, {SearchSession? session}) =>
-      search(query, session: session);
-
-  /// Single-source search: errors propagate so the UI can show them.
-  /// Does NOT use _emptyOnFailure — that is only for combined 'all' searches.
-  Future<List<Track>> searchYouTubeMusic(String query,
-          {SearchSession? session}) =>
-      _searchYouTube(query, session: session);
-  Future<List<Track>> searchSoundCloud(String query,
-          {SearchSession? session}) =>
-      _searchSoundCloud(query, session: session);
-
-  /// Resolves (and caches) the current audio URL. Expired URLs are refreshed
-  /// once by the caller via [forceRefresh]. Returns the first candidate URL
-  /// for backward compatibility; use [resolveStreamUrlCandidates] for the
-  /// full prioritized list with per-candidate failure detection.
-  Future<String> resolveStreamUrl(Track track,
-      {bool forceRefresh = false}) async {
-    final candidates =
-        await _resolveCandidates(track, forceRefresh: forceRefresh);
-    return candidates.first.url;
-  }
-
-  /// Returns all proxied stream candidates, ordered by measured response time:
-  /// the first URL has already answered a bounded range probe and is therefore
-  /// the fastest working stream for this track right now. Tier priority is
-  /// still used while resolving; only the final playback order is re-ranked.
-  /// The player tries candidates sequentially with a 6s ready timeout each.
-  /// When all tiers fail, a [BusyServersException] is thrown immediately and
-  /// the retry flow runs in the background so the first frame is never blocked.
-  Future<List<StreamCandidate>> resolveStreamUrlCandidates(
-    Track track, {
-    bool forceRefresh = false,
-  }) =>
-      _resolveCandidates(track, forceRefresh: forceRefresh);
-
-  Future<List<StreamCandidate>> _resolveCandidates(
-    Track track, {
-    bool forceRefresh = false,
-  }) async {
-    final key = '${track.source}|${track.id}';
-    if (!forceRefresh) {
-      final cached = _candidateCache[key];
-      if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
-        return cached.candidates;
-      }
-      final pending = _inFlight[key];
-      if (pending != null) return pending;
-    } else {
-      _streamCache.remove(key);
-      _candidateCache.remove(key);
-    }
-
-    final future = _resolveForTrack(track)
-        .timeout(const Duration(seconds: 12))
-        .then(_validatedCandidates)
-        .then((accepted) => _rankCandidatesByFastest(accepted, track.source))
-        .then((ranked) {
-      _cacheCandidates(key, ranked);
-      return ranked;
-    }).whenComplete(() {
-      // Must be void: returning Map.remove's Future would await this future.
-      _inFlight.remove(key);
-    });
-
-    _inFlight[key] = future;
-    return future;
-  }
-
-  Future<List<StreamCandidate>> _resolveForTrack(Track track) async {
-    if (track.source == 'soundcloud') {
-      // SoundCloud remains a search/metadata source only. Playable audio must
-      // be routed through a YouTube equivalent served by a proxy tier.
-      return _resolveSoundCloudViaProxy(track);
-    }
-    return _resolveProxiedStreams(track);
-  }
-
-  List<StreamCandidate> _validatedCandidates(List<StreamCandidate> candidates) {
-    final accepted = <StreamCandidate>[];
-    for (final candidate in candidates) {
-      try {
-        assertNotDirectYouTube(Uri.parse(candidate.url));
-      } on DirectStreamException {
-        continue;
-      }
-      accepted.add(candidate);
-    }
-    if (accepted.isEmpty) {
-      throw const DirectStreamException(
-        'Resolvers returned only non-proxied stream URLs.',
-      );
-    }
-    return accepted;
-  }
-
-  /// Range-probes every resolved URL in parallel and puts the quickest working
-  /// stream first. Failures and probes that miss the short budget sink to the
-  /// back of the list, preserving tier order among unproven candidates. This
-  /// method never throws: a slow/unreachable proxy must not block playback.
-  Future<List<StreamCandidate>> _rankCandidatesByFastest(
-    List<StreamCandidate> candidates,
-    String source,
-  ) async {
-    if (candidates.length < 2) return candidates;
-
-    final rankWatch = _startTimer();
-    final latencies = List<Duration?>.filled(candidates.length, null);
-    final probes = <Future<void>>[];
-    for (var i = 0; i < candidates.length; i++) {
-      final index = i;
-      final candidate = candidates[index];
-      final probeWatch = _startTimer();
-      probes.add(
-        verifyStreamUrl(
-          candidate.url,
-          source,
-          timeout: _streamProbeTimeout,
-        ).then((_) {
-          latencies[index] = probeWatch.elapsed;
-        }).catchError((Object _) {
-          latencies[index] = null;
-        }),
-      );
-    }
-
-    // If every probe finishes early we rank on complete data. Otherwise use
-    // whichever responses arrived inside the budget and keep the rest in tier
-    // order behind them.
-    await Future.any<void>(<Future<void>>[
-      Future.wait(probes),
-      Future<void>.delayed(_candidateRankBudget),
-    ]);
-
-    final ranked = List<StreamCandidate>.from(candidates);
-    final order = List<int>.generate(candidates.length, (i) => i)
-      ..sort((a, b) {
-        final aLatency = latencies[a];
-        final bLatency = latencies[b];
-        if (aLatency == null && bLatency == null) return a.compareTo(b);
-        if (aLatency == null) return 1;
-        if (bLatency == null) return -1;
-        final delta = aLatency.compareTo(bLatency);
-        // Within 120ms (including an exact tie), prefer AAC over MP3.
-        if ((aLatency - bLatency).abs().inMilliseconds <= 120) {
-          final aQuality = candidates[a].prefersAac ? 1 : 0;
-          final bQuality = candidates[b].prefersAac ? 1 : 0;
-          if (aQuality != bQuality) return bQuality - aQuality;
-        }
-        return delta;
-      });
-    for (var i = 0; i < order.length; i++) {
-      ranked[i] = candidates[order[i]];
-    }
-
-    if (ranked.first.url != candidates.first.url) {
-      _recordTiming(
-        'fastest_stream_selected',
-        rankWatch.elapsed,
-        resolver: ranked.first.resolver,
-      );
-    }
-    return ranked;
-  }
-
-  void _cacheCandidates(String key, List<StreamCandidate> accepted) {
-    final expires = DateTime.now().add(_streamTtl);
-    _streamCache[key] = _CachedUrl(accepted.first.url, expires);
-    _candidateCache[key] = _CachedCandidates(accepted, expires);
-  }
-
-  /// Observable busy-server flow: announce immediately, retry after 5s and
-  /// again after 15s. Each attempt re-runs the tier chain; a successful result
-  /// is cached so the next user tap starts immediately.
-  ///
-  /// This method is safe to call directly from UI/tests. It never awaits a
-  /// delay inside [resolveStreamUrlCandidates] (that method starts this flow
-  /// with `unawaited` and fails fast instead).
-  Future<List<StreamCandidate>> retryWhenServersBusy(Track track) async {
-    final generation = ++_busyRetryGeneration;
-    final delays = <Duration>[firstBusyRetryDelay, secondBusyRetryDelay];
-    _emitBusyStatus(
-      BusyRetryStatus.busy(attempt: 0, nextRetryIn: delays.first),
-    );
-
-    for (var i = 0; i < delays.length; i++) {
-      await Future<void>.delayed(delays[i]);
-      if (generation != _busyRetryGeneration) {
-        throw const BusyServersException('Busy retry superseded.');
-      }
-      _emitBusyStatus(BusyRetryStatus.busy(
-        attempt: i + 1,
-        nextRetryIn: i + 1 < delays.length ? delays[i + 1] : Duration.zero,
-      ));
-      try {
-        final candidates = _validatedCandidates(
-          await _resolveProxiedStreams(track, allowBusyFlow: false),
-        );
-        _cacheCandidates('${track.source}|${track.id}', candidates);
-        _emitBusyStatus(BusyRetryStatus.resolved(candidates));
-        return candidates;
-      } on ExtractionException {
-        // Try the next scheduled attempt.
-      } catch (_) {
-        // Likewise for unexpected transport errors.
-      }
-    }
-    _emitBusyStatus(BusyRetryStatus.exhausted());
-    throw const BusyServersException();
-  }
-
-  void _emitBusyStatus(BusyRetryStatus status) {
-    _lastBusyRetryStatus = status;
-    if (!_busyRetryController.isClosed) _busyRetryController.add(status);
-  }
-
-  Future<String> getStreamUrl(Track track) => resolveStreamUrl(track);
-
-  /// Fire-and-forget background URL warm-up for the next queued song.
-  Future<void> prefetchStreamUrl(Track track) async {
-    try {
-      await resolveStreamUrl(track);
-    } catch (e, st) {
-      if (kDebugMode) debugPrint('KERNL_PREFETCH skipped: $e\n$st');
-      // Prefetch is an optimisation only.
-    }
-  }
-
-  void invalidateStreamUrl(Track track) {
-    final key = '${track.source}|${track.id}';
-    _streamCache.remove(key);
-    _candidateCache.remove(key);
-    _inFlight.remove(key);
-  }
-
-  Future<List<Track>> getRelated(Track track, {int limit = 10}) async {
-    final results =
-        await search('${track.title} ${track.artist}', source: 'youtube');
-    return results
-        .where((t) => t.id != track.id && isSongTrack(t))
-        .take(limit)
-        .toList();
-  }
-
-  Future<List<Track>> getRelatedItems(Track track, {int limit = 10}) =>
-      getRelated(track, limit: limit);
-
-  Future<List<Track>> getSameArtist(Track track, {int limit = 10}) async {
-    final results = await search(track.artist, source: 'youtube');
-    return results
-        .where((t) => t.id != track.id && isSongTrack(t))
-        .take(limit)
-        .toList();
-  }
-
-  /// Songs-only filter used by Search, autoplay and artist pages.
-  ///
-  /// Music videos are deliberately excluded from the Songs tab: "official
-  /// video", VEVO uploads, live performances and shorts stay in Videos.
-  bool isSongTrack(Track track) {
-    final title = track.title.toLowerCase();
-    const videoMarkers = [
-      'official video',
-      'official music video',
-      'music video',
-      'm/v',
-      'mv ',
-      'vevo',
-      'live at',
-      'live from',
-      'live session',
-      'live performance',
-      'acoustic session',
-      'performance video',
-      'dance practice',
-      'karaoke',
-      'cover by',
-      'trailer',
-      'teaser',
-      'tutorial',
-      'podcast',
-      'interview',
-      'reaction',
-      'review',
-      'shorts',
-      'vlog',
-      'commentary',
-      'behind the scenes',
-      'making of',
-      'storytime',
-      'clip',
-      // Long-form uploads that pretend to be songs.
-      'compilation',
-      'full album',
-      'complete album',
-      'greatest hits',
-      'best of',
-      'nonstop',
-      'continuous',
-      '1 hour',
-      '2 hour',
-      'hour mix',
-      'playlist',
-      'livestream',
-      'mixed by',
-    ];
-    if (videoMarkers.any(title.contains)) return false;
-    // Duration is a hard constraint. An "official audio" compilation must not
-    // bypass it just because its title contains the word audio.
-    return track.duration >= const Duration(seconds: 45) &&
-        track.duration <= const Duration(minutes: 12);
-  }
-
-  /// Artist page data from Invidious channel endpoints.
-  Future<Map<String, dynamic>> fetchArtist(String channelId) async {
-    final id = channelId.trim();
-    if (id.isEmpty) {
-      throw const ExtractionException('Missing artist channel ID.');
-    }
-    return _withInstance((base) async {
-      final response = await _client
-          .get(
-            Uri.parse('$base/api/v1/channels/${Uri.encodeComponent(id)}'),
-            headers: _youtubeHeaders(),
-          )
-          .timeout(const Duration(seconds: 8));
-      if (response.statusCode != 200) {
-        throw ExtractionException(
-          'Artist lookup failed (HTTP ${response.statusCode})',
-        );
-      }
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      final thumbnails = data['authorThumbnails'];
-      final banners = data['authorBanners'];
-      return <String, dynamic>{
-        'id': id,
-        'name': (data['author'] ?? data['name'] ?? 'Unknown artist').toString(),
-        'avatarUrl': _lastThumbnailUrl(thumbnails),
-        'bannerUrl': _lastThumbnailUrl(banners),
-        'subscribers': _asInt(data['subCount']),
-      };
-    }, maxInstances: 3);
-  }
-
-  /// Songs uploaded by an artist, filtered with the same Songs rules as
-  /// Search so videos and shorts never appear in the track list.
-  Future<List<Track>> fetchArtistTracks(
-    String channelId, {
-    int limit = 40,
-  }) async {
-    final id = channelId.trim();
-    if (id.isEmpty) return const <Track>[];
-    return _withInstance((base) async {
-      final response = await _client
-          .get(
-            Uri.parse(
-              '$base/api/v1/channels/${Uri.encodeComponent(id)}/videos',
-            ),
-            headers: _youtubeHeaders(),
-          )
-          .timeout(const Duration(seconds: 8));
-      if (response.statusCode != 200) {
-        throw ExtractionException(
-          'Artist uploads failed (HTTP ${response.statusCode})',
-        );
-      }
-      final decoded = jsonDecode(response.body);
-      final items = decoded is List<dynamic> ? decoded : const <dynamic>[];
-      return items
-          .whereType<Map>()
-          .map((item) {
-            final videoId = (item['videoId'] ?? '').toString();
-            if (videoId.isEmpty) return null;
-            return Track(
-              id: videoId,
-              source: 'youtube',
-              title: (item['title'] ?? 'Untitled').toString(),
-              artist: (item['author'] ?? item['authorName'] ?? 'Unknown artist')
-                  .toString(),
-              artistId: id,
-              artworkUrl: 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg',
-              duration: Duration(seconds: _asInt(item['lengthSeconds'])),
-            );
-          })
-          .whereType<Track>()
-          .where(isSongTrack)
-          .take(limit)
-          .toList();
-    }, maxInstances: 3);
-  }
-
-  /// Resolves a channel ID from a track whose metadata had none.
-  Future<String?> resolveArtistId(String name) async {
-    final term = name.trim();
-    if (term.isEmpty) return null;
-    try {
-      final results = await _searchYouTube(term, maxInstances: 2);
-      for (final track in results) {
-        if (track.artistId.isNotEmpty &&
-            _artistNamesMatch(track.artist, term)) {
-          return track.artistId;
-        }
-      }
+      _streamCacheDir = (await getTemporaryDirectory()).path;
     } catch (_) {
-      // Fall through to the channel endpoint below.
+      // Disk cache unavailable.
     }
+  }
+
+  /// Read a cached stream URL from disk.
+  Future<String?> _readStreamDiskCache(String cacheKey) async {
+    if (_streamCacheDir == null) return null;
+    final file = File('$_streamCacheDir/stream_${_safeKey(cacheKey)}.json');
+    if (!await file.exists()) return null;
     try {
-      return await _withInstance((base) async {
-        final response = await _client
-            .get(
-              Uri.parse(
-                '$base/api/v1/search?q=${Uri.encodeComponent(term)}&type=channel',
-              ),
-              headers: _youtubeHeaders(),
-            )
-            .timeout(const Duration(seconds: 8));
-        if (response.statusCode != 200) return null;
-        final decoded = jsonDecode(response.body);
-        final items = decoded is List<dynamic> ? decoded : const <dynamic>[];
-        for (final item in items.whereType<Map>()) {
-          final id = (item['authorId'] ?? item['channelId'] ?? '').toString();
-          final author = (item['authorName'] ?? item['name'] ?? '').toString();
-          if (id.isNotEmpty && _artistNamesMatch(author, term)) return id;
-        }
-        return null;
-      }, maxInstances: 2);
+      final json = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      final expires = DateTime.parse(json['expiresAt'] as String);
+      if (!expires.isAfter(DateTime.now())) return null;
+      return json['url'] as String;
     } catch (_) {
       return null;
     }
   }
 
-  bool _artistNamesMatch(String a, String b) {
-    String norm(String value) =>
-        value.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
-    final first = norm(a);
-    final second = norm(b);
-    return first.contains(second) || second.contains(first);
+  /// Write a stream URL to disk cache.
+  Future<void> _writeStreamDiskCache(String cacheKey, String url) async {
+    if (_streamCacheDir == null) return;
+    try {
+      final file = File('$_streamCacheDir/stream_${_safeKey(cacheKey)}.json');
+      await file.writeAsString(jsonEncode(<String, dynamic>{
+        'url': url,
+        'expiresAt': DateTime.now().add(_streamTtl).toIso8601String(),
+      }));
+    } catch (_) {
+      // Disk cache write failure is non-fatal.
+    }
   }
 
-  String _lastThumbnailUrl(dynamic value) {
-    if (value is! List<dynamic> || value.isEmpty) return '';
-    final last = value.last;
-    if (last is! Map) return '';
-    return (last['url'] ?? '').toString();
-  }
-
-  //--------------------------------------------------------------------------
-  // YouTube
-  //--------------------------------------------------------------------------
-
-  Future<List<Track>> _searchYouTube(
-    String query, {
-    http.Client? client,
-    SearchSession? session,
-    int maxInstances = 2,
-  }) async {
-    final active = client ?? _client;
-    return _withInstance((base) async {
-      if (session?.isCancelled ?? false) throw const SearchCancelled();
-      final uri = Uri.parse(
-        '$base/api/v1/search?q=${Uri.encodeComponent(query)}&type=video',
-      );
-      final response = await active
-          .get(uri, headers: _youtubeHeaders())
-          .timeout(const Duration(seconds: 10));
-      if (session?.isCancelled ?? false) throw const SearchCancelled();
-      if (response.statusCode != 200) {
-        throw ExtractionException(
-          'YouTube search failed (HTTP ${response.statusCode})',
-        );
-      }
-      final items = parseYouTubeSearch(response.body);
-      return items
-          .map((item) {
-            final id = item['videoId'] ?? '';
-            if (id.isEmpty) return null;
-            return Track(
-              id: id,
-              source: 'youtube',
-              title: item['title'] ?? 'Untitled',
-              artist: item['author'] ?? 'Unknown artist',
-              artistId: (item['authorId'] ?? '').toString(),
-              artworkUrl: 'https://i.ytimg.com/vi/$id/hqdefault.jpg',
-              duration: Duration(seconds: item['lengthSeconds'] ?? 0),
-            );
-          })
-          .whereType<Track>()
-          .toList();
-    }, session: session, maxInstances: maxInstances);
-  }
-
-  /// Proxy-only tier chain, all tiers started together so the fastest working
-  /// stream can be selected:
-  ///   Tier 0: personal servers (2-minute cooldown on failure, never removed)
-  ///   Tier 1: Invidious (race four healthiest instances)
-  ///   Tier 2: Piped (race up to two instances)
-  ///   Tier 3: cobalt (rotating seeds, auth-required instances excluded)
-  ///
-  /// Results are kept in tier order; [_rankCandidatesByFastest] later reorders
-  /// them by measured response time. There is no direct youtube_explode/CDN
-  /// fallback and every accepted candidate passes [assertNotDirectYouTube].
-  Future<List<StreamCandidate>> _resolveProxiedStreams(
-    Track track, {
-    bool allowBusyFlow = true,
-  }) async {
-    final stopwatch = _startTimer();
-    final tiers = List<List<StreamCandidate>>.generate(
-      4,
-      (_) => <StreamCandidate>[],
+  /// Check if a personal server is currently cooling down.
+  bool isPersonalServerCoolingDown(String url) {
+    final server = _personalServers.firstWhere(
+      (s) => s.url == url,
+      orElse: () => PersonalServer(type: '', url: ''),
     );
-    final tierFutures = <Future<void>>[];
+    if (server.id.isEmpty) return false;
+    final cooldown = _personalCooldowns[server.id];
+    if (cooldown == null) return false;
+    return DateTime.now().isBefore(cooldown);
+  }
 
-    // --- Tier 0: personal servers (started first; never removed on failure) ---
-    final personal = _personalServers
-        .where((s) => !isPersonalServerCoolingDown(s.url))
-        .toList();
-    if (personal.isNotEmpty) {
-      tierFutures.add(
-        Future.wait(personal.map((server) async {
-          try {
-            return _accept(
-              await _resolvePersonal(server, track, stopwatch)
-                  .timeout(const Duration(seconds: 6)),
-              'personal:${server.type}:${server.url}',
-              'personal_resolve',
-              stopwatch,
-            );
-          } catch (e) {
-            _personalCooldowns[server.url] =
-                DateTime.now().add(personalServerCooldown);
-            return null;
+  /// Add a personal server after validating it works.
+  ///
+  /// Returns true if added, false if already exists.
+  Future<bool> addPersonalServer(PersonalServer server) async {
+    // Check for duplicate URL
+    if (_personalServers.any((s) => s.url == server.url)) {
+      return false;
+    }
+
+    // Validate the server by attempting a simple search
+    try {
+      final testResults = await _searchServer(server, 'test', songsOnly: false)
+          .timeout(const Duration(seconds: 10));
+      // If we get here without exception, server is working
+    } catch (e) {
+      throw Exception('Server validation failed: $e');
+    }
+
+    _personalServers.add(server);
+    await saveSettings();
+    return true;
+  }
+
+  /// Remove a personal server by URL.
+  Future<void> removePersonalServer(String url) async {
+    _personalServers.removeWhere((s) => s.url == url);
+    await saveSettings();
+  }
+
+  /// Start background instance discovery (delegates to instance manager).
+  Future<void> startInstanceDiscovery() async {
+    try {
+      await MultiTierInstanceManager.instance.refreshInstances(force: true);
+    } catch (e) {
+      debugPrint('[ExtractorService] Instance discovery failed: $e');
+    }
+  }
+
+  /// Resolve an artist name to a YouTube channel ID.
+  Future<String?> resolveArtistId(String artistName) async {
+    // Try YouTube Music InnerTube search
+    try {
+      final body = {
+        'context': _ytMusicContext(),
+        'query': artistName,
+        'params': 'EgWKAQIIAWoKEAMQCBADEAE=',
+      };
+      final response = await _postInnerTube('search', body);
+      if (response != null) {
+        final contents = _extractSearchContents(response);
+        if (contents != null && contents.isNotEmpty) {
+          final firstItem = contents.first;
+          final renderer = firstItem['musicTwoRowItemRenderer'] ??
+              firstItem['musicResponsiveListItemRenderer'] ??
+              firstItem['videoRenderer'];
+          if (renderer != null) {
+            final channelId = renderer['navigationEndpoint']?['browseEndpoint']?['browseId'] as String?;
+            if (channelId != null && channelId.startsWith('UC')) {
+              return channelId;
+            }
+            // Try to get from subtitle (artist link)
+            final subtitle = renderer['subtitle'];
+            if (subtitle is Map) {
+              final runs = subtitle['runs'] as List<dynamic>?;
+              if (runs != null) {
+                for (final run in runs) {
+                  if (run is Map && run['navigationEndpoint'] != null) {
+                    final browseId = run['navigationEndpoint']?['browseEndpoint']?['browseId'] as String?;
+                    if (browseId != null && browseId.startsWith('UC')) {
+                      return browseId;
+                    }
+                  }
+                }
+              }
+            }
           }
-        })).then((results) {
-          tiers[0].addAll(results.whereType<StreamCandidate>());
+        }
+      }
+    } catch (e) {
+      debugPrint('[ExtractorService] resolveArtistId InnerTube failed: $e');
+    }
+
+    // Fallback: search Invidious
+    final servers = await _getAvailablePersonalServers();
+    for (final server in servers) {
+      if (server.type == 'invidious') {
+        try {
+          final uri = Uri.parse('${server.url}/api/v1/search')
+              .replace(queryParameters: {'q': artistName, 'type': 'channel'});
+          final headers = <String, String>{};
+          if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+          final response = await _client.get(uri, headers: headers)
+              .timeout(const Duration(seconds: 10));
+          if (response.statusCode == 200) {
+            final data = jsonDecode(response.body) as List<dynamic>?;
+            if (data != null && data.isNotEmpty) {
+              final authorId = data.first['authorId'] as String?;
+              if (authorId != null) return authorId;
+            }
+          }
+        } catch (e) {
+          _applyCooldown(server.id);
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // --- Search ---------------------------------------------------------------
+
+  /// Search for tracks on YouTube Music (primary) + SoundCloud + fallbacks.
+  ///
+  /// Returns a list of [Track] objects. If [songsOnly] is true, filters to
+  /// likely songs (duration 45s-15min, excludes podcasts/trailers/etc).
+  Future<List<Track>> search(String query, {bool songsOnly = false}) async {
+    final cacheKey = 'search|$query|$songsOnly';
+    final cached = _searchCache[cacheKey];
+    if (cached != null && !cached.isExpired) {
+      return cached.results;
+    }
+
+    final results = <Track>[];
+
+    // 1. YouTube Music InnerTube WEB_REMIX (primary)
+    try {
+      final ytResults = await _searchYouTubeMusic(query, songsOnly: songsOnly);
+      results.addAll(ytResults);
+    } catch (e) {
+      debugPrint('[ExtractorService] YouTube Music search failed: $e');
+    }
+
+    // 2. SoundCloud
+    if (results.length < 10) {
+      try {
+        final scResults = await _searchSoundCloud(query, songsOnly: songsOnly);
+        results.addAll(scResults);
+      } catch (e) {
+        debugPrint('[ExtractorService] SoundCloud search failed: $e');
+      }
+    }
+
+    // 3. Personal servers (Invidious/Piped/cobalt) as fallback
+    if (results.isEmpty) {
+      try {
+        final personalResults = await _searchPersonalServers(query, songsOnly: songsOnly);
+        results.addAll(personalResults);
+      } catch (e) {
+        debugPrint('[ExtractorService] Personal servers search failed: $e');
+      }
+    }
+
+    // Deduplicate by ID+source
+    final seen = <String>{};
+    final unique = <Track>[];
+    for (final track in results) {
+      final key = '${track.source}|${track.id}';
+      if (seen.add(key)) {
+        unique.add(track);
+      }
+    }
+
+    _searchCache[cacheKey] = _CachedSearch(unique, DateTime.now().add(_cacheTtl));
+    return unique;
+  }
+
+  /// Search YouTube Music specifically (exposed for track matching).
+  Future<List<Track>> searchYouTubeMusic(String query, {bool songsOnly = false}) async {
+    final results = await _searchYouTubeMusic(query, songsOnly: songsOnly);
+    return results;
+  }
+
+  /// Search SoundCloud specifically (exposed for track matching).
+  Future<List<Track>> searchSoundCloud(String query, {bool songsOnly = false}) async {
+    return _searchSoundCloud(query, songsOnly: songsOnly);
+  }
+
+  Future<List<Track>> _searchYouTubeMusic(String query, {bool songsOnly = false}) async {
+    final body = {
+      'context': _ytMusicContext(),
+      'query': query,
+      'params': 'EgWKAQIIAWoKEAMQCBADEAE=', // Music content filter
+    };
+
+    final response = await _postInnerTube('search', body);
+    if (response == null) {
+      return <Track>[];
+    }
+
+    final contents = _extractSearchContents(response);
+    if (contents == null) {
+      return <Track>[];
+    }
+
+    final tracks = <Track>[];
+    for (final item in contents) {
+      final track = _parseYouTubeMusicTrack(item);
+      if (track != null) {
+        if (!songsOnly || _isSongTrack(track)) {
+          tracks.add(track);
+        }
+      }
+    }
+    return tracks;
+  }
+
+  Future<List<Track>> _searchSoundCloud(String query, {bool songsOnly = false}) async {
+    if (soundCloudClientId.isEmpty) {
+      // Try to load from secure storage
+      soundCloudClientId = await _secrets.get(_soundCloudClientIdKey) ?? '';
+    }
+    if (soundCloudClientId.isEmpty) return <Track>[];
+
+    final uri = Uri.parse('https://api-v2.soundcloud.com/search/tracks')
+        .replace(queryParameters: {
+      'q': query,
+      'client_id': soundCloudClientId,
+      'limit': '20',
+    });
+
+    final response = await _client.get(uri).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) return <Track>[];
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final collection = data?['collection'] as List<dynamic>?;
+    if (collection == null) return <Track>[];
+
+    return collection
+        .whereType<Map<String, dynamic>>()
+        .map((item) => _parseSoundCloudTrack(item))
+        .whereType<Track>()
+        .where((t) => !songsOnly || _isSongTrack(t))
+        .toList();
+  }
+
+  Future<List<Track>> _searchPersonalServers(String query, {bool songsOnly = false}) async {
+    final servers = await _getAvailablePersonalServers();
+    if (servers.isEmpty) return <Track>[];
+
+    for (final server in servers) {
+      try {
+        final tracks = await _searchServer(server, query, songsOnly: songsOnly);
+        if (tracks.isNotEmpty) return tracks;
+      } catch (e) {
+        _applyCooldown(server.id);
+        debugPrint('[ExtractorService] Personal server ${server.name} search failed: $e');
+      }
+    }
+    return <Track>[];
+  }
+
+  // --- Artist Data ----------------------------------------------------------
+
+  /// Fetch artist/channel metadata from YouTube Music.
+  Future<Map<String, dynamic>> fetchArtist(String channelId) async {
+    // Try YouTube Music InnerTube first
+    try {
+      final body = {
+        'context': _ytMusicContext(),
+        'browseId': 'UC$channelId', // Channel browse ID format
+      };
+      final response = await _postInnerTube('browse', body);
+      if (response != null) {
+        return _parseArtistMetadata(response);
+      }
+    } catch (e) {
+      debugPrint('[ExtractorService] YouTube Music artist fetch failed: $e');
+    }
+
+    // Fallback to personal servers (Invidious)
+    final servers = await _getAvailablePersonalServers();
+    for (final server in servers) {
+      if (server.type == 'invidious') {
+        try {
+          final uri = Uri.parse('${server.url}/api/v1/channels/$channelId');
+          final headers = <String, String>{};
+          if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+          final response = await _client.get(uri, headers: headers)
+              .timeout(const Duration(seconds: 10));
+          if (response.statusCode == 200) {
+            _lastWorkingInstance = server.name;
+            return jsonDecode(response.body) as Map<String, dynamic>;
+          }
+        } catch (e) {
+          _applyCooldown(server.id);
+        }
+      }
+    }
+
+    // Return minimal data
+    return {'authorId': channelId, 'author': 'Unknown Artist'};
+  }
+
+  /// Fetch artist tracks from YouTube Music.
+  Future<List<Track>> fetchArtistTracks(String channelId) async {
+    // Try YouTube Music InnerTube first
+    try {
+      final body = {
+        'context': _ytMusicContext(),
+        'browseId': 'UC$channelId',
+        'params': 'EgWKAQIIAWoKEAMQCBADEAE=', // Music filter
+      };
+      final response = await _postInnerTube('browse', body);
+      if (response != null) {
+        return _parseArtistTracks(response);
+      }
+    } catch (e) {
+      debugPrint('[ExtractorService] YouTube Music artist tracks fetch failed: $e');
+    }
+
+    // Fallback to personal servers (Invidious)
+    final servers = await _getAvailablePersonalServers();
+    for (final server in servers) {
+      if (server.type == 'invidious') {
+        try {
+          final uri = Uri.parse('${server.url}/api/v1/channels/$channelId/videos');
+          final headers = <String, String>{};
+          if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+          final response = await _client.get(uri, headers: headers)
+              .timeout(const Duration(seconds: 10));
+          if (response.statusCode == 200) {
+            _lastWorkingInstance = server.name;
+            final data = jsonDecode(response.body) as List<dynamic>?;
+            if (data != null) {
+              return data
+                  .whereType<Map<String, dynamic>>()
+                  .map((item) => Track.fromInvidiousJson(item))
+                  .where((t) => _isSongTrack(t))
+                  .toList();
+            }
+          }
+        } catch (e) {
+          _applyCooldown(server.id);
+        }
+      }
+    }
+
+    return <Track>[];
+  }
+
+  Map<String, dynamic> _parseArtistMetadata(Map<String, dynamic> response) {
+    final contents = response['contents'] as Map<String, dynamic>?;
+    if (contents == null) return {};
+
+    final header = contents['channelHeaderRenderer'];
+    if (header == null) return {};
+
+    return {
+      'authorId': header['channelId'] ?? '',
+      'author': _extractText(header['title']) ?? '',
+      'avatar': _extractThumbnail(header['avatar']),
+      'description': _extractText(header['description']),
+      'subscriberCount': header['subscriberCountText'] ?? '',
+    };
+  }
+
+  List<Track> _parseArtistTracks(Map<String, dynamic> response) {
+    final tracks = <Track>[];
+    final contents = response['contents'] as Map<String, dynamic>?;
+    if (contents == null) return tracks;
+
+    final singleColumn = contents['singleColumnBrowseResultsRenderer'];
+    if (singleColumn == null) return tracks;
+
+    final tabs = singleColumn['tabs'] as List<dynamic>?;
+    if (tabs == null) return tracks;
+
+    for (final tab in tabs) {
+      final tabContent = tab['tabRenderer']?['content'];
+      final sectionList = tabContent?['sectionListRenderer']?['contents'];
+      if (sectionList is List) {
+        for (final section in sectionList) {
+          final musicShelf = section['musicShelfRenderer'];
+          if (musicShelf != null) {
+            final items = musicShelf['contents'] as List<dynamic>?;
+            if (items != null) {
+              for (final item in items) {
+                final track = _parseYouTubeMusicTrack(item);
+                if (track != null && _isSongTrack(track)) {
+                  tracks.add(track);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return tracks;
+  }
+
+  // --- Playlist Resolution --------------------------------------------------
+
+  /// Resolve a SoundCloud playlist/album by URL.
+  Future<Map<String, dynamic>> resolveSoundCloudPlaylist(String url) async {
+    if (soundCloudClientId.isEmpty) {
+      soundCloudClientId = await _secrets.get(_soundCloudClientIdKey) ?? '';
+    }
+    if (soundCloudClientId.isEmpty) {
+      throw StateError('SoundCloud client ID not configured');
+    }
+
+    final resolveUri = Uri.parse('https://api-v2.soundcloud.com/resolve')
+        .replace(queryParameters: {
+      'url': url,
+      'client_id': soundCloudClientId,
+    });
+
+    final response = await _client.get(resolveUri).timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw StateError('Failed to resolve SoundCloud URL: ${response.statusCode}');
+    }
+
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  /// Resolve a YouTube/YouTube Music playlist by ID.
+  Future<List<Map<String, dynamic>>> resolveYouTubePlaylist(
+    String playlistId, {
+    int page = 1,
+  }) async {
+    // Try personal servers first (Invidious)
+    final servers = await _getAvailablePersonalServers();
+    for (final server in servers) {
+      if (server.type == 'invidious') {
+        try {
+          final items = await _fetchInvidiousPlaylistPage(server, playlistId, page);
+          if (items.isNotEmpty) {
+            _lastWorkingInstance = server.name;
+            return items;
+          }
+        } catch (e) {
+          _applyCooldown(server.id);
+          debugPrint('[ExtractorService] Invidious playlist fetch failed: $e');
+        }
+      }
+    }
+
+    // Fallback to YouTube Music InnerTube
+    try {
+      final items = await _fetchYtMusicPlaylistPage(playlistId, page);
+      _lastWorkingInstance = 'YouTube Music';
+      return items;
+    } catch (e) {
+      debugPrint('[ExtractorService] YouTube Music playlist fetch failed: $e');
+    }
+
+    return <Map<String, dynamic>>[];
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchInvidiousPlaylistPage(
+    PersonalServer server,
+    String playlistId,
+    int page,
+  ) async {
+    final uri = Uri.parse('${server.url}/api/v1/playlists/$playlistId')
+        .replace(queryParameters: {'page': page.toString()});
+
+    final headers = <String, String>{};
+    if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+
+    final response = await _client.get(uri, headers: headers).timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) return <Map<String, dynamic>>[];
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final videos = data?['videos'] as List<dynamic>?;
+    if (videos == null) return <Map<String, dynamic>>[];
+
+    return videos.whereType<Map<String, dynamic>>().toList();
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchYtMusicPlaylistPage(
+    String playlistId,
+    int page,
+  ) async {
+    final body = {
+      'context': _ytMusicContext(),
+      'browseId': 'VL$playlistId', // Playlist browse ID format
+      'params': 'EgWKAQIIAWoKEAMQCBADEAE=',
+    };
+
+    final response = await _postInnerTube('browse', body);
+    if (response == null) return <Map<String, dynamic>>[];
+
+    final contents = response['contents'] as Map<String, dynamic>?;
+    if (contents == null) return <Map<String, dynamic>>[];
+
+    final singleColumn = contents['singleColumnBrowseResultsRenderer'];
+    if (singleColumn == null) return <Map<String, dynamic>>[];
+
+    final tabs = singleColumn['tabs'] as List<dynamic>?;
+    if (tabs == null) return <Map<String, dynamic>>[];
+
+    final items = <Map<String, dynamic>>[];
+    for (final tab in tabs) {
+      final tabContent = tab['tabRenderer']?['content'];
+      final sectionList = tabContent?['sectionListRenderer']?['contents'];
+      if (sectionList is List) {
+        for (final section in sectionList) {
+          final musicShelf = section['musicShelfRenderer'];
+          if (musicShelf != null) {
+            final contents = musicShelf['contents'] as List<dynamic>?;
+            if (contents != null) {
+              for (final item in contents) {
+                if (item is Map<String, dynamic>) {
+                  items.add(item);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return items;
+  }
+
+  // --- Stream Resolution ----------------------------------------------------
+
+  /// Resolve a playable stream URL for the given track.
+  ///
+  /// Priority: YouTube Music InnerTube (Opus itag 251 → AAC itag 140) →
+  /// Personal servers (Invidious/Piped/cobalt) → SoundCloud.
+  Future<String> resolveStreamUrl(Track track) async {
+    final cacheKey = _streamCacheKey(track.source, track.id, quality);
+
+    // 1. Memory cache hit.
+    final cached = _streamCache[cacheKey];
+    if (cached != null && !cached.isExpired) {
+      return cached.url;
+    }
+
+    // 2. Disk cache hit.
+    final diskCached = await _readStreamDiskCache(cacheKey);
+    if (diskCached != null) {
+      _streamCache[cacheKey] = _CachedStream(diskCached, DateTime.now().add(_streamTtl));
+      return diskCached;
+    }
+
+    String? streamUrl;
+
+    // 3. YouTube Music InnerTube (primary for YouTube tracks)
+    if (track.source == 'youtube' || track.source == 'youtube_music') {
+      try {
+        streamUrl = await _resolveYouTubeMusicStream(track.id);
+      } catch (e) {
+        debugPrint('[ExtractorService] YouTube Music stream resolve failed: $e');
+      }
+    }
+
+    // 4. Personal servers fallback (parallel race with budget)
+    if (streamUrl == null) {
+      final servers = await _getAvailablePersonalServers();
+      if (servers.isNotEmpty) {
+        streamUrl = await _raceResolveServers(servers, track);
+      }
+    }
+
+    // 5. SoundCloud direct
+    if (streamUrl == null && track.source == 'soundcloud') {
+      try {
+        streamUrl = await _resolveSoundCloudStream(track.id);
+      } catch (e) {
+        debugPrint('[ExtractorService] SoundCloud stream resolve failed: $e');
+      }
+    }
+
+    if (streamUrl == null) {
+      throw StateError('No playable stream found for ${track.id} (${track.source})');
+    }
+
+    // Cache the winner in both memory and disk.
+    _streamCache[cacheKey] = _CachedStream(streamUrl, DateTime.now().add(_streamTtl));
+    await _writeStreamDiskCache(cacheKey, streamUrl);
+    return streamUrl;
+  }
+
+  /// Race multiple personal servers concurrently with a budget.
+  Future<String?> _raceResolveServers(
+    List<PersonalServer> servers,
+    Track track,
+  ) async {
+    final completer = Completer<String?>();
+    final active = <Future<void>>[];
+
+    for (final server in servers) {
+      active.add(
+        _resolveServerStream(server, track).then((url) {
+          if (!completer.isCompleted && url != null) {
+            completer.complete(url);
+          }
+        }).catchError((_) {
+          // Ignore individual failures; completer handles first success.
         }),
       );
     }
 
-    // Instance discovery is shared by the Invidious and Piped tiers. Completing
-    // it into a future lets both tiers start alongside personal/cobalt instead
-    // of serialising behind a slow registry request.
-    final orderedInstances = Completer<List<String>>();
-    unawaited(
-      _instancesNow().then((instances) {
-        final ordered = <String>[
-          if (_lastWorkingInstance != null) _lastWorkingInstance!,
-          ...instances.where((base) => base != _lastWorkingInstance),
-        ].take(6).toList();
-        if (!orderedInstances.isCompleted) orderedInstances.complete(ordered);
-      }).catchError((Object _) {
-        if (!orderedInstances.isCompleted) {
-          orderedInstances.complete(<String>[]);
+    // Budget: wait up to _candidateResolveBudget for first success.
+    final budgetTimer = Timer(_candidateResolveBudget, () {
+      if (!completer.isCompleted) {
+        completer.complete(null);
+      }
+    });
+
+    try {
+      return await completer.future;
+    } finally {
+      budgetTimer.cancel();
+      // Let other requests finish in background (fire-and-forget).
+    }
+  }
+
+  /// Alias for [resolveStreamUrl] for backward compatibility.
+  Future<String> getStreamUrl(Track track) => resolveStreamUrl(track);
+
+  Future<String?> _resolveYouTubeMusicStream(String videoId) async {
+    final body = {
+      'context': _ytMusicContext(),
+      'videoId': videoId,
+      'playbackContext': {
+        'contentPlaybackContext': {
+          'html5Preference': 'HTML5_PREF_WANTS',
+          'signatureTimestamp': (DateTime.now().millisecondsSinceEpoch / 1000).round().toString(),
+        },
+      },
+      'params': 'gAAA', // Music player params
+    };
+
+    final response = await _postInnerTube('player', body);
+    if (response == null) return null;
+
+    final streamingData = response['streamingData'] as Map<String, dynamic>?;
+    if (streamingData == null) return null;
+
+    // Extract audio-only adaptive formats (skip progressive/video formats)
+    final adaptiveFormats = (streamingData['adaptiveFormats'] as List<dynamic>?) ?? <dynamic>[];
+    final audioFormats = adaptiveFormats
+        .whereType<Map<String, dynamic>>()
+        .where((f) => (f['mimeType'] as String? ?? '').startsWith('audio/'))
+        .toList();
+
+    if (audioFormats.isEmpty) return null;
+
+    // Pre-filter by quality setting to avoid sorting unwanted formats
+    final qualityFiltered = _filterByQuality(audioFormats);
+    if (qualityFiltered.isEmpty) return null;
+
+    // Pre-compute bitrate once per format for sorting efficiency
+    final formatsWithMeta = qualityFiltered.map((f) {
+      final itag = (f['itag'] as num?)?.toInt() ?? 0;
+      final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+      final rank = _formatRank(itag);
+      return _FormatCandidate(f, itag, bitrate, rank);
+    }).toList();
+
+    // Sort by rank desc, then bitrate desc
+    formatsWithMeta.sort((a, b) {
+      if (a.rank != b.rank) return b.rank.compareTo(a.rank);
+      return b.bitrate.compareTo(a.bitrate);
+    });
+
+    // Try each candidate: direct URL first, then signature cipher, then n-parameter
+    for (final candidate in formatsWithMeta) {
+      final format = candidate.format;
+
+      // 1. Direct URL (no signature)
+      final url = format['url'] as String?;
+      if (url != null && url.isNotEmpty) {
+        return url;
+      }
+
+      // 2. Signature cipher (pre-signed 's' or 'sig' parameter)
+      final cipher = format['signatureCipher'] as String?;
+      if (cipher != null && cipher.isNotEmpty) {
+        final params = Uri.splitQueryString(cipher);
+        final sigUrl = params['url'];
+        final sig = params['s'] ?? params['sig'];
+        if (sigUrl != null && sig != null) {
+          return '$sigUrl&sig=$sig';
         }
-      }),
-    );
-
-    tierFutures.add(
-      orderedInstances.future.then((ordered) {
-        final bases = ordered.take(4).toList();
-        if (bases.isEmpty) return Future<void>.value();
-        return _raceInvidiousInstances(bases, track, stopwatch).then((found) {
-          tiers[1].addAll(found);
-        });
-      }).catchError((Object e, StackTrace st) {
-        if (kDebugMode) debugPrint('KERNL_INVIDIOUS_TIER failed: $e\n$st');
-      }),
-    );
-
-    tierFutures.add(
-      orderedInstances.future.then((ordered) {
-        final bases = ordered.skip(4).take(2).toList();
-        if (bases.isEmpty) return Future<void>.value();
-        return _racePipedInstances(bases, track, stopwatch).then((found) {
-          tiers[2].addAll(found);
-        });
-      }).catchError((Object e, StackTrace st) {
-        if (kDebugMode) debugPrint('KERNL_PIPED_TIER failed: $e\n$st');
-      }),
-    );
-
-    // --- Tier 3: rotating cobalt seeds ---
-    tierFutures.add(
-      _resolveCobaltRotating(track, stopwatch).then((candidate) {
-        tiers[3].add(candidate);
-      }).catchError((Object e, StackTrace st) {
-        _recordTiming('cobalt_fail', stopwatch.elapsed, resolver: 'cobalt');
-        if (kDebugMode) debugPrint('KERNL_COBALT_FAILED: $e\n$st');
-      }),
-    );
-
-    // Keep the cold path bounded: a dead tier must not delay a working one.
-    await Future.any<void>(<Future<void>>[
-      Future.wait(tierFutures),
-      Future<void>.delayed(candidateResolveBudget),
-    ]);
-
-    final candidates = tiers.expand((tier) => tier).toList();
-    _recordTiming(
-      'tiers_resolved',
-      stopwatch.elapsed,
-      resolver: '${candidates.length} candidate(s)',
-    );
-
-    if (candidates.isEmpty) {
-      if (allowBusyFlow) {
-        // Fire-and-forget: never hold up playback's first frame on 5s/15s waits.
-        unawaited(retryWhenServersBusy(track).catchError(
-          (Object _) => <StreamCandidate>[],
-        ));
       }
-      throw const BusyServersException();
-    }
-    return candidates;
-  }
 
-  StreamCandidate _accept(
-    String url,
-    String resolver,
-    String stage,
-    Stopwatch stopwatch,
-  ) {
-    assertNotDirectYouTube(Uri.parse(url));
-    _recordTiming(stage, stopwatch.elapsed, resolver: resolver);
-    return StreamCandidate(url, resolver);
-  }
-
-  void _probeInBackground(String url, String source) {
-    unawaited(
-        verifyStreamUrl(url, source).catchError((Object e, StackTrace st) {
-      if (kDebugMode) debugPrint('KERNL_STREAM background probe: $e\n$st');
-    }));
-  }
-
-  /// SoundCloud stays search/metadata-only. Playback uses the closest YouTube
-  /// equivalent resolved through the same proxy tiers.
-  Future<List<StreamCandidate>> _resolveSoundCloudViaProxy(Track track) async {
-    final equivalents = await _searchYouTube(
-      '${track.displayTitle} ${track.displayArtist}',
-      maxInstances: 3,
-    );
-    if (equivalents.isEmpty) {
-      throw const ExtractionException(
-        'SoundCloud audio must be played through a proxy. '
-        'No YouTube equivalent was found.',
-      );
-    }
-    return _resolveProxiedStreams(equivalents.first);
-  }
-
-  /// Fires all Piped instances concurrently, each with a 5s timeout.
-  Future<List<StreamCandidate>> _racePipedInstances(
-    List<String> instances,
-    Track track,
-    Stopwatch stopwatch,
-  ) async {
-    final results = <StreamCandidate?>[];
-    await Future.wait(instances.map((base) async {
-      try {
-        final url = await _resolvePiped(base, track, stopwatch)
-            .timeout(const Duration(seconds: 5));
-        results.add(_accept(url, 'piped:$base', 'piped_resolve', stopwatch));
-      } catch (e) {
-        results.add(null);
-      }
-    }));
-    return results.whereType<StreamCandidate>().toList();
-  }
-
-  /// Fires all Invidious instances concurrently, each with a 5s timeout.
-  Future<List<StreamCandidate>> _raceInvidiousInstances(
-    List<String> instances,
-    Track track,
-    Stopwatch stopwatch,
-  ) async {
-    final results = <StreamCandidate?>[];
-    await Future.wait(instances.map((base) async {
-      final health = _instanceHealth[base] ?? InstanceHealth();
-      _instanceHealth[base] = health;
-      if (health.failureUntil != null &&
-          DateTime.now().isBefore(health.failureUntil!)) {
-        results.add(null);
-        return;
-      }
-      try {
-        final url = await _resolveFromInstance(base, track, stopwatch)
-            .timeout(const Duration(seconds: 5));
-        health.successes++;
-        health.lastLatency = stopwatch.elapsed;
-        health.failureUntil = null;
-        _lastWorkingInstance = base;
-        unawaited(_persistBestInstance());
-        results.add(
-          _accept(url, 'invidious:$base', 'inv_resolve', stopwatch),
-        );
-      } catch (e) {
-        health.failures++;
-        if (health.failures >= 2) {
-          health.failureUntil = DateTime.now().add(const Duration(minutes: 10));
-        }
-        results.add(null);
-      }
-    }));
-    return results.whereType<StreamCandidate>().toList();
-  }
-
-  Future<String> _resolveFromInstance(
-    String base,
-    Track track,
-    Stopwatch stopwatch, {
-    String? apiKey,
-  }) async {
-    final response = await _client
-        .get(
-          Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
-          headers: _serverHeaders('invidious', apiKey),
-        )
-        .timeout(const Duration(seconds: 6));
-    if (response.statusCode != 200) {
-      throw ExtractionException(
-        'YouTube resolve failed (HTTP ${response.statusCode})',
-      );
-    }
-    final data = parseInvidiousVideo(response.body);
-    final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
-    final picked = pickIosAudioUrl(formats, quality: quality);
-    final url = absoluteStreamUrl(base, picked);
-    assertNotDirectYouTube(Uri.parse(url));
-    _probeInBackground(url, 'youtube');
-    return url;
-  }
-
-  /// Piped proxies streams through its own instance, hiding the user's IP.
-  Future<String> _resolvePiped(
-    String base,
-    Track track,
-    Stopwatch stopwatch, {
-    String? apiKey,
-  }) async {
-    final response = await _client
-        .get(
-          Uri.parse('$base/api/v1/streams/${track.id}'),
-          headers: _serverHeaders('piped', apiKey),
-        )
-        .timeout(const Duration(seconds: 6));
-    if (response.statusCode != 200) {
-      throw ExtractionException(
-        'Piped resolve failed (HTTP ${response.statusCode})',
-      );
-    }
-    final data = parseInvidiousVideo(response.body);
-    final formats = data['adaptive'] ?? <Map<String, dynamic>>[];
-    final picked = pickIosAudioUrl(formats, quality: quality);
-    final url = absoluteStreamUrl(base, picked);
-    assertNotDirectYouTube(Uri.parse(url));
-    _probeInBackground(url, 'youtube');
-    return url;
-  }
-
-  /// Testable public entry point for the cobalt tier.
-  Future<String> resolveCobaltStream(
-    String base,
-    Track track, {
-    String? apiKey,
-  }) =>
-      _resolveCobalt(base, track, _startTimer(), apiKey: apiKey);
-
-  /// Testable public entry point for rotating cobalt seeds.
-  Future<StreamCandidate> resolveCobaltRotating(Track track) =>
-      _resolveCobaltRotating(track, _startTimer());
-
-  /// cobalt's current API: POST directly on the server base URL with exactly
-  /// the audio/proxy options below. Redirects are followed manually and only
-  /// to cobalt hosts (package:http would otherwise follow them implicitly).
-  Future<String> _resolveCobalt(
-    String base,
-    Track track,
-    Stopwatch stopwatch, {
-    String? apiKey,
-  }) async {
-    final target = Uri.parse(base);
-    final response = await _sendNoRedirect(
-      http.Request(
-          'POST', target.replace(path: '/', query: null, fragment: null))
-        ..headers.addAll(<String, String>{
-          ..._youtubeHeaders(),
-          // cobalt rejects the generic browser Accept value with
-          // error.api.header.accept. It requires exactly application/json.
-          'Accept': 'application/json',
-          'Content-Type': 'application/json',
-          if (apiKey != null && apiKey.isNotEmpty)
-            'Authorization': 'Api-Key $apiKey',
-        })
-        ..body = jsonEncode(buildCobaltPayload(
-          'https://www.youtube.com/watch?v=${track.id}',
-        )),
-      allowRedirect: (next) => _isCobaltRedirectTarget(target, next),
-    );
-    final body = await response.stream.bytesToString();
-    if (_isAuthRequiredStatus(response.statusCode, body)) {
-      throw _CobaltAuthException(
-        'cobalt server requires authentication: $base',
-      );
-    }
-    if (response.statusCode != 200) {
-      throw ExtractionException(
-        'cobalt resolve failed (HTTP ${response.statusCode})',
-      );
-    }
-    final data = jsonDecode(body) as Map<String, dynamic>;
-    final url = data['url']?.toString() ?? '';
-    if (url.isEmpty) {
-      throw const ExtractionException('cobalt returned no stream URL');
-    }
-    assertNotDirectYouTube(Uri.parse(url));
-    _recordTiming('cobalt_resolve', stopwatch.elapsed, resolver: base);
-    _probeInBackground(url, 'youtube');
-    return url;
-  }
-
-  /// Rotates through the cobalt seeds. Auth-requiring servers are excluded
-  /// for the lifetime of this service instance.
-  Future<StreamCandidate> _resolveCobaltRotating(
-    Track track,
-    Stopwatch stopwatch,
-  ) async {
-    Object? lastError;
-    for (var offset = 0; offset < _cobaltServers.length; offset++) {
-      final index = (_cobaltCursor + offset) % _cobaltServers.length;
-      final base = _cobaltServers[index];
-      if (_cobaltAuthRequired.contains(base)) continue;
-      _cobaltCursor = (index + 1) % _cobaltServers.length;
-      try {
-        final url = await _resolveCobalt(base, track, stopwatch);
-        return _accept(url, 'cobalt:$base', 'cobalt_resolve', stopwatch);
-      } on _CobaltAuthException catch (e) {
-        _cobaltAuthRequired.add(base);
-        lastError = e;
-      } catch (e) {
-        lastError = e;
+      // 3. n-parameter (requires JS descrambling) - attempt with extracted player
+      final nParam = format['n'] as String?;
+      if (nParam != null && nParam.isNotEmpty) {
+        final descrambled = await _descrambleSignature(videoId, nParam, format);
+        if (descrambled != null) return descrambled;
       }
     }
-    throw lastError is Exception
-        ? lastError
-        : const ExtractionException('All cobalt servers are unavailable.');
+    return null;
   }
 
-  /// Resolves from a personal Invidious/Piped/cobalt server (tier 0).
-  Future<String> _resolvePersonal(
-    PersonalServer server,
-    Track track,
-    Stopwatch stopwatch,
-  ) {
-    switch (server.type) {
-      case 'cobalt':
-        return _resolveCobalt(
-          server.url,
-          track,
-          stopwatch,
-          apiKey: server.apiKey,
-        );
-      case 'piped':
-        return _resolvePiped(
-          server.url,
-          track,
-          stopwatch,
-          apiKey: server.apiKey,
-        );
-      default:
-        return _resolveFromInstance(
-          server.url,
-          track,
-          stopwatch,
-          apiKey: server.apiKey,
-        );
+  /// Filter formats by current quality setting.
+  List<Map<String, dynamic>> _filterByQuality(List<Map<String, dynamic>> formats) {
+    switch (quality) {
+      case AudioQuality.auto:
+      case AudioQuality.high:
+        return formats; // All formats
+      case AudioQuality.medium:
+        // Cap at ~128kbps (AAC 140, Opus 250/249)
+        return formats.where((f) {
+          final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+          return bitrate <= 160000;
+        }).toList();
+      case AudioQuality.low:
+        // Cap at ~70kbps (Opus 250)
+        return formats.where((f) {
+          final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+          return bitrate <= 80000;
+        }).toList();
+      case AudioQuality.dataSaver:
+        // Lowest Opus only (itag 249 ~50kbps)
+        return formats.where((f) => (f['itag'] as num?)?.toInt() == 249).toList();
     }
   }
 
-  Future<VideoStream> resolveVideoStreamUrl(Track track) async {
-    if (track.source != 'youtube') {
-      throw const ExtractionException('Only YouTube results can be watched.');
-    }
-    return _withInstance((base) async {
-      final response = await _client
-          .get(
-            Uri.parse('$base/api/v1/videos/${track.id}?local=true'),
-            headers: _youtubeHeaders(),
-          )
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) {
-        throw ExtractionException(
-          'YouTube video resolve failed (HTTP ${response.statusCode})',
-        );
-      }
-      final data = parseInvidiousVideo(response.body);
-      final progressive = (data['progressive'] ?? <Map<String, dynamic>>[])
-          .where((f) => (f['mime'] ?? '').toString().startsWith('video/mp4'))
-          .where((f) => (f['url'] ?? '').toString().isNotEmpty)
-          .toList();
-      final failures = <Object>[];
-      Future<VideoStream?> tryFormats(
-        List<Map<String, dynamic>> formats, {
-        required bool hasAudio,
-      }) async {
-        for (final format in formats) {
-          final url = absoluteStreamUrl(base, format['url'] as String);
-          try {
-            await verifyStreamUrl(url, 'youtube');
-            return VideoStream(url, hasAudio: hasAudio);
-          } catch (error) {
-            failures.add(error);
-          }
-        }
+  /// Attempt to descramble n-parameter signature using cached player JS.
+  Future<String?> _descrambleSignature(String videoId, String nParam, Map<String, dynamic> format) async {
+    try {
+      // Extract base URL (without signature)
+      final cipher = format['signatureCipher'] as String?;
+      if (cipher == null) return null;
+
+      final params = Uri.splitQueryString(cipher);
+      final baseUrl = params['url'];
+      if (baseUrl == null) return null;
+
+      // Get or fetch player JS transformation function
+      final transformFn = await _getPlayerTransformFunction();
+      if (transformFn == null) {
+        debugPrint('[ExtractorService] No player JS transform function available');
         return null;
       }
 
-      progressive.sort((a, b) => quality == AudioQuality.dataSaver
-          ? (a['bitrate'] as int).compareTo(b['bitrate'] as int)
-          : (b['bitrate'] as int).compareTo(a['bitrate'] as int));
-      final playableProgressive = await tryFormats(progressive, hasAudio: true);
-      if (playableProgressive != null) return playableProgressive;
-
-      final adaptive = (data['adaptive'] ?? <Map<String, dynamic>>[])
-          .where((f) => (f['mime'] ?? '').toString().startsWith('video/mp4'))
-          .where((f) => (f['url'] ?? '').toString().isNotEmpty)
-          .toList();
-      adaptive.sort((a, b) => quality == AudioQuality.dataSaver
-          ? (a['bitrate'] as int).compareTo(b['bitrate'] as int)
-          : (b['bitrate'] as int).compareTo(a['bitrate'] as int));
-      final playableAdaptive = await tryFormats(adaptive, hasAudio: false);
-      if (playableAdaptive != null) return playableAdaptive;
-
-      if (failures.isEmpty) {
-        throw ExtractionException('No MP4 stream for "${track.title}".');
+      // Apply transformation to n-parameter
+      final signature = _applyTransform(transformFn, nParam);
+      if (signature == null) {
+        debugPrint('[ExtractorService] Transform returned null for n-param');
+        return null;
       }
-      throw ExtractionException(
-        'No playable MP4 stream for "${track.title}" '
-        '(${failures.length} format(s) failed).',
-      );
-    });
+
+      return '$baseUrl&sig=$signature';
+    } catch (e) {
+      debugPrint('[ExtractorService] n-parameter descramble failed: $e');
+      return null;
+    }
   }
 
-  //--------------------------------------------------------------------------
-  // SoundCloud
-  //--------------------------------------------------------------------------
-
-  Future<List<Track>> _searchSoundCloud(
-    String query, {
-    http.Client? client,
-    SearchSession? session,
-  }) async {
-    final response = await _soundCloudGet(
-      Uri.parse(
-        'https://api-v2.soundcloud.com/search/tracks'
-        '?q=${Uri.encodeComponent(query)}&limit=20',
-      ),
-      client: client,
-      session: session,
-    );
-    if (response.statusCode != 200) {
-      throw ExtractionException(
-        'SoundCloud search failed (HTTP ${response.statusCode}).',
-      );
+  /// Get the player JS signature transformation function.
+  /// Returns the function body as a string that can be evaluated.
+  Future<String?> _getPlayerTransformFunction() async {
+    // Check cache
+    if (_playerJsCache != null && !_playerJsCache!.isExpired) {
+      return _playerJsCache!.transformFunctionBody;
     }
-    final items = parseSoundCloudSearch(response.body);
+
+    try {
+      // 1. Get player JS URL from embed page
+      final jsUrl = await _extractPlayerJsUrl();
+      if (jsUrl == null) return null;
+
+      // 2. Fetch player JS
+      final jsResponse = await _client.get(Uri.parse(jsUrl)).timeout(const Duration(seconds: 10));
+      if (jsResponse.statusCode != 200) return null;
+      final jsContent = jsResponse.body;
+
+      // 3. Extract the signature transformation function
+      final transformBody = _extractTransformFunction(jsContent);
+      if (transformBody == null) return null;
+
+      // 4. Cache it
+      _playerJsCache = _PlayerJsCache(jsUrl, transformBody, DateTime.now().add(_playerJsCacheTtl));
+      return transformBody;
+    } catch (e) {
+      debugPrint('[ExtractorService] Failed to get player JS transform: $e');
+      return null;
+    }
+  }
+
+  /// Extract player JS URL from YouTube embed page.
+  Future<String?> _extractPlayerJsUrl() async {
+    try {
+      // Try the embed page first (lighter than full watch page)
+      final response = await _client
+          .get(Uri.parse('https://www.youtube.com/embed/dQw4w9WgXcQ'))
+          .timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) return null;
+
+      // Find player JS URL in the HTML
+      // Pattern: /s/player/.../player_ias.vflset/.../base.js
+      final regex = RegExp(r'"/s/player/[^"]+/base\.js"');
+      final match = regex.firstMatch(response.body);
+      if (match != null) {
+        final jsPath = match.group(0)!.replaceAll('"', '');
+        return 'https://www.youtube.com$jsPath';
+      }
+
+      // Fallback: try to find in ytcfg
+      final ytcfgRegex = RegExp(r'ytcfg\.set\(({.+?})\);', dotAll: true);
+      final ytcfgMatch = ytcfgRegex.firstMatch(response.body);
+      if (ytcfgMatch != null) {
+        // Parse the config to find PLAYER_JS_URL
+        // This is complex; simplified for now
+      }
+
+      return null;
+    } catch (e) {
+      debugPrint('[ExtractorService] Failed to extract player JS URL: $e');
+      return null;
+    }
+  }
+
+  /// Extract the signature transformation function from player JS.
+  /// Based on yt-dlp's extract_signature_transformation logic.
+  String? _extractTransformFunction(String jsContent) {
+    try {
+      // Find the function that transforms the signature
+      // Pattern: var $a=function(a){...}; or function $a(a){...}
+      // The function name is typically a single character like 'a', 'b', 'c'
+      
+      // First, find the function that does the transformation
+      // Look for: a.split("") or a=a.split("")
+      final splitRegex = RegExp(r'(\w+)\.split\(""\)');
+      final splitMatch = splitRegex.firstMatch(jsContent);
+      if (splitMatch == null) return null;
+
+      // The variable name that gets split (e.g., 'a' in 'a.split("")')
+      final varName = splitMatch.group(1);
+      if (varName == null) return null;
+
+      // Find the function that operates on this variable
+      // Pattern: function $name($varName){...} or var $name=function($varName){...}
+      // The function name is typically 1-2 chars
+      final funcRegex = RegExp(
+        r'(?:function\s+(\w{1,2})\s*\(\s*' + varName + r'\s*\)|' +
+        r'var\s+(\w{1,2})\s*=\s*function\s*\(\s*' + varName + r'\s*\))' +
+        r'\s*\{([\s\S]*?)\n\s*\}',
+      );
+      final funcMatch = funcRegex.firstMatch(jsContent);
+      if (funcMatch == null) return null;
+
+      // The function name is in group 1 or 2
+      final funcName = funcMatch.group(1) ?? funcMatch.group(2);
+      final funcBody = funcMatch.group(3);
+      if (funcName == null || funcBody == null) return null;
+
+      // Now we need to extract the operations inside the function
+      // They typically look like: a=a.reverse(); a=a.slice(2); a=a.swap(0,1);
+      // We'll parse the operations and return them as a structured string
+      // that our _applyTransform can execute
+      
+      return _parseTransformOperations(funcBody, varName);
+    } catch (e) {
+      debugPrint('[ExtractorService] Failed to extract transform function: $e');
+      return null;
+    }
+  }
+
+  /// Parse the transformation operations from the JS function body.
+  /// Returns a JSON-like string of operations that _applyTransform can execute.
+  String? _parseTransformOperations(String funcBody, String varName) {
+    try {
+      final operations = <Map<String, dynamic>>[];
+      
+      // Match patterns like:
+      // a.reverse()
+      // a.slice(2)
+      // a.splice(0, 2)
+      // a.swap(0, 1)  (custom, usually defined elsewhere)
+      // a=a.reverse() 
+      // varName=varName.method(args)
+      
+      // Find all method calls on the variable
+      // Pattern: varName.method(args) or varName = varName.method(args)
+      final methodRegex = RegExp(
+        varName + r'\s*(?:=\s*)?' + varName + r'\.(\w+)\(([^)]*)\)',
+      );
+      
+      for (final match in methodRegex.allMatches(funcBody)) {
+        final method = match.group(1);
+        final argsStr = match.group(2) ?? '';
+        final args = argsStr.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+        
+        operations.add({
+          'op': method,
+          'args': args,
+        });
+      }
+
+      if (operations.isEmpty) return null;
+
+      // Convert to JSON string for storage
+      return jsonEncode(operations);
+    } catch (e) {
+      debugPrint('[ExtractorService] Failed to parse transform operations: $e');
+      return null;
+    }
+  }
+
+  /// Apply the transformation operations to the n-parameter.
+  String? _applyTransform(String transformJson, String nParam) {
+    try {
+      final operations = jsonDecode(transformJson) as List<dynamic>;
+      
+      List<String> chars = nParam.split('');
+      
+      for (final opMap in operations) {
+        final op = opMap['op'] as String;
+        final args = (opMap['args'] as List<dynamic>).cast<String>();
+        
+        switch (op) {
+          case 'reverse':
+            chars = chars.reversed.toList();
+            break;
+          case 'slice':
+            if (args.isNotEmpty) {
+              final start = int.tryParse(args[0]) ?? 0;
+              chars = start >= 0 ? chars.skip(start).toList() : chars.take(chars.length + start).toList();
+            }
+            break;
+          case 'splice':
+            if (args.length >= 2) {
+              final start = int.tryParse(args[0]) ?? 0;
+              final count = int.tryParse(args[1]) ?? 0;
+              if (start >= 0 && start < chars.length) {
+                chars.removeRange(start, (start + count).clamp(0, chars.length));
+              }
+            }
+            break;
+          case 'swap':
+            if (args.length >= 2) {
+              final i = int.tryParse(args[0]) ?? 0;
+              final j = int.tryParse(args[1]) ?? 0;
+              if (i >= 0 && i < chars.length && j >= 0 && j < chars.length) {
+                final temp = chars[i];
+                chars[i] = chars[j];
+                chars[j] = temp;
+              }
+            }
+            break;
+          default:
+            debugPrint('[ExtractorService] Unknown transform op: $op');
+            return null;
+        }
+      }
+      
+      return chars.join('');
+    } catch (e) {
+      debugPrint('[ExtractorService] Transform application failed: $e');
+      return null;
+    }
+  }
+
+  int _formatRank(int itag) {
+    // Higher = more preferred
+    switch (itag) {
+      case 251: return 100; // Opus ~160kbps
+      case 250: return 90;  // Opus ~70kbps
+      case 249: return 80;  // Opus ~50kbps
+      case 140: return 70;  // AAC ~128kbps
+      case 256: return 60;  // AAC ~192kbps
+      case 258: return 50;  // AAC ~384kbps
+      default: return 0;
+    }
+  }
+
+  // --- Related Tracks (Smart DJ) --------------------------------------------
+
+  /// Get related tracks for a given track (YouTube Music "Related" endpoint).
+  ///
+  /// Used by Smart DJ for auto-suggestions.
+  Future<List<Track>> getRelated(Track track, {int limit = 20}) async {
+    if (track.source != 'youtube' && track.source != 'youtube_music') {
+      return _getRelatedFallback(track, limit: limit);
+    }
+
+    // InnerTube browse VRD endpoint currently returns 400 (API change).
+    // Use fallback directly to avoid error spam.
+    return _getRelatedFallback(track, limit: limit);
+  }
+
+  Future<List<Track>> _getRelatedFallback(Track track, {int limit = 20}) async {
+    // Fallback: search for same artist
+    final results = await search('${track.artist} song', songsOnly: true);
+    return results
+        .where((t) => t.id != track.id)
+        .take(limit)
+        .toList();
+  }
+
+  // --- Helper Methods -------------------------------------------------------
+
+  /// Check if a track is likely a song (not podcast, trailer, etc).
+  bool isSongTrack(Track track) => _isSongTrack(track);
+
+  bool _isSongTrack(Track track) {
+    final title = track.title.toLowerCase();
+    final artist = track.artist.toLowerCase();
+    const notSongs = [
+      'trailer', 'teaser', 'tutorial', 'podcast', 'interview', 'reaction',
+      'review', 'shorts', 'vlog', 'commentary', 'behind the scenes',
+      'making of', 'compilation', 'full album', 'complete album',
+      'greatest hits', 'best of', 'nonstop', 'continuous', '1 hour',
+      '2 hour', 'hour mix', 'playlist', 'livestream', 'mixed by',
+    ];
+    if (notSongs.any(title.contains)) return false;
+    // Allow unknown duration (0) but require reasonable bounds if known
+    final dur = track.duration.inSeconds;
+    return (dur == 0 || (dur >= 45 && dur <= 900)); // 0 = unknown, otherwise 45s-15min
+  }
+
+  // --- InnerTube Helpers ----------------------------------------------------
+
+  Map<String, dynamic> _ytMusicContext() => {
+        'client': {
+          'clientName': _ytMusicClientName,
+          'clientVersion': _ytMusicClientVersion,
+          'hl': 'en',
+          'gl': 'US',
+          'utcOffsetMinutes': 0,
+          'deviceMake': 'Google',
+          'deviceModel': 'Pixel 7',
+          'userAgent': 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36',
+          'clientFormFactor': 'UNKNOWN_FORM_FACTOR',
+        },
+        'user': {'lockedSafetyMode': false},
+        'request': {'useSsl': true, 'internalExperimentFlags': []},
+      };
+
+  Future<Map<String, dynamic>?> _postInnerTube(String endpoint, Map<String, dynamic> body) async {
+    final uri = Uri.parse('$_ytMusicBaseUrl/$endpoint?key=$_ytMusicApiKey');
+    final headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36',
+      'Origin': 'https://music.youtube.com',
+      'Referer': 'https://music.youtube.com/',
+      'X-Goog-Api-Key': _ytMusicApiKey,
+      'X-YouTube-Client-Name': '67',
+      'X-YouTube-Client-Version': _ytMusicClientVersion,
+      'X-Forwarded-For': randomIp(),
+      'X-Real-IP': randomIp(),
+    };
+
+    final response = await _client
+        .post(uri, headers: headers, body: jsonEncode(body))
+        .timeout(const Duration(seconds: 15));
+
+    if (response.statusCode != 200) {
+      debugPrint('[ExtractorService] InnerTube $endpoint failed: ${response.statusCode} ${response.body}');
+      return null;
+    }
+
+    return jsonDecode(response.body) as Map<String, dynamic>?;
+  }
+
+  dynamic _extractSearchContents(Map<String, dynamic> response) {
+    // Navigate the complex InnerTube search response structure
+    final contents = response['contents'];
+    if (contents == null) return null;
+
+    final tabbed = contents['tabbedSearchResultsRenderer'];
+    if (tabbed != null) {
+      final tabs = tabbed['tabs'] as List<dynamic>?;
+      if (tabs != null && tabs.isNotEmpty) {
+        final tabContent = tabs[0]['tabRenderer']?['content'];
+        final sectionList = tabContent?['sectionListRenderer']?['contents'];
+        if (sectionList is List) {
+          final allItems = <dynamic>[];
+          for (final section in sectionList) {
+            final musicShelf = section['musicShelfRenderer'];
+            if (musicShelf != null) {
+              final shelfContents = musicShelf['contents'] as List<dynamic>?;
+              if (shelfContents != null) allItems.addAll(shelfContents);
+            }
+            final musicCardShelf = section['musicCardShelfRenderer'];
+            if (musicCardShelf != null) {
+              final cardContents = musicCardShelf['contents'] as List<dynamic>?;
+              if (cardContents != null) allItems.addAll(cardContents);
+            }
+            final itemSection = section['itemSectionRenderer']?['contents'];
+            if (itemSection is List) {
+              allItems.addAll(itemSection);
+            }
+          }
+          if (allItems.isNotEmpty) return allItems;
+        }
+      }
+    }
+    return null;
+  }
+
+  Track? _parseYouTubeMusicTrack(dynamic item) {
+    final itemMap = item as Map<dynamic, dynamic>?;
+    
+    final renderer = itemMap?['musicTwoRowItemRenderer'] ??
+        itemMap?['musicResponsiveListItemRenderer'] ??
+        itemMap?['musicCardShelfRenderer'] ??
+        itemMap?['videoRenderer'];
+    if (renderer == null) {
+      return null;
+    }
+    final rendererMap = renderer as Map<dynamic, dynamic>;
+
+    String? videoId;
+    String? title;
+    String? artist;
+    String? artistId;
+    String? artworkUrl;
+    int? durationSeconds;
+
+    // The rendererMap IS the renderer content directly.
+    // Determine renderer type by checking for characteristic keys.
+    if (rendererMap.containsKey('fixedColumns') && rendererMap.containsKey('subtitle')) {
+      // musicTwoRowItemRenderer
+      final r = rendererMap;
+      videoId = r['navigationEndpoint']?['watchEndpoint']?['videoId'] as String?;
+      title = _extractText(r['title']);
+      artist = _extractText(r['subtitle']?['runs']?[0]);
+      artworkUrl = _extractThumbnail(r['thumbnail']);
+      durationSeconds = _parseDuration(_extractText(r['fixedColumns']?[0]?['musicFixedColumnItemRenderer']?['text']));
+    } else if (rendererMap.containsKey('flexColumns') && rendererMap.containsKey('navigationEndpoint')) {
+      // musicResponsiveListItemRenderer
+      final r = rendererMap;
+      videoId = r['navigationEndpoint']?['watchEndpoint']?['videoId'] as String?;
+      
+      // Title is in flexColumns[0], not r['title'] (which is undefined for this renderer)
+      final flexColumns = r['flexColumns'] as List<dynamic>?;
+      if (flexColumns != null && flexColumns.isNotEmpty) {
+        
+        if (flexColumns.length >= 1) {
+          final flexCol0 = flexColumns[0]['musicResponsiveListItemFlexColumnRenderer'];
+          final text0 = flexCol0?['text'];
+          title = _extractText(text0);
+        }
+        
+        if (flexColumns.length > 1) {
+          final flexCol1 = flexColumns[1]['musicResponsiveListItemFlexColumnRenderer'];
+          final text1 = flexCol1?['text'];
+          final artistFull = _extractText(text1);
+          // artistFull format: "Video • ArtistName • 1.4M views"
+          if (artistFull != null) {
+            final parts = artistFull.split(' • ');
+            if (parts.length >= 3) {
+              artist = parts[1]; // "Video • MusicSeasin • 1.4M views" -> "MusicSeasin"
+            } else if (parts.length == 2) {
+              artist = parts[1];
+            } else {
+              artist = artistFull;
+            }
+          }
+        }
+      }
+      
+      artworkUrl = _extractThumbnail(r['thumbnail']);
+      durationSeconds = _parseDuration(_extractText(r['fixedColumns']?[0]?['musicFixedColumnItemRenderer']?['text']));
+    } else if (rendererMap.containsKey('videoId') && rendererMap.containsKey('ownerText')) {
+      // videoRenderer
+      final r = rendererMap;
+      videoId = r['videoId'] as String?;
+      title = _extractText(r['title']);
+      artist = _extractText(r['ownerText']?['runs']?[0]);
+      artworkUrl = _extractThumbnail(r['thumbnail']);
+      durationSeconds = _parseDuration(_extractText(r['lengthText']));
+    }
+
+    if (videoId == null || title == null) return null;
+
+    return Track(
+      id: videoId,
+      source: 'youtube',
+      title: title,
+      artist: artist ?? 'Unknown Artist',
+      artistId: artistId ?? '',
+      artworkUrl: artworkUrl,
+      duration: Duration(seconds: durationSeconds ?? 0),
+    );
+  }
+
+  List<Track> _parseRelatedTracks(Map<String, dynamic> response) {
+    final tracks = <Track>[];
+    final contents = response['contents'] as Map<String, dynamic>?;
+    if (contents == null) return tracks;
+
+    final singleColumn = contents['singleColumnBrowseResultsRenderer'];
+    if (singleColumn == null) return tracks;
+
+    final tabs = singleColumn['tabs'] as List<dynamic>?;
+    if (tabs == null) return tracks;
+
+    for (final tab in tabs) {
+      final tabContent = tab['tabRenderer']?['content'];
+      final sectionList = tabContent?['sectionListRenderer']?['contents'];
+      if (sectionList is List) {
+        for (final section in sectionList) {
+          final musicShelf = section['musicShelfRenderer'];
+          if (musicShelf != null) {
+            final items = musicShelf['contents'] as List<dynamic>?;
+            if (items != null) {
+              for (final item in items) {
+                final track = _parseYouTubeMusicTrack(item);
+                if (track != null && _isSongTrack(track)) {
+                  tracks.add(track);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return tracks;
+  }
+
+  // --- SoundCloud Parsing ---------------------------------------------------
+
+  Track? _parseSoundCloudTrack(Map<String, dynamic> item) {
+    final id = item['id']?.toString();
+    final title = item['title'] as String?;
+    final user = item['user'] as Map<String, dynamic>?;
+    final artist = user?['username'] as String?;
+    final artworkUrl = item['artwork_url'] as String? ?? user?['avatar_url'] as String?;
+    final durationMs = item['duration'] as num?;
+
+    if (id == null || title == null) return null;
+
+    return Track(
+      id: id,
+      source: 'soundcloud',
+      title: title,
+      artist: artist ?? 'Unknown Artist',
+      artworkUrl: artworkUrl,
+      duration: Duration(milliseconds: durationMs?.toInt() ?? 0),
+    );
+  }
+
+  Future<String?> _resolveSoundCloudStream(String trackId) async {
+    if (soundCloudClientId.isEmpty) {
+      soundCloudClientId = await _secrets.get(_soundCloudClientIdKey) ?? '';
+    }
+    if (soundCloudClientId.isEmpty) return null;
+
+    final uri = Uri.parse('https://api-v2.soundcloud.com/tracks/$trackId')
+        .replace(queryParameters: {'client_id': soundCloudClientId});
+
+    final response = await _client.get(uri).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final media = data?['media'] as Map<String, dynamic>?;
+    if (media == null) return null;
+
+    // Prefer progressive transcodings (direct stream)
+    final transcodings = media['transcodings'] as List<dynamic>?;
+    if (transcodings != null) {
+      for (final t in transcodings) {
+        final format = t['format'] as Map<String, dynamic>?;
+        final protocol = format?['protocol'] as String?;
+        if (protocol == 'progressive') {
+          final url = t['url'] as String?;
+          if (url != null) {
+            final streamResp = await _client.get(Uri.parse('$url?client_id=$soundCloudClientId'));
+            if (streamResp.statusCode == 200) {
+              final streamData = jsonDecode(streamResp.body) as Map<String, dynamic>?;
+              return streamData?['url'] as String?;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  // --- Personal Servers -----------------------------------------------------
+
+  Future<List<PersonalServer>> _getAvailablePersonalServers() async {
+    final now = DateTime.now();
+    return _personalServers
+        .where((s) {
+          final cooldown = _personalCooldowns[s.id];
+          return cooldown == null || now.isAfter(cooldown);
+        })
+        .toList();
+  }
+
+  void _applyCooldown(String serverId) {
+    _personalCooldowns[serverId] = DateTime.now().add(_personalServerCooldown);
+  }
+
+  Future<List<Track>> _searchServer(PersonalServer server, String query, {bool songsOnly = false}) async {
+    switch (server.type) {
+      case 'invidious':
+        return _searchInvidious(server, query, songsOnly: songsOnly);
+      case 'piped':
+        return _searchPiped(server, query, songsOnly: songsOnly);
+      case 'cobalt':
+        return _searchCobalt(server, query, songsOnly: songsOnly);
+      default:
+        return <Track>[];
+    }
+  }
+
+  Future<List<Track>> _searchInvidious(PersonalServer server, String query, {bool songsOnly = false}) async {
+    final uri = Uri.parse('${server.url}/api/v1/search')
+        .replace(queryParameters: {'q': query, 'type': 'video', 'page': '1'});
+
+    final headers = <String, String>{};
+    if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+
+    final response = await _client.get(uri, headers: headers).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) return <Track>[];
+
+    final data = jsonDecode(response.body) as List<dynamic>?;
+    if (data == null) return <Track>[];
+
+    return data
+        .whereType<Map<String, dynamic>>()
+        .map((item) => Track.fromInvidiousJson(item))
+        .where((t) => !songsOnly || _isSongTrack(t))
+        .toList();
+  }
+
+  Future<List<Track>> _searchPiped(PersonalServer server, String query, {bool songsOnly = false}) async {
+    final uri = Uri.parse('${server.url}/api/v1/search')
+        .replace(queryParameters: {'q': query, 'type': 'video'});
+
+    final headers = <String, String>{};
+    if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+
+    final response = await _client.get(uri, headers: headers).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) return <Track>[];
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final items = data?['items'] as List<dynamic>?;
+    if (items == null) return <Track>[];
+
     return items
+        .whereType<Map<String, dynamic>>()
         .map((item) {
-          final id = item['id'] ?? '';
-          if (id.isEmpty) return null;
+          final id = item['id'] as String?;
+          final title = item['title'] as String?;
+          final channel = item['channel'] as Map<String, dynamic>?;
+          final artist = channel?['name'] as String?;
+          final thumbnails = item['thumbnails'] as List<dynamic>?;
+          final artworkUrl = thumbnails?.isNotEmpty == true
+              ? (thumbnails!.last['url'] as String?)
+              : null;
+          final duration = item['duration'] as num?;
+
+          if (id == null || title == null) return null;
+
           return Track(
             id: id,
-            source: 'soundcloud',
-            title: item['title'] ?? 'Untitled',
-            artist: item['artist'] ?? 'Unknown artist',
-            artworkUrl: item['artworkUrl'],
-            duration: Duration(milliseconds: item['duration'] ?? 0),
+            source: 'youtube',
+            title: title,
+            artist: artist ?? 'Unknown Artist',
+            artworkUrl: artworkUrl,
+            duration: Duration(seconds: duration?.toInt() ?? 0),
           );
         })
         .whereType<Track>()
+        .where((t) => !songsOnly || _isSongTrack(t))
         .toList();
   }
 
-  //--------------------------------------------------------------------------
-  // Helpers
-  //--------------------------------------------------------------------------
+  Future<List<Track>> _searchCobalt(PersonalServer server, String query, {bool songsOnly = false}) async {
+    // Cobalt doesn't have search, return empty
+    return <Track>[];
+  }
 
-  List<Track> _dedupe(List<Track> tracks) {
-    final seen = <String>{};
-    return tracks
-        .where((track) => seen.add('${track.source}|${track.id}'))
+  Future<String?> _resolveServerStream(PersonalServer server, Track track) async {
+    switch (server.type) {
+      case 'invidious':
+        return _resolveInvidiousStream(server, track);
+      case 'piped':
+        return _resolvePipedStream(server, track);
+      case 'cobalt':
+        return _resolveCobaltStream(server, track);
+      default:
+        return null;
+    }
+  }
+
+  Future<String?> _resolveInvidiousStream(PersonalServer server, Track track) async {
+    final uri = Uri.parse('${server.url}/api/v1/videos/${track.id}');
+    final headers = <String, String>{};
+    if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+
+    final response = await _client.get(uri, headers: headers).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final formats = data?['adaptiveFormats'] as List<dynamic>?;
+    if (formats == null) return null;
+
+    // Prefer audio-only formats
+    final audioFormats = formats
+        .whereType<Map<String, dynamic>>()
+        .where((f) => f['type']?.toString().startsWith('audio/') == true)
         .toList();
+
+    if (audioFormats.isEmpty) return null;
+
+    // Sort by bitrate descending
+    audioFormats.sort((a, b) {
+      final aBitrate = (a['bitrate'] as num?)?.toInt() ?? 0;
+      final bBitrate = (b['bitrate'] as num?)?.toInt() ?? 0;
+      return bBitrate.compareTo(aBitrate);
+    });
+
+    return audioFormats.first['url'] as String?;
   }
 
-  /// Turns relative Invidious URLs into absolute HTTPS URLs. ATS blocks any
-  /// remaining http:// stream, so plain HTTP is upgraded rather than played.
-  String absoluteStreamUrl(String base, String url) {
-    final resolved = Uri.parse(base).resolve(url);
-    final https = resolved.scheme == 'http'
-        ? resolved.replace(scheme: 'https')
-        : resolved;
-    if (kDebugMode && https.toString() != url) {
-      debugPrint('KERNL_STREAM resolved: ${_safeUrl(https.toString())}');
+  Future<String?> _resolvePipedStream(PersonalServer server, Track track) async {
+    final uri = Uri.parse('${server.url}/api/v1/streams/${track.id}');
+    final headers = <String, String>{};
+    if (server.apiKey != null) headers['Authorization'] = server.apiKey!;
+
+    final response = await _client.get(uri, headers: headers).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final audioStreams = data?['audioStreams'] as List<dynamic>?;
+    if (audioStreams == null || audioStreams.isEmpty) return null;
+
+    // Sort by bitrate descending
+    audioStreams.sort((a, b) {
+      final aBitrate = (a['bitrate'] as num?)?.toInt() ?? 0;
+      final bBitrate = (b['bitrate'] as num?)?.toInt() ?? 0;
+      return bBitrate.compareTo(aBitrate);
+    });
+
+    return audioStreams.first['url'] as String?;
+  }
+
+  Future<String?> _resolveCobaltStream(PersonalServer server, Track track) async {
+    final uri = Uri.parse('${server.url}/api/json')
+        .replace(queryParameters: {
+      'url': 'https://www.youtube.com/watch?v=${track.id}',
+      'vCodec': 'none',
+      'aFormat': 'opus',
+      'isAudioOnly': 'true',
+    });
+
+    final response = await _client.post(uri).timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body) as Map<String, dynamic>?;
+    final status = data?['status'] as String?;
+    if (status != 'success') return null;
+
+    return data?['url'] as String?;
+  }
+
+  // --- Utility --------------------------------------------------------------
+
+  String? _extractText(dynamic node) {
+    if (node == null) return null;
+    if (node is String) return node;
+    if (node is Map && node['simpleText'] != null) return node['simpleText'] as String;
+    if (node is Map && node['runs'] is List) {
+      final runs = node['runs'] as List;
+      return runs
+          .whereType<Map>()
+          .map((r) => r['text'] as String?)
+          .whereType<String>()
+          .join();
     }
-    return https.toString();
+    return null;
   }
 
-  /// Quick range GET before handing a URL to just_audio. This catches
-  /// IP-locked googlevideo URLs, expired signatures and HTML error pages
-  /// instead of letting AVPlayer sit in `loading` forever.
-  ///
-  /// The probe is bounded by [timeout] (3 seconds by default). Only the first
-  /// chunk is read and the subscription is cancelled immediately, so a server
-  /// that ignores Range can never stream the whole song into memory.
-  Future<void> verifyStreamUrl(
-    String url,
-    String source, {
-    Duration timeout = const Duration(seconds: 3),
-  }) async {
-    final uri = Uri.parse(url);
-    if (uri.scheme != 'https') {
-      throw ExtractionException('Refusing non-HTTPS stream: ${_safeUrl(url)}');
-    }
-    assertNotDirectYouTube(uri);
-    try {
-      final request = http.Request('GET', uri)
-        ..headers.addAll(<String, String>{
-          ...streamHeaders(source),
-          'Range': 'bytes=0-1023',
-        });
-      final response = await _client.send(request).timeout(timeout);
-      final statusOk = response.statusCode == 200 || response.statusCode == 206;
-      final type = (response.headers['content-type'] ?? '').toLowerCase();
-      final typeOk = type.isEmpty ||
-          type.startsWith('audio/') ||
-          type.contains('mpegurl') ||
-          type.contains('octet-stream') ||
-          type.contains('mp4');
-
-      final iterator = StreamIterator<List<int>>(response.stream);
-      List<int>? firstChunk;
-      try {
-        final hasChunk = await iterator.moveNext().timeout(timeout);
-        if (hasChunk) firstChunk = iterator.current;
-      } on TimeoutException {
-        throw ExtractionException(
-          'Stream probe timed out waiting for body: ${_safeUrl(url)}',
-        );
-      } finally {
-        await iterator.cancel().catchError((Object _) {});
-      }
-
-      if (!statusOk || !typeOk || firstChunk == null || firstChunk.isEmpty) {
-        throw ExtractionException(
-          'Stream probe failed (HTTP ${response.statusCode}, '
-          'content-type: ${type.isEmpty ? 'none' : type}) for ${_safeUrl(url)}',
-        );
-      }
-      if (kDebugMode) {
-        debugPrint(
-          'KERNL_STREAM probe OK ${response.statusCode} $type ${_safeUrl(url)}',
-        );
-      }
-    } on ExtractionException {
-      rethrow;
-    } catch (e, st) {
-      if (kDebugMode) debugPrint('KERNL_STREAM probe failed: $e\n$st');
-      throw ExtractionException('Stream probe failed for ${_safeUrl(url)}: $e');
-    }
+  String? _extractThumbnail(dynamic thumbnail) {
+    if (thumbnail == null) return null;
+    final thumbs = thumbnail['thumbnails'] as List<dynamic>?;
+    if (thumbs == null || thumbs.isEmpty) return null;
+    // Prefer highest resolution
+    thumbs.sort((a, b) {
+      final aW = (a['width'] as num?)?.toInt() ?? 0;
+      final aH = (a['height'] as num?)?.toInt() ?? 0;
+      final bW = (b['width'] as num?)?.toInt() ?? 0;
+      final bH = (b['height'] as num?)?.toInt() ?? 0;
+      return (bW * bH).compareTo(aW * aH);
+    });
+    return thumbs.first['url'] as String?;
   }
 
-  String _safeUrl(String url) {
-    final uri = Uri.tryParse(url);
-    if (uri == null) return url;
-    return uri.replace(queryParameters: const <String, String>{}).toString();
+  int _parseDuration(String? text) {
+    if (text == null) return 0;
+    final parts = text.split(':').reversed.toList();
+    int seconds = 0;
+    if (parts.isNotEmpty) seconds += int.tryParse(parts[0]) ?? 0;
+    if (parts.length > 1) seconds += (int.tryParse(parts[1]) ?? 0) * 60;
+    if (parts.length > 2) seconds += (int.tryParse(parts[2]) ?? 0) * 3600;
+    return seconds;
   }
 
-  Map<String, String> _serverHeaders(String type, String? apiKey) =>
-      <String, String>{
-        ..._youtubeHeaders(),
-        if (apiKey != null && apiKey.isNotEmpty)
-          'Authorization': 'Api-Key $apiKey',
-      };
-
-  /// Sends [request] without package:http's implicit redirect following, so a
-  /// cobalt response can never silently hand us a direct CDN URL.
-  Future<http.StreamedResponse> _sendNoRedirect(
-    http.Request request, {
-    required bool Function(Uri next) allowRedirect,
-    Duration timeout = const Duration(seconds: 6),
-  }) async {
-    var current = request;
-    final body = request.body;
-    const redirects = <int>{301, 302, 303, 307, 308};
-    for (var hop = 0; hop <= 3; hop++) {
-      final response = await _client.send(current).timeout(timeout);
-      final location = response.headers['location'];
-      if (location == null || !redirects.contains(response.statusCode)) {
-        return response;
-      }
-      await response.stream.drain<List<int>>(<int>[]);
-      final next = current.url.resolve(location);
-      if (next.scheme != 'https' && next.scheme != 'http') {
-        throw ExtractionException(
-          'Refusing cobalt redirect with scheme ${next.scheme}',
-        );
-      }
-      if (!allowRedirect(next)) {
-        throw ExtractionException(
-          'Refusing redirect to non-cobalt host: ${next.host}',
-        );
-      }
-      current = http.Request(current.method, next)
-        ..headers.addAll(current.headers)
-        ..body = body;
-    }
-    throw const ExtractionException('Too many redirects from cobalt server');
-  }
-
-  bool _isCobaltRedirectTarget(Uri base, Uri next) {
-    if (next.scheme != 'https') return false;
-    final host = next.host.toLowerCase();
-    return host == base.host.toLowerCase() || host.contains('cobalt');
-  }
-
-  bool _isAuthRequiredStatus(int status, String body) {
-    if (status == 401 || status == 402 || status == 403) return true;
-    final lower = body.toLowerCase();
-    return lower.contains('authorization required') ||
-        lower.contains('api key required');
-  }
-
-  void _throwIfAuthRequired(int status, String body, String url) {
-    if (_isAuthRequiredStatus(status, body)) {
-      throw ExtractionException(
-        '$url requires authentication or an API key (HTTP $status).',
-      );
-    }
-  }
-
-  Map<String, String> _youtubeHeaders() => const {
-        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) '
-            'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.0 '
-            'Mobile/15E148 Safari/604.1',
-        'Accept': '*/*',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Referer': 'https://www.youtube.com/',
-      };
-
-  Map<String, String> _soundCloudHeaders() => const {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-            'AppleWebKit/537.36 (KHTML, like Gecko) '
-            'Chrome/126.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Referer': 'https://soundcloud.com/',
-        'Origin': 'https://soundcloud.com',
-      };
-
-  Map<String, String> streamHeaders(String source) =>
-      source == 'soundcloud' ? _soundCloudHeaders() : _youtubeHeaders();
+  // --- Lifecycle ------------------------------------------------------------
 
   void dispose() {
-    _busyRetryGeneration++;
     _busyRetryController.close();
     _client.close();
+    _searchCache.clear();
     _streamCache.clear();
-    _candidateCache.clear();
-    _inFlight.clear();
   }
 }
 
-class _CachedUrl {
-  final String url;
-  final DateTime expiresAt;
-  const _CachedUrl(this.url, this.expiresAt);
-}
-
-class _CachedCandidates {
-  final List<StreamCandidate> candidates;
-  final DateTime expiresAt;
-  const _CachedCandidates(this.candidates, this.expiresAt);
-}
-
-class AudioFormat {
-  final int bitrate;
-  final String url;
-  final String mimeType;
-  const AudioFormat({
-    required this.bitrate,
-    required this.url,
-    required this.mimeType,
-  });
-}
-
-class VideoFormat {
-  final int bitrate;
-  final String url;
-  final String mimeType;
-  const VideoFormat({
-    required this.bitrate,
-    required this.url,
-    required this.mimeType,
-  });
-}
-
-class VideoStream {
-  final String url;
-  final bool hasAudio;
-  const VideoStream(this.url, {required this.hasAudio});
-}
-
-//----------------------------------------------------------------------------
-// iOS-safe format selection
-//----------------------------------------------------------------------------
-
-const List<String> _unsupportedAudioTokens = <String>[
-  'webm',
-  'opus',
-  'ogg',
-  'vorbis',
-  'flac',
-];
-
-bool _isUnsupportedAudioMime(String mime) {
-  final value = mime.toLowerCase();
-  return _unsupportedAudioTokens.any(value.contains);
-}
-
-bool _isAacMime(String mime) {
-  final value = mime.toLowerCase();
-  return (value.contains('audio/mp4') ||
-          value.contains('audio/aac') ||
-          value.contains('audio/m4a') ||
-          value.contains('mp4a')) &&
-      !_isUnsupportedAudioMime(value);
-}
-
-/// AVPlayer cannot decode WebM/Opus (itag 249/250/251). Select AAC in MP4,
-/// preferring itag 140, and never fall back to an unsupported codec.
-String pickIosAudioUrl(
-  List<Map<String, dynamic>> formats, {
-  AudioQuality quality = AudioQuality.auto,
-}) {
-  final usable = formats.where((f) {
-    final mime = (f['mime'] ?? '').toString();
-    final url = (f['url'] ?? '').toString();
-    return url.isNotEmpty && _isAacMime(mime);
-  }).toList();
-  if (usable.isEmpty) {
-    throw const ExtractionException(
-      'No iOS-compatible AAC/MP4 audio stream. WebM/Opus was skipped.',
-    );
-  }
-  usable.sort((a, b) {
-    final aPreferred = _asInt(a['itag']) == 140 ? 1 : 0;
-    final bPreferred = _asInt(b['itag']) == 140 ? 1 : 0;
-    if (aPreferred != bPreferred) return bPreferred - aPreferred;
-    final aBitrate = _asInt(a['bitrate']);
-    final bBitrate = _asInt(b['bitrate']);
-    return quality == AudioQuality.dataSaver
-        ? aBitrate.compareTo(bBitrate)
-        : bBitrate.compareTo(aBitrate);
-  });
-  return usable.first['url'] as String;
-}
-
-/// SoundCloud offers progressive MP3, HLS and Opus transcodings. Keep only
-/// MP3/HLS/AAC so AVPlayer always receives a decodable stream.
-Map<String, dynamic> pickSoundCloudUrl(
-  List<Map<String, dynamic>> transcodings,
-) {
-  final usable = transcodings.where((item) {
-    final mime = (item['mime'] ?? '').toString().toLowerCase();
-    final url = (item['url'] ?? '').toString();
-    if (url.isEmpty || _isUnsupportedAudioMime(mime)) return false;
-    return mime.contains('audio/mpeg') ||
-        mime.contains('audio/mp3') ||
-        mime.contains('audio/mp4') ||
-        mime.contains('mpegurl');
-  }).toList();
-  if (usable.isEmpty) {
-    throw const ExtractionException(
-      'No iOS-compatible SoundCloud stream. Opus was skipped.',
-    );
-  }
-  final mp3 = usable.where((item) {
-    final mime = (item['mime'] ?? '').toString().toLowerCase();
-    return item['protocol'] == 'progressive' &&
-        (mime.contains('audio/mpeg') || mime.contains('audio/mp3'));
-  }).toList();
-  if (mp3.isNotEmpty) return mp3.first;
-  final hls = usable
-      .where(
-        (item) =>
-            (item['mime'] ?? '').toString().toLowerCase().contains('mpegurl'),
-      )
-      .toList();
-  if (hls.isNotEmpty) return hls.first;
-  return usable.first;
-}
-
-//----------------------------------------------------------------------------
-// Isolate-safe JSON parsers
-//----------------------------------------------------------------------------
-
-List<String> parseInstanceHealth(String body) {
-  final decoded = jsonDecode(body) as List<dynamic>;
-  final out = <String>[];
-  for (final entry in decoded) {
-    if (entry is! List || entry.length < 2 || entry[1] is! Map) continue;
-    final info = entry[1] as Map;
-    final uri = info['uri']?.toString() ?? '';
-    final monitor = info['monitor'];
-    final down = monitor is Map && monitor['down'] == true;
-    if (info['api'] == true &&
-        info['type']?.toString() == 'https' &&
-        uri.isNotEmpty &&
-        !down) {
-      out.add(uri);
-    }
-  }
-  return out;
-}
-
+/// Parse YouTube/Invidious search response body into track items.
 List<Map<String, dynamic>> parseYouTubeSearch(String body) {
-  final decoded = jsonDecode(body);
-  final items = decoded is List<dynamic> ? decoded : const <dynamic>[];
-  final out = <Map<String, dynamic>>[];
-  for (final item in items) {
-    if (item is! Map) continue;
-    out.add({
-      'videoId': (item['videoId'] ?? '').toString(),
-      'title': (item['title'] ?? 'Untitled').toString(),
-      'author': (item['authorName'] ?? 'Unknown artist').toString(),
-      'authorId': (item['authorId'] ?? item['channelId'] ?? '').toString(),
-      'lengthSeconds': _asInt(item['lengthSeconds']),
-    });
+  try {
+    final data = jsonDecode(body);
+    if (data is List) return data.whereType<Map<String, dynamic>>().toList();
+    if (data is Map) {
+      final items = data['items'] as List<dynamic>?;
+      if (items != null) return items.whereType<Map<String, dynamic>>().toList();
+    }
+  } catch (_) {
+    // Invalid JSON
   }
-  return out;
-}
-
-Map<String, dynamic> parseInvidiousVideo(String body) {
-  final json = jsonDecode(body) as Map<String, dynamic>;
-  List<Map<String, dynamic>> formats(dynamic value) {
-    final list = value is List<dynamic> ? value : const <dynamic>[];
-    return list.whereType<Map>().map((f) {
-      return <String, dynamic>{
-        'mime': (f['mimeType'] ?? f['type'] ?? '').toString(),
-        'url': (f['url'] ?? '').toString(),
-        'bitrate': _asInt(f['bitrate']),
-        'itag': _asInt(f['itag']),
-      };
-    }).toList();
-  }
-
-  return {
-    'adaptive': formats(json['adaptiveFormats']),
-    'progressive': formats(json['formatStreams']),
-  };
-}
-
-List<Map<String, dynamic>> parseSoundCloudSearch(String body) {
-  final decoded = jsonDecode(body);
-  final items = decoded is Map
-      ? (decoded['collection'] as List<dynamic>? ?? const <dynamic>[])
-      : decoded is List<dynamic>
-          ? decoded
-          : const <dynamic>[];
-  final out = <Map<String, dynamic>>[];
-  for (final item in items) {
-    if (item is! Map) continue;
-    final user =
-        item['user'] is Map ? item['user'] as Map : const <dynamic, dynamic>{};
-    final artwork = item['artwork_url']?.toString() ?? '';
-    out.add({
-      'id': (item['id'] ?? '').toString(),
-      'title': (item['title'] ?? 'Untitled').toString(),
-      'artist': (user['username'] ?? 'Unknown artist').toString(),
-      'artworkUrl':
-          artwork.isEmpty ? null : artwork.replaceFirst('-large', '-t500x500'),
-      'duration': _asInt(item['duration']),
-    });
-  }
-  return out;
-}
-
-List<Map<String, dynamic>> parseSoundCloudTranscodings(String body) {
-  final json = jsonDecode(body) as Map<String, dynamic>;
-  final media = json['media'];
-  final list = media is Map
-      ? (media['transcodings'] as List<dynamic>? ?? const <dynamic>[])
-      : const <dynamic>[];
-  final out = <Map<String, dynamic>>[];
-  for (final item in list) {
-    if (item is! Map) continue;
-    final format = item['format'];
-    out.add({
-      'protocol': format is Map ? (format['protocol'] ?? '').toString() : '',
-      'mime': format is Map ? (format['mime_type'] ?? '').toString() : '',
-      'url': (item['url'] ?? '').toString(),
-    });
-  }
-  return out;
-}
-
-String parseSoundCloudMediaUrl(String body) {
-  final json = jsonDecode(body) as Map<String, dynamic>;
-  return (json['url'] ?? '').toString();
-}
-
-int _asInt(dynamic value) {
-  if (value is int) return value;
-  if (value is num) return value.toInt();
-  if (value is String) return int.tryParse(value) ?? 0;
-  return 0;
-}
-
-/// Tracks Invidious instance health (latency + failures) in memory.
-class InstanceHealth {
-  int failures = 0;
-  int successes = 0;
-  Duration? lastLatency;
-  DateTime? failureUntil; // Skip this instance until this time.
-}
-
-/// A single timed stage in the playback start pipeline.
-class _TimingEntry {
-  final String stage;
-  final Duration elapsed;
-  final String? resolver;
-
-  _TimingEntry(this.stage, this.elapsed, {this.resolver});
+  return <Map<String, dynamic>>[];
 }

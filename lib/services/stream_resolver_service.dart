@@ -143,6 +143,8 @@ class StreamResolverService {
     if (response.statusCode != 200) {
       throw Exception('Invidious resolve failed (HTTP ${response.statusCode})');
     }
+    MultiTierInstanceManager.assertJsonBody(
+        response.data, 'Invidious /api/v1/videos');
     final data = response.data is Map
         ? response.data
         : jsonDecode(response.data.toString()) as Map<String, dynamic>;
@@ -185,6 +187,8 @@ class StreamResolverService {
     if (response.statusCode != 200) {
       throw Exception('Piped resolve failed (HTTP ${response.statusCode})');
     }
+    MultiTierInstanceManager.assertJsonBody(
+        response.data, 'Piped /api/v1/streams');
     final data = response.data is Map
         ? response.data
         : jsonDecode(response.data.toString()) as Map<String, dynamic>;
@@ -234,6 +238,8 @@ class StreamResolverService {
     if (response.statusCode != 200) {
       throw Exception('Cobalt resolve failed (HTTP ${response.statusCode})');
     }
+    MultiTierInstanceManager.assertJsonBody(
+        response.data, 'Cobalt POST /');
     final data = response.data is Map
         ? response.data
         : jsonDecode(response.data.toString()) as Map<String, dynamic>;

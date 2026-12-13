@@ -3,11 +3,10 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:audio_service/audio_service.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:media_kit/media_kit.dart' as media_kit;
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 
 import 'models/history_entry.dart';
@@ -24,7 +23,6 @@ import 'services/stream_resolver_service.dart';
 import 'services/features/features.dart';
 import 'services/history_manager.dart';
 import 'services/import/import_service.dart';
-import 'services/media_session_service.dart';
 import 'services/playlist_storage.dart';
 import 'services/temp_file_manager.dart';
 import 'ui/app_theme.dart';
@@ -47,15 +45,8 @@ import 'ui/import_screen.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Only the audio/media-session handshake happens before the first frame.
-  // History, artwork and temp-file cleanup are started after the UI is up.
-  final session = await AudioSession.instance;
-  await session.configure(
-    const AudioSessionConfiguration.music().copyWith(
-      avAudioSessionRouteSharingPolicy:
-          AVAudioSessionRouteSharingPolicy.longFormAudio,
-    ),
-  );
+  // Initialize media_kit native libraries for audio playback
+  media_kit.MediaKit.ensureInitialized();
 
   final extractor = ExtractorService();
   await extractor.loadSettings();
@@ -69,13 +60,15 @@ Future<void> main() async {
   final streamResolver = StreamResolverService(instanceManager, extractor);
   await streamResolver.init();
 
+  // Initialize stream URL disk cache for ExtractorService.
+  await extractor.initStreamCache();
+
   // Copy the bundled Kernl logo to app documents so it can be used as
   // lock-screen artwork when a track has no artwork.
   final logoData = await rootBundle.load('assets/branding/kernl_logo.png');
   final logoDir = await getApplicationDocumentsDirectory();
   final logoFile = File('${logoDir.path}/kernl_logo.png');
   await logoFile.writeAsBytes(logoData.buffer.asUint8List());
-  KernlAudioHandler.logoFilePath = logoFile.path;
 
   // Handle incoming kernl:// URLs (e.g. kernl://play?id=..., kernl://import?url=...)
   final urlController = StreamController<String>.broadcast();
@@ -98,12 +91,6 @@ Future<void> main() async {
   final player = AudioPlayerService(
     extractor: extractor,
     history: history,
-    session: session,
-  );
-  final handler = KernlAudioHandler(
-    player: player,
-    extractor: extractor,
-    history: history,
   );
 
   final djConfig = DjConfig();
@@ -118,14 +105,6 @@ Future<void> main() async {
     secrets: djSecrets,
     memory: DjMemory(),
     duckMusic: (volume) => player.setVolume(volume),
-  );
-
-  await AudioService.init(
-    builder: () => handler,
-    config: const AudioServiceConfig(
-      androidNotificationChannelId: 'com.example.kernlFlutter.audio',
-      androidNotificationChannelName: 'Kernl playback',
-    ),
   );
 
   runApp(
@@ -144,7 +123,6 @@ Future<void> main() async {
         ChangeNotifierProvider<DjController>.value(value: dj),
       ],
       child: KernlApp(
-        handler: handler,
         extractor: extractor,
         player: player,
         tempFiles: tempFiles,
@@ -163,7 +141,6 @@ Future<void> main() async {
 }
 
 class KernlApp extends StatefulWidget {
-  final KernlAudioHandler handler;
   final ExtractorService extractor;
   final AudioPlayerService player;
   final TempFileManager tempFiles;
@@ -173,7 +150,6 @@ class KernlApp extends StatefulWidget {
 
   const KernlApp({
     super.key,
-    required this.handler,
     required this.extractor,
     required this.player,
     required this.tempFiles,
@@ -329,7 +305,6 @@ class _KernlAppState extends State<KernlApp> {
     _featureTimer?.cancel();
     if (mounted) context.read<DjConfig>().removeListener(_onDjConfigChanged);
     widget.player.removeListener(_onPlayerChangedForFeatures);
-    unawaited(widget.handler.close());
     widget.tempFiles.dispose();
     widget.extractor.dispose();
     unawaited(widget.player.dispose());
@@ -351,7 +326,6 @@ class _KernlAppState extends State<KernlApp> {
 
   void _onDjConfigChanged() {
     final config = context.read<DjConfig>();
-    widget.handler.setDjCredit(config.lockScreenCredit);
     final style = switch (config.transitionStyle) {
       DjTransitionStyle.auto => config.crossfadeSeconds > 0
           ? DjTransitionType.crossfade
